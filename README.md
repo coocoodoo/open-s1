@@ -76,6 +76,11 @@ python deploy_wifi.py --ip <printer address>
 | `scripts/` | start, watchdog, installer and restore scripts on the printer |
 | `tools/` | generators for the logo and the drawing of the printer |
 
+## License
+
+Open S1 is available under the [MIT License](LICENSE). The libraries and the typeface it uses have their own licenses, see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## Credits
 
 Built with [oksvg](https://github.com/srwiley/oksvg), [rasterx](https://github.com/srwiley/rasterx) and the Go
