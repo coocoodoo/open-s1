@@ -1,0 +1,592 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Open S1 · Kobra S1</title>
+  <link rel="icon" href="logo_icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="app.css" />
+</head>
+<body>
+  <nav class="side" aria-label="Pages">
+    <img class="side-logo" src="logo_mark.svg" alt="Open S1" />
+    <button class="tab active" data-tab="dashboard" onclick="switchTab('dashboard','Device')"><svg class="ico" viewBox="0 0 24 24"><path class="solid" d="M12 3.2 20.6 10.6V20.4H14.8V14.6H9.2V20.4H3.4V10.6Z"/></svg><span>Device</span></button>
+    <button class="tab" data-tab="files" onclick="switchTab('files','Print files')"><svg class="ico" viewBox="0 0 24 24"><path d="M3 6h6l2 2.5h10V19H3V6z"/></svg><span>Files</span></button>
+    <button class="tab" data-tab="calibration" onclick="switchTab('calibration','Calibration')"><svg class="ico" viewBox="0 0 24 24"><path d="M5.5 3.5v17M12 3.5v17M18.5 3.5v17"/><circle class="solid" cx="5.5" cy="15.5" r="2.4"/><circle class="solid" cx="12" cy="8" r="2.4"/><circle class="solid" cx="18.5" cy="13.5" r="2.4"/></svg><span>Calibrate</span></button>
+    <button class="tab" data-tab="health" onclick="switchTab('health','Health')"><svg class="ico" viewBox="0 0 24 24"><path d="M12 4c5 0 8.8 3.3 8.8 7.6s-3.8 7.6-8.8 7.6c-1 0-2-.1-2.9-.4L4.6 20.4l.9-3.6C4 15.4 3.2 13.6 3.2 11.6 3.2 7.3 7 4 12 4z"/><circle class="solid" cx="8.2" cy="11.7" r=".7"/><circle class="solid" cx="12" cy="11.7" r=".7"/><circle class="solid" cx="15.8" cy="11.7" r=".7"/></svg><span>Health</span><b class="dot" id="hmsDot" hidden></b></button>
+    <button class="tab" data-tab="console" onclick="switchTab('console','Console')"><svg class="ico" viewBox="0 0 24 24"><path d="M5 7l5 5-5 5M12 17h7"/></svg><span>Console</span></button>
+    <button class="tab" data-tab="system" onclick="switchTab('system','System')"><svg class="ico" viewBox="0 0 24 24"><path d="M8.3 5.6h7.4l3.7 6.4-3.7 6.4H8.3L4.6 12z"/><circle cx="12" cy="12" r="2.6"/></svg><span>System</span></button>
+    <button class="estop" onclick="emergencyStop()" title="Emergency stop: cuts heaters and motors"><svg class="ico" viewBox="0 0 24 24"><path d="M12 3v9M18.4 6.6a9 9 0 1 1-12.8 0"/></svg><span>E-stop</span></button>
+  </nav>
+
+  <div class="page">
+    <header class="topbar">
+      <div class="brand">
+        <span class="crumb-page" id="crumbPage">Device</span>
+        <span class="muted">Kobra S1</span>
+        <span class="ver-tag" id="fwVer">v5</span>
+      </div>
+      <div class="top-actions">
+        <span class="live" title="Printer state"><i id="connCheck" class="lamp" style="display:none"></i><span id="railState">Idle</span></span>
+        <span class="live nozzle-c" title="Nozzle"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M7 3.5h10V11H7zM8.5 11l2 4.5h3l2-4.5M12 18v2.5"/></svg><span id="railExt">0.0</span>&deg; <small>/ <span id="railExtTgt">0</span>&deg;</small></span>
+        <span class="live bed-c" title="Bed"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M3 19h18M7 15c-2-2 2-4 0-6.5M12 15c-2-2 2-4 0-6.5M17 15c-2-2 2-4 0-6.5"/></svg><span id="railBed">0.0</span>&deg; <small>/ <span id="railBedTgt">0</span>&deg;</small></span>
+        <span class="live wide" id="railAce" title="ACE Pro">Checking</span>
+        <span class="live wide" title="Speed and mesh grid"><span id="railSpeedMode">Standard</span> · <span id="railMeshGrid">5×5</span></span>
+        <span class="live wide mono" id="railPos" title="Toolhead position">X0 Y0 Z0.0</span>
+        <span class="live wide" id="railHms" title="Health">--</span>
+        <span class="pill pill-neutral" id="connPill">Connecting</span>
+        <span class="ip-badge" id="ipBadge">--</span>
+        <span class="pill pill-green wide" id="privacyPill">Local only</span>
+        <button class="btn btn-plain" id="ledBtn" onclick="toggleLED()"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M8 14.5c-1.5-1.2-2.5-3-2.5-5a6.5 6.5 0 1 1 13 0c0 2-1 3.8-2.5 5-.6.6-1 1.4-1 2.2v.3H9v-.3c0-.8-.4-1.6-1-2.2z"/></svg><span id="ledLbl">LED Off</span></button>
+        <button class="btn btn-plain" id="themeBtn" onclick="toggleTheme()" title="Switch between dark and light"><svg class="ico ico-sm" id="themeIco" viewBox="0 0 24 24"></svg><span id="themeLbl">Light</span></button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section id="tab-dashboard" class="tab-panel active">
+        <div class="device">
+          <div class="col">
+            <!-- 3D view and camera -->
+            <div class="card view-card">
+              <div class="card-head">
+                <div class="seg-group seg-compact" role="tablist">
+                  <button class="seg-btn view-chip active" data-view="model" onclick="showView('model')">3D print</button>
+                  <button class="seg-btn view-chip" data-view="camera" onclick="showView('camera')">Camera</button>
+                </div>
+                <div class="btn-group" id="modelTools">
+                  <button class="btn btn-sm btn-plain" id="viewColorBtn" onclick="toggleLineTypes()">Line types</button>
+                  <button class="btn btn-sm btn-plain" onclick="jobView.reset()">Reset view</button>
+                </div>
+                <div class="btn-group" id="cameraTools" hidden>
+                  <button class="btn btn-sm btn-plain" onclick="toggleCam()">Live on / off</button>
+                  <a class="btn btn-sm btn-plain" href="/webcam/?action=snapshot" target="_blank">Snapshot</a>
+                  <button class="btn btn-sm btn-plain" onclick="runSpaghettiScan()">Check print now</button>
+                </div>
+              </div>
+              <div class="stage" id="modelBox">
+                <canvas id="viewer" aria-label="3D view of the print. Drag to turn, scroll to zoom."></canvas>
+                <img id="viewerPoster" alt="" hidden />
+                <img id="idlePrinter" class="idle-printer" src="printer.svg" alt="Kobra S1" hidden />
+                <div class="stage-msg" id="viewerMsg">Start a print to see it here in 3D</div>
+                <div class="legend" id="typeLegend" hidden></div>
+                <div class="layerbar" id="layerBar" hidden>
+                  <output id="layerOut">--</output>
+                  <input type="range" id="layerSlider" min="1" max="1" value="1" aria-label="Layer" oninput="scrubLayer(this.value)" />
+                  <button class="btn btn-sm btn-plain" id="layerLive" onclick="followLive()">Live</button>
+                </div>
+              </div>
+              <div class="cam-box" id="camBox" hidden>
+                <img id="camImg" alt="Live camera" style="display:none" />
+                <div class="cam-placeholder" id="camPlaceholder">
+                  <div id="camStatusText">The camera only runs while you watch</div>
+                  <button class="btn btn-primary" onclick="toggleCam()">Start live view</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- After a power cut -->
+            <div class="card resume-card" id="resumeCard" hidden>
+              <img id="resumePic" alt="" hidden />
+              <div class="job-main">
+                <strong id="resumeTitle">Print was interrupted</strong>
+                <div class="print-file" id="resumeFile"></div>
+                <span class="muted" id="resumeFacts"></span>
+              </div>
+              <div class="btn-group" id="resumeButtons">
+                <button class="btn btn-plain" onclick="answerResume(false)">Discard</button>
+                <button class="btn btn-primary" onclick="answerResume(true)">Continue</button>
+              </div>
+            </div>
+
+            <!-- Running print -->
+            <div class="card job-card" id="jobCard">
+              <div class="job-top">
+                <div class="job-thumb"><img id="jobThumb" alt="" hidden /><svg class="ico job-cube" viewBox="0 0 24 24"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5l8 4.5 8-4.5M12 12v9"/></svg></div>
+                <div class="job-main">
+                  <div class="job-line"><span class="badge" id="printState">Idle</span><span class="muted" id="jobMaterial"></span></div>
+                  <div class="print-file" id="printFilename">No print running</div>
+                  <div class="progress-bar"><div class="progress-fill" id="progressFill" style="width:0%"></div></div>
+                  <div class="progress-meta">
+                    <strong id="progressPct">0%</strong>
+                    <span id="printLayer">Layer 0 / 0</span>
+                    <span>Printed <span id="printTime">00:00:00</span></span>
+                    <span id="jobRemain"></span>
+                  </div>
+                </div>
+              </div>
+              <div id="prepBanner" class="prep-banner" style="display:none"></div>
+              <div class="job-actions">
+                <button class="btn btn-plain" id="btnPause" onclick="jobAction('/printer/print/pause','Pausing')"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg>Pause</button>
+                <button class="btn btn-primary" id="btnResume" onclick="jobAction('/printer/print/resume','Resuming')"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M7 5l12 7-12 7V5z"/></svg>Resume</button>
+                <button class="btn btn-danger" id="btnCancel" onclick="confirmCancel()"><svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>Stop</button>
+                <button class="btn btn-plain" id="btnSkip" onclick="document.getElementById('partsCard').scrollIntoView({behavior:'smooth',block:'center'})"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5l8 4.5 8-4.5M12 12v9"/></svg>Skip a part</button>
+                <button class="btn btn-primary" id="btnFiles" onclick="switchTab('files','Print files')">Choose a file</button>
+              </div>
+            </div>
+
+            <!-- First layer and speed -->
+            <div class="card">
+              <div class="card-head"><h2>First layer height</h2><span class="muted">now <strong class="mono" id="zOffsetVal">0.000 mm</strong></span></div>
+              <p class="hint">Gaps between the lines: go lower. Rough or see-through: go higher.</p>
+              <div class="zrow">
+                <button class="btn btn-plain" onclick="zAdjust(-0.05)">-0.05</button>
+                <button class="btn btn-plain" onclick="zAdjust(-0.01)">-0.01</button>
+                <button class="btn btn-plain" onclick="zAdjust(0.01)">+0.01</button>
+                <button class="btn btn-plain" onclick="zAdjust(0.05)">+0.05</button>
+                <button class="btn btn-primary" id="zKeep" onclick="saveZTrim()" disabled>Keep for all prints</button>
+              </div>
+              <div class="line"><span>Added to every print</span>
+                <span class="stepper"><button class="btn btn-sm btn-plain" onclick="setZTrim(-0.01)" aria-label="Lower">-</button><strong class="mono" id="zTrimVal">+0.00 mm</strong><button class="btn btn-sm btn-plain" onclick="setZTrim(0.01)" aria-label="Higher">+</button></span>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><h2>Speed and flow</h2></div>
+              <div class="seg-group" style="margin-bottom:14px">
+                <button class="seg-btn speed-chip" data-mode="silent" onclick="setSpeedMode('silent')">Silent<small>50%</small></button>
+                <button class="seg-btn speed-chip active" data-mode="standard" onclick="setSpeedMode('standard')">Standard<small>100%</small></button>
+                <button class="seg-btn speed-chip" data-mode="sport" onclick="setSpeedMode('sport')">Sport<small>125%</small></button>
+                <button class="seg-btn speed-chip" data-mode="ludicrous" onclick="setSpeedMode('ludicrous')">Ludicrous<small>150%</small></button>
+              </div>
+              <div class="slider-row">
+                <label>Speed <strong id="speedVal">100%</strong></label>
+                <input type="range" min="25" max="200" value="100" id="speedSlider" onchange="setSpeed(this.value)" oninput="document.getElementById('speedVal').textContent=this.value+'%'" />
+              </div>
+              <div class="slider-row">
+                <label>Flow <strong id="flowVal">100%</strong></label>
+                <input type="range" min="70" max="130" value="100" id="flowSlider" onchange="setFlow(this.value)" oninput="document.getElementById('flowVal').textContent=this.value+'%'" />
+              </div>
+              <div class="sub-h">Before each print</div>
+              <div class="btn-row">
+                <label class="toggle-lbl"><input type="checkbox" id="optAutoLevel" onchange="savePrintOptions()" /> Level the bed</label>
+                <label class="toggle-lbl"><input type="checkbox" id="optFlowCal" onchange="savePrintOptions()" /> Calibrate flow</label>
+                <label class="toggle-lbl"><input type="checkbox" id="optVibCal" onchange="savePrintOptions()" /> Measure vibration</label>
+              </div>
+            </div>
+
+            <!-- Parts -->
+            <div class="card" id="partsCard">
+              <div class="card-head"><h2>Skip a failed part</h2><button class="btn btn-sm btn-plain" onclick="loadObjects()">Refresh</button></div>
+              <div class="muted" id="plateMeta" style="margin-bottom:8px">No print running</div>
+              <div class="plate-wrap-compact">
+                <canvas id="plateCanvas" width="280" height="280" title="Click a part to skip it"></canvas>
+                <div class="plate-side">
+                  <div id="objectList" class="obj-list"><span class="muted">Turn on Label objects in OrcaSlicer to be able to skip a part.</span></div>
+                  <div class="sub-h">Leveling area</div>
+                  <div id="adaptivePlanTxt" class="muted">Only the area under the print is measured.</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Failure detection and timelapse -->
+            <div class="card">
+              <div class="card-head"><h2>Failure detection and timelapse</h2><button class="btn btn-sm btn-plain" onclick="loadTimelapses()">Refresh</button></div>
+              <div id="spaghettiAlertBanner" class="audit-row" style="display:none;margin-bottom:10px">
+                <span class="warn" id="spaghettiAlertTxt"></span>
+                <button class="btn btn-sm btn-plain" onclick="resetSpaghetti()">Dismiss</button>
+              </div>
+              <div class="btn-row" style="margin-bottom:12px">
+                <label class="toggle-lbl"><input type="checkbox" id="spaghettiToggle" onchange="saveVisionSettings()" /> Watch for failed prints</label>
+                <label class="toggle-lbl"><input type="checkbox" id="spaghettiPauseToggle" onchange="saveVisionSettings()" /> Pause when one is found</label>
+                <label class="toggle-lbl"><input type="checkbox" id="timelapseToggle" onchange="saveVisionSettings()" /> Record timelapses</label>
+              </div>
+              <div class="slider-row">
+                <label><span>Sensitivity <small class="muted" id="spagScoreTxt">Anomaly: 0/100</small></span> <strong id="spagSensVal">60%</strong></label>
+                <input type="range" min="20" max="95" value="60" id="spagSensSlider" onchange="saveVisionSettings()" oninput="document.getElementById('spagSensVal').textContent=this.value+'%'" />
+              </div>
+              <div class="sub-h">Videos <button class="btn btn-sm btn-plain" onclick="takeTimelapseSnap()">Record a test clip</button></div>
+              <div id="timelapseList" class="tl-list"><span class="muted">No timelapses yet.</span></div>
+            </div>
+          </div>
+
+          <div class="col">
+            <!-- Controls -->
+            <div class="card">
+              <div class="card-head"><h2>Controls</h2>
+                <div class="btn-group">
+                  <button class="btn btn-sm btn-plain" onclick="sendGcode('TURN_OFF_HEATERS')">Cool down</button>
+                  <button class="btn btn-sm btn-plain" onclick="apiPost('/opens1/beep')">Beep</button>
+                </div>
+              </div>
+            <div class="heat">
+              <div class="heat-top"><svg class="ico heat-ico nozzle-c" viewBox="0 0 24 24"><path d="M7 3.5h10V11H7zM8.5 11l2 4.5h3l2-4.5M12 18v2.5"/></svg>
+                <div><div class="temp-label">Nozzle</div><div class="temp-readout"><span id="extTemp">0.0</span>&deg;C <small>/ <span id="extTarget">0</span>&deg;C</small></div></div>
+                <div class="temp-input-row"><input type="number" id="extInput" min="0" max="320" placeholder="Target" aria-label="Nozzle target temperature" /><button class="btn btn-sm btn-primary" onclick="setNozzle()">Set</button></div>
+              </div>
+              <div class="preset-row"><button class="chip" onclick="setNozzle(0)">Off</button><button class="chip" onclick="setNozzle(210)">PLA 210</button><button class="chip" onclick="setNozzle(240)">PETG 240</button><button class="chip" onclick="setNozzle(260)">ABS 260</button></div>
+            </div>
+            <div class="heat">
+              <div class="heat-top"><svg class="ico heat-ico bed-c" viewBox="0 0 24 24"><path d="M3 19h18M7 15c-2-2 2-4 0-6.5M12 15c-2-2 2-4 0-6.5M17 15c-2-2 2-4 0-6.5"/></svg>
+                <div><div class="temp-label">Bed</div><div class="temp-readout"><span id="bedTemp">0.0</span>&deg;C <small>/ <span id="bedTarget">0</span>&deg;C</small></div></div>
+                <div class="temp-input-row"><input type="number" id="bedInput" min="0" max="120" placeholder="Target" aria-label="Bed target temperature" /><button class="btn btn-sm btn-primary" onclick="setBed()">Set</button></div>
+              </div>
+              <div class="preset-row"><button class="chip" onclick="setBed(0)">Off</button><button class="chip" onclick="setBed(60)">PLA 60</button><button class="chip" onclick="setBed(80)">PETG 80</button><button class="chip" onclick="setBed(100)">ABS 100</button></div>
+            </div>
+              <canvas id="tempChart" width="520" height="130"></canvas>
+              <div class="chart-key"><span class="legend-dot"><i style="background:var(--nozzle)"></i>Nozzle</span><span class="legend-dot"><i style="background:var(--bed)"></i>Bed</span></div>
+
+              <div class="card-sep"></div>
+              <div class="move">
+                <svg class="wheel" viewBox="0 0 220 220" role="group" aria-label="Move the toolhead">
+                  <circle class="rim" cx="110" cy="110" r="106"/>
+                  <g class="seg" role="button" tabindex="0" aria-label="Back, Y plus" onclick="jog('Y', 1)"><path d="M39.300 39.300A100 100 0 0 1 180.700 39.300L139.700 80.300A42 42 0 0 0 80.300 80.300Z"/><text x="110" y="44">Y+</text></g>
+                  <g class="seg" role="button" tabindex="0" aria-label="Right, X plus" onclick="jog('X', 1)"><path transform="rotate(90 110 110)" d="M39.300 39.300A100 100 0 0 1 180.700 39.300L139.700 80.300A42 42 0 0 0 80.300 80.300Z"/><text x="180" y="115">X+</text></g>
+                  <g class="seg" role="button" tabindex="0" aria-label="Front, Y minus" onclick="jog('Y', -1)"><path transform="rotate(180 110 110)" d="M39.300 39.300A100 100 0 0 1 180.700 39.300L139.700 80.300A42 42 0 0 0 80.300 80.300Z"/><text x="110" y="186">Y-</text></g>
+                  <g class="seg" role="button" tabindex="0" aria-label="Left, X minus" onclick="jog('X', -1)"><path transform="rotate(270 110 110)" d="M39.300 39.300A100 100 0 0 1 180.700 39.300L139.700 80.300A42 42 0 0 0 80.300 80.300Z"/><text x="40" y="115">X-</text></g>
+                  <g class="seg hub" role="button" tabindex="0" aria-label="Home X and Y" onclick="sendGcode('G28 X Y')"><circle cx="110" cy="110" r="36"/><path class="glyph" d="M110 95 126 108.500V126H115V115H105V126H94V108.500Z"/></g>
+                </svg>
+                <div class="zcol">
+                  <span class="muted">Bed</span>
+                  <button class="jog-btn" onclick="jog('Z', -1)">Up</button>
+                  <button class="jog-btn home" onclick="sendGcode('G28 Z')">Home Z</button>
+                  <button class="jog-btn" onclick="jog('Z', 1)">Down</button>
+                </div>
+                <div class="zcol">
+                  <span class="muted">Extruder</span>
+                  <button class="jog-btn" onclick="extrude(-25)">-25</button>
+                  <button class="jog-btn" onclick="extrude(-5)">-5</button>
+                  <button class="jog-btn" onclick="extrude(5)">+5</button>
+                  <button class="jog-btn" onclick="extrude(25)">+25</button>
+                </div>
+              </div>
+              <div class="step-row">
+                <span>Step</span>
+                <button class="chip step-chip" onclick="setStep(0.1, this)">0.1</button>
+                <button class="chip step-chip" onclick="setStep(1, this)">1</button>
+                <button class="chip step-chip active" onclick="setStep(10, this)">10</button>
+                <button class="chip step-chip" onclick="setStep(50, this)">50</button>
+                <span>mm</span>
+                <button class="chip push" onclick="sendGcode('G28 X')">Home X</button>
+                <button class="chip" onclick="sendGcode('G28 Y')">Home Y</button>
+              </div>
+              <div class="pos-bar">
+                <span>X <strong id="posX">0.0</strong></span><span>Y <strong id="posY">0.0</strong></span><span>Z <strong id="posZ">0.00</strong></span>
+                <span id="homedAxesWrap">Homed <strong id="homedAxes">none</strong></span>
+              </div>
+
+              <div class="card-sep"></div>
+            <div class="fan-row">
+              <label><span>Part cooling fan</span><strong id="fan0Val">0%</strong></label>
+              <input type="range" min="0" max="100" value="0" id="fan0Slider" aria-label="Part cooling fan, at the nozzle" onchange="setFan(0, this.value)" oninput="document.getElementById('fan0Val').textContent=this.value+'%'" />
+            </div>
+            <div class="fan-row">
+              <label><span>Auxiliary fan</span><strong id="fan2Val">0%</strong></label>
+              <input type="range" min="0" max="100" value="0" id="fan2Slider" aria-label="Auxiliary fan, chamber side" onchange="setFan(2, this.value)" oninput="document.getElementById('fan2Val').textContent=this.value+'%'" />
+            </div>
+            <div class="fan-row">
+              <label><span>Air filter fan</span><strong id="fan3Val">0%</strong></label>
+              <input type="range" min="0" max="100" value="0" id="fan3Slider" aria-label="Air filter fan, chamber exhaust" onchange="setFan(3, this.value)" oninput="document.getElementById('fan3Val').textContent=this.value+'%'" />
+            </div>
+
+              <div class="card-sep"></div>
+              <div class="quick">
+                <button class="qbtn" onclick="sendGcode('G28')">Home all</button>
+                <button class="qbtn" onclick="runSelectedMeshGrid()"><span id="qLevelLbl">Level 5×5</span></button>
+                <button class="qbtn" onclick="sendGcode('WIPE_ENTER\nWIPE_NOZZLE\nWIPE_EXIT')">Wipe nozzle</button>
+                <button class="qbtn" onclick="runCal('input_shaper', true)">Vibration</button>
+                <button class="qbtn" onclick="runCal('flow_pa', false)">Flow</button>
+                <button class="qbtn" onclick="sendGcode('M84')">Motors off</button>
+                <button class="qbtn" onclick="sendGcode('SAVE_CONFIG')">Save config</button>
+              </div>
+            </div>
+
+            <!-- ACE Pro -->
+            <div class="card">
+              <div class="card-head"><h2>ACE Pro</h2><span class="pill pill-neutral" id="aceDryBadge">Standby</span></div>
+              <div id="aceSummary" class="muted" style="margin-bottom:10px">Checking the ACE Pro</div>
+              <div id="aceSlotsBar" class="ace-slots-grid"></div>
+              <div class="btn-row" style="margin-top:12px">
+                <button class="btn btn-sm btn-plain" onclick="aceAction('feed',0)">Feed 1</button>
+                <button class="btn btn-sm btn-plain" onclick="aceAction('feed',1)">Feed 2</button>
+                <button class="btn btn-sm btn-plain" onclick="aceAction('feed',2)">Feed 3</button>
+                <button class="btn btn-sm btn-plain" onclick="aceAction('feed',3)">Feed 4</button>
+                <button class="btn btn-sm btn-plain" onclick="aceAction('cut',0)">Cut</button>
+                <button class="btn btn-sm btn-plain" onclick="aceAction('unwind_all',0)">Unload all</button>
+              </div>
+              <div class="card-sep"></div>
+              <div class="sub-h">Dryer</div>
+              <div class="btn-row">
+                <button class="btn btn-sm btn-plain" onclick="aceDry('start',45,240)">PLA, 45&deg;C for 4 h</button>
+                <button class="btn btn-sm btn-plain" onclick="aceDry('start',55,240)">PETG or ABS, 55&deg;C for 4 h</button>
+                <button class="btn btn-sm btn-danger-outline" onclick="aceDry('stop',0,0)">Stop dryer</button>
+              </div>
+              <div class="card-sep"></div>
+              <div class="slider-row">
+                <label><span>Purge at a colour change <small class="muted" id="flushSave">(vs 1.50× stock)</small></span> <strong id="flushVal">1.00×</strong></label>
+                <input type="range" min="0.4" max="1.8" step="0.05" value="1.0" id="flushSlider" onchange="saveAceConfig()" oninput="updateFlushLabel(this.value)" />
+              </div>
+              <label class="toggle-lbl"><input type="checkbox" id="aceAutoRefill" onchange="saveAceConfig()" /> Continue with a matching spool when one runs out</label>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-files" class="tab-panel">
+        <div class="dropzone" id="dropzone">
+          <input type="file" id="fileInput" accept=".gcode,.gco,.g" style="display:none" onchange="handleFileSelect(this.files)" />
+          <span>Drop a <strong>.gcode</strong> file here, or</span>
+          <button class="btn btn-plain" onclick="pickFile(false)">Upload</button>
+          <button class="btn btn-primary" onclick="pickFile(true)">Upload and print</button>
+          <button class="btn btn-plain push" onclick="loadFiles()"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0 1.5 5.5M20 4v7h-7"/></svg>Refresh</button>
+          <div id="uploadStatus" class="muted"></div>
+        </div>
+        <div class="file-bar">
+          <div class="seg-group seg-compact" role="tablist">
+            <button class="seg-btn files-chip active" data-view="files" onclick="showFilesView('files')">Files <span id="fileCount"></span></button>
+            <button class="seg-btn files-chip" data-view="history" onclick="showFilesView('history')">History</button>
+          </div>
+          <input type="search" id="fileSearch" placeholder="Search" aria-label="Search files" oninput="renderFiles()" />
+          <select id="fileSort" aria-label="Sort files" onchange="renderFiles()"><option value="new">Newest first</option><option value="name">Name</option><option value="long">Longest print</option><option value="big">Largest file</option></select>
+          <span class="muted push" id="storageLine"></span>
+        </div>
+        <div class="file-grid" id="fileList">Loading files</div>
+        <div class="card" id="historyCard" hidden>
+          <div class="card-head"><h2>Print history</h2><button class="btn btn-sm btn-plain" onclick="clearHistory()">Clear</button></div>
+          <div class="facts" id="historyTotals"></div>
+          <div id="historyList" class="history"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Connect OrcaSlicer</h2><span class="pill pill-green">Stays on your network</span></div>
+          <div class="card-sep"></div>
+          <div class="orca-grid">
+            <div><span class="muted">Host Type:</span> <strong>Octo/Klipper</strong></div>
+            <div><span class="muted">Host name or IP:</span> <strong id="orcaHost">opens1.local</strong> <button class="chip" onclick="copyOrcaHost()">Copy</button></div>
+            <div><span class="muted">Device UI URL:</span> <strong id="orcaUiUrl">http://opens1.local</strong></div>
+            <div><span class="muted">Webcam Stream:</span> <strong>/webcam/?action=stream</strong></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-calibration" class="tab-panel">
+        <div class="grid-2">
+          <!-- CARD 5 (FULL WIDTH): BED MESH HEIGHTMAP (5x5..9x9) & AUTO CALIBRATION SUITE -->
+          <div class="card span-2">
+            <div class="card-head" style="flex-wrap:wrap">
+              <h2><svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18M15 3v18"/></svg> Bed Mesh Heightmap &amp; Auto Calibration</h2>
+              <div class="mesh-toolbar">
+                <span class="muted">Grid Resolution:</span>
+                <div class="seg-group seg-compact" id="meshGridGroup">
+                  <button class="seg-btn mesh-chip active" data-grid="5" onclick="selectMeshGrid(5)">5×5</button>
+                  <button class="seg-btn mesh-chip" data-grid="6" onclick="selectMeshGrid(6)">6×6</button>
+                  <button class="seg-btn mesh-chip" data-grid="7" onclick="selectMeshGrid(7)">7×7</button>
+                  <button class="seg-btn mesh-chip" data-grid="8" onclick="selectMeshGrid(8)">8×8</button>
+                  <button class="seg-btn mesh-chip" data-grid="9" onclick="selectMeshGrid(9)">9×9</button>
+                </div>
+                <button class="btn btn-sm btn-primary" id="runMeshBtn" onclick="runSelectedMeshGrid()">Run 5×5 Bed Level</button>
+                <button class="btn btn-sm btn-plain" onclick="runAdaptiveMesh(false)">Probe Adaptive Area</button>
+              </div>
+            </div>
+            <div class="card-sep"></div>
+            <div class="mesh-meta-bar">
+              <span class="muted" id="meshStats">No mesh loaded</span>
+              <span class="muted" id="meshGridHint">25 probe points · lagrange</span>
+              <label class="toggle-lbl"><input type="checkbox" id="adaptiveToggle" onchange="setAdaptiveMesh(this.checked)" /> Auto-Probe Adaptive Area Before Print</label>
+            </div>
+            <canvas id="meshCanvas" width="960" height="310"></canvas>
+            <div class="mesh-legend">
+              <span id="meshMinLbl">Low</span>
+              <div class="mesh-grad"></div>
+              <span id="meshMaxLbl">High</span>
+            </div>
+
+            <div class="card-sep"></div>
+            <div class="sub-h">Auto Calibration Suite (Accelerometer · Load-Cell Flow/PA · PID)</div>
+            <div id="calInfoRow" class="orca-grid" style="margin-bottom:10px">Loading calibration telemetry…</div>
+            <div class="mesh-toolbar" style="margin-bottom:10px">
+              <span class="muted">Fitted nozzle:</span>
+              <div class="seg-group seg-compact">
+                <button class="seg-btn nozzle-chip" data-nozzle="0.25" onclick="setNozzleSize(0.25)">0.25</button>
+                <button class="seg-btn nozzle-chip" data-nozzle="0.4" onclick="setNozzleSize(0.4)">0.4</button>
+                <button class="seg-btn nozzle-chip" data-nozzle="0.6" onclick="setNozzleSize(0.6)">0.6</button>
+                <button class="seg-btn nozzle-chip" data-nozzle="0.8" onclick="setNozzleSize(0.8)">0.8</button>
+              </div>
+            </div>
+            <div id="fix06Banner" class="audit-row" style="display:none;margin-bottom:10px">
+              <span class="warn">0.6 mm nozzle detected with 0.4 mm PA compensation (0.01) — apply Anycubic 0.6 mm tuning (0.005)</span>
+              <button class="btn btn-sm btn-primary" onclick="runCal('fix_06mm_pa')">Apply 0.6mm PA Fix</button>
+            </div>
+            <div class="slider-row">
+              <label>Live Pressure Advance <strong id="paLiveVal">0.030</strong></label>
+              <input type="range" min="0" max="0.12" step="0.002" value="0.03" id="paSlider" onchange="setLivePA(this.value)" oninput="document.getElementById('paLiveVal').textContent=Number(this.value).toFixed(3)" />
+            </div>
+            <div class="btn-row">
+              <button class="btn btn-sm btn-primary" onclick="runCal('input_shaper', true)">Input Shaper Sweep (lis2dw12)</button>
+              <button class="btn btn-sm btn-plain" onclick="runCal('flow_pa', false)">Dynamic Flow / PA Cal</button>
+              <button class="btn btn-sm btn-plain" onclick="runCal('pid_nozzle', true)">PID Nozzle (220&deg;C)</button>
+              <button class="btn btn-sm btn-plain" onclick="runCal('pid_bed', true)">PID Bed (65&deg;C)</button>
+              <button class="btn btn-sm btn-plain" onclick="runCal('auto_zoffset', false)">Auto Z-Offset (LEVIQ2)</button>
+              <button class="btn btn-sm btn-plain" onclick="loadCalibration()">Refresh</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-health" class="tab-panel">
+        <div class="grid-2">
+          <!-- CARD 8 (FULL WIDTH): OPENS1 HMS HEALTH & LIFETIME TELEMETRY -->
+          <div class="card span-2">
+            <div class="card-head">
+              <h2><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 3l7.5 3v6c0 4.5-3.2 7.8-7.5 9-4.3-1.2-7.5-4.5-7.5-9V6L12 3z"/><path d="M9 12l2 2 4-4"/></svg> Open S1 Health &amp; Diagnostics</h2>
+              <div class="btn-group">
+                <span class="pill pill-green" id="hmsScorePill">100% Healthy</span>
+                <button class="btn btn-sm btn-plain" onclick="switchTab('system','System')">System and updates</button>
+              </div>
+            </div>
+            <div class="card-sep"></div>
+            <div id="hmsAlertList" class="audit-list"><div class="muted">Checking printer health…</div></div>
+          </div>
+          <div class="card span-2">
+            <div class="card-head">
+              <h2>Open S1 · Lifetime Telemetry &amp; Maintenance Tracker</h2>
+              <button class="btn btn-sm btn-plain" onclick="loadHMS()">Refresh</button>
+            </div>
+            <div class="card-sep"></div>
+            <div id="hmsStatsGrid" class="orca-grid" style="margin-bottom:12px">Loading lifetime stats…</div>
+            <div id="maintList" class="audit-list">Loading maintenance schedule…</div>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-console" class="tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <h2>G-code Terminal</h2>
+            <button class="btn btn-sm btn-plain" onclick="clearConsole()">Clear</button>
+          </div>
+          <div class="card-sep"></div>
+          <div class="preset-row" style="margin-bottom:10px">
+            <button class="chip" onclick="sendGcode('G28')">G28</button>
+            <button class="chip" onclick="sendGcode('M105')">M105</button>
+            <button class="chip" onclick="sendGcode('M115')">M115</button>
+            <button class="chip" onclick="sendGcode('QUERY_ENDSTOPS')">QUERY_ENDSTOPS</button>
+            <button class="chip" onclick="sendGcode('BED_MESH_OUTPUT')">BED_MESH_OUTPUT</button>
+            <button class="chip" onclick="sendGcode('STATUS')">STATUS</button>
+            <button class="chip" onclick="sendGcode('HELP')">HELP</button>
+          </div>
+          <div class="console-box" id="consoleBox"></div>
+          <div class="console-input-row">
+            <input type="text" id="gcodeInput" placeholder="Enter G-code command (e.g. G28, M104 S200)..." onkeydown="handleConsoleKey(event)" />
+            <button class="btn btn-primary" onclick="submitConsole()">Send</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-system" class="tab-panel">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2>Local Wi-Fi OTA Updates <span class="mini-tag">Auto-Rollback</span></h2>
+              <button class="btn btn-sm btn-plain" onclick="loadOTA()">Refresh</button>
+            </div>
+            <div class="card-sep"></div>
+            <div id="otaStatus" class="audit-list">Loading OTA status…</div>
+            <div class="card-sep"></div>
+            <input type="file" id="otaFileInput" accept=".tar.gz,.tgz,*" style="display:none" onchange="uploadOTAFile(this.files)" />
+            <div class="btn-row">
+              <button class="btn btn-primary" onclick="pickOTA('bundle')">Upload Bundle (.tar.gz)</button>
+              <button class="btn btn-plain" onclick="pickOTA('binary')">Upload Binary</button>
+              <button class="btn btn-plain" onclick="rollbackOTA()">Rollback Previous</button>
+            </div>
+            <div id="otaMsg" class="muted" style="margin-top:8px"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h2>Local Wi-Fi Configuration</h2>
+              <button class="btn btn-sm btn-plain" onclick="scanWifi()">Scan</button>
+            </div>
+            <div class="card-sep"></div>
+            <div class="wifi-form">
+              <label>SSID</label>
+              <input type="text" id="wifiSsid" placeholder="Wi-Fi network name" />
+              <div id="wifiScanList" class="preset-row"></div>
+              <label>Password</label>
+              <input type="password" id="wifiPass" placeholder="Wi-Fi password" />
+              <button class="btn btn-primary" onclick="connectWifi()">Save &amp; Connect Wi-Fi</button>
+            </div>
+            </div>
+          <div class="card"><div class="card-head"><h2>Storage</h2><button class="btn btn-sm btn-plain" onclick="clearPreviews()">Clear 3D previews</button></div><div class="card-sep"></div>
+            <div class="progress-bar"><div class="progress-fill" id="storageFill" style="width:0%"></div></div>
+            <div class="facts" id="storageFacts"></div>
+          </div>
+          <div class="card"><div class="card-head"><h2>Restart and restore</h2></div><div class="card-sep"></div>
+            <div class="btn-row">
+              <button class="btn btn-plain" onclick="restartFirmware()">Firmware Restart</button>
+              <button class="btn btn-plain" onclick="confirmReboot()">Reboot Printer</button>
+              <button class="btn btn-danger-outline" onclick="confirmRestoreStock()">Restore Stock Firmware</button>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h2>Live Zero-Cloud Privacy Audit</h2>
+              <button class="btn btn-sm btn-plain" onclick="loadPrivacy()">Re-Verify</button>
+            </div>
+            <div class="card-sep"></div>
+            <div id="privacyReport" class="audit-list">Running audit…</div>
+          </div>
+          <div class="card span-2">
+            <div class="card-head">
+              <h2>printer.cfg Editor</h2>
+              <div class="btn-group">
+                <button class="btn btn-sm btn-plain" onclick="loadConfig()">Reload</button>
+                <button class="btn btn-sm btn-primary" onclick="saveConfig()">Save</button>
+              </div>
+            </div>
+            <div class="card-sep"></div>
+            <textarea id="cfgEditor" class="cfg-editor" spellcheck="false"></textarea>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Print dialog -->
+  <dialog id="printDialog" class="dialog">
+    <div class="dialog-body">
+      <div class="stage">
+        <canvas id="dialogViewer" aria-label="3D preview. Drag to turn, scroll to zoom."></canvas>
+        <img id="dialogPoster" alt="" hidden />
+        <div class="stage-msg" id="dialogMsg"></div>
+        <div class="layerbar" id="dialogLayerBar" hidden>
+          <output id="dialogLayerOut">--</output>
+          <input type="range" id="dialogLayer" min="1" max="1" value="1" aria-label="Layer" oninput="scrubDialog(this.value)" />
+          <button class="btn btn-sm btn-plain" onclick="toggleDialogTypes()">Types</button>
+        </div>
+      </div>
+      <div class="dialog-side">
+        <h2 id="dialogName">Print</h2>
+        <div class="facts" id="dialogFacts"></div>
+        <div id="dialogSlots"></div>
+        <label class="line"><span>Level the bed</span><input type="checkbox" class="switch" id="dlgLevel" /></label>
+        <label class="line"><span>Calibrate flow</span><input type="checkbox" class="switch" id="dlgFlow" /></label>
+        <label class="line"><span>Measure vibration</span><input type="checkbox" class="switch" id="dlgVib" /></label>
+        <label class="line"><span>Record a timelapse</span><input type="checkbox" class="switch" id="dlgTimelapse" /></label>
+        <div class="muted" id="dialogNote"></div>
+        <div class="dialog-actions">
+          <button class="btn btn-plain" onclick="document.getElementById('printDialog').close()">Close</button>
+          <button class="btn btn-primary" id="dialogPrint" onclick="printFromDialog()"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M7 5l12 7-12 7V5z"/></svg>Print</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Timelapse player -->
+  <dialog id="playerDialog" class="dialog" onclose="stopPlayer()">
+    <div class="player">
+      <canvas id="playerCanvas" width="1280" height="720"></canvas>
+      <div class="player-bar">
+        <button class="btn btn-primary" id="playerPlay" onclick="togglePlayer()">Pause</button>
+        <input type="range" id="playerPos" min="0" max="0" value="0" aria-label="Position" oninput="seekPlayer(this.value)" />
+        <output id="playerOut">Loading</output>
+        <a class="btn btn-plain" id="playerSave" download>Download</a>
+        <button class="btn btn-plain" onclick="document.getElementById('playerDialog').close()">Close</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status"></div>
+  <script src="viewer3d.js"></script>
+  <script src="app.js"></script>
+  <script src="device.js"></script>
+  <script src="library.js"></script>
+</body>
+</html>

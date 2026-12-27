@@ -1,0 +1,1109 @@
+let jogStep = 10;
+let ledOn = false;
+let camStreaming = false;
+let uploadAndPrint = false;
+let cmdHistory = [];
+let histIdx = -1;
+let printerIP = window.location.hostname;
+let currentTheme = localStorage.getItem('opens1_theme') || 'dark';
+let selectedMeshGrid = 5;
+let lastTemps = null;
+let lastMeshObj = null;
+
+function applyTheme(mode) {
+  currentTheme = mode === 'light' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', currentTheme);
+  localStorage.setItem('opens1_theme', currentTheme);
+  const lbl = document.getElementById('themeLbl');
+  const ico = document.getElementById('themeIco');
+  if (lbl) lbl.textContent = currentTheme === 'dark' ? 'Light' : 'Dark';
+  if (ico) {
+    ico.innerHTML = currentTheme === 'dark'
+      ? '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/>'
+      : '<path d="M20 14.2A8 8 0 0 1 9.8 4a8.2 8.2 0 1 0 10.2 10.2z"/>';
+  }
+  if (lastTemps) drawTempChart(lastTemps);
+  if (lastMeshObj) drawBedMesh(lastMeshObj);
+  if (lastObjectsData) drawPlateObjects(lastObjectsData);
+  if (typeof redrawViews === 'function') redrawViews();
+}
+
+async function toggleTheme() {
+  const next = currentTheme === 'dark' ? 'light' : 'dark';
+  applyTheme(next);
+  try { await apiPost('/opens1/theme', { theme: next }); } catch {}
+  toast(next === 'light' ? 'Light Mode enabled (synced to printer)' : 'Dark Mode enabled (synced to printer)');
+}
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  setTimeout(() => el.classList.remove('show'), 2600);
+}
+
+function switchTab(name, title) {
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+  document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
+  const cr = document.getElementById('crumbPage');
+  if (cr && title) cr.textContent = title;
+  if (name === 'dashboard') { loadAceConfig(); loadTimelapses(); }
+  if (name === 'calibration') loadCalibration();
+  if (name === 'health') loadHMS();
+  if (name === 'files') loadFiles();
+  if (name === 'console') loadConsole();
+  if (name === 'system') { loadStorage(); loadPrivacy(); loadOTA(); loadConfig(); }
+  window.scrollTo(0, 0);
+}
+
+async function apiGet(url) {
+  const r = await fetch(url);
+  return r.json();
+}
+
+async function apiPost(url, body) {
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: body ? JSON.stringify(body) : '{}'
+  });
+  return r.json();
+}
+
+// For anything that would stop a running print: the printer refuses, the user may insist.
+async function apiPostGuarded(url, body) {
+  const r = await apiPost(url, body);
+  if (!r.print_active) return r;
+  if (!confirm(r.error.message + '\n\nDo it anyway? The print will be lost.')) return { cancelled: true };
+  return apiPost(url + '?force=1', body);
+}
+
+async function sendGcode(script) {
+  const firstLine = script.split('\n')[0];
+  toast('Running: ' + firstLine);
+  setTimeout(loadConsole, 150);
+  try {
+    const res = await apiPost('/printer/gcode/script', { script });
+    if (res.error) { toast('Error: ' + res.error.message); loadConsole(); return; }
+    toast('Done: ' + firstLine);
+    loadConsole();
+  } catch (e) {
+    toast('G-code failed: ' + e.message);
+    loadConsole();
+  }
+}
+
+async function emergencyStop() {
+  if (!confirm('Trigger EMERGENCY STOP (M112)? Heaters and steppers will immediately halt.')) return;
+  await apiPost('/printer/emergency_stop');
+  toast('EMERGENCY STOP SENT');
+}
+
+function confirmCancel() {
+  if (confirm('Stop the print? It cannot be continued afterwards.')) {
+    apiPost('/printer/print/cancel').then(r => toast(r.error ? r.error.message : 'Print stopped'));
+  }
+}
+
+function setNozzle(v) {
+  const val = v !== undefined ? v : Number(document.getElementById('extInput').value || 0);
+  sendGcode('M104 S' + Math.max(0, Math.min(320, val)));
+}
+
+function setBed(v) {
+  const val = v !== undefined ? v : Number(document.getElementById('bedInput').value || 0);
+  sendGcode('M140 S' + Math.max(0, Math.min(120, val)));
+}
+
+function setSpeed(pct) { sendGcode('M220 S' + pct); }
+function setFlow(pct) { sendGcode('M221 S' + pct); }
+async function zAdjust(delta) {
+  const r = await apiPost('/opens1/zoffset', { adjust: delta });
+  toast(r.error ? r.error.message : `Nozzle ${delta < 0 ? 'lower' : 'higher'} by ${Math.abs(delta).toFixed(2)} mm`);
+  if (!r.error) renderTrim(r);
+}
+
+function setFan(idx, pct) {
+  const spd = (Number(pct) / 100).toFixed(2);
+  if (idx === 0) sendGcode('M106 S' + Math.round((Number(pct) / 100) * 255));
+  else if (idx === 2) sendGcode(`SET_FAN_SPEED FAN=box_fan SPEED=${spd}`);
+  else if (idx === 3) sendGcode(`SET_FAN_SPEED FAN=air_filter_fan SPEED=${spd}`);
+}
+
+function setStep(val, btn) {
+  jogStep = val;
+  document.querySelectorAll('.step-chip').forEach(c => c.classList.remove('active'));
+  btn.classList.add('active');
+}
+
+function jog(axis, dir) {
+  const dist = (jogStep * dir).toFixed(2);
+  const feed = axis === 'Z' ? 600 : 6000;
+  sendGcode(`G91\nG1 ${axis}${dist} F${feed}\nG90`);
+}
+
+function extrude(mm) {
+  // Restore the extrusion mode: leaving M82 active would ruin a paused relative-E print.
+  sendGcode(`SAVE_GCODE_STATE NAME=opens1_ui\nM83\nG1 E${mm} F300\nRESTORE_GCODE_STATE NAME=opens1_ui`);
+}
+
+async function toggleLED() {
+  const want = !ledOn;
+  const r = await apiPost('/opens1/led', { on: want });
+  if (r.error) { toast(r.error.message); return; }
+  ledOn = want;
+  const lbl = document.getElementById('ledLbl');
+  if (lbl) lbl.textContent = ledOn ? 'LED On' : 'LED Off';
+}
+
+function toggleCam() {
+  const img = document.getElementById('camImg');
+  const ph = document.getElementById('camPlaceholder');
+  camStreaming = !camStreaming;
+  if (camStreaming) {
+    img.src = '/webcam/?action=stream&_t=' + Date.now();
+    img.style.display = 'block';
+    ph.style.display = 'none';
+  } else {
+    img.src = '';
+    img.style.display = 'none';
+    ph.style.display = 'flex';
+  }
+}
+
+async function aceSlotSwitch(index) {
+  toast(`Loading slot ${index + 1}...`);
+  const r = await apiPost('/opens1/ace/slot', { action: 'switch', id: 0, index });
+  toast(r.error ? r.error.message : `Slot ${index + 1} loaded`);
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+// Print preparation: progress, what was changed in the file, and why a print did not start.
+function renderPrep(p) {
+  const el = document.getElementById('prepBanner');
+  if (!el || !p) return;
+  const parts = [];
+  if (p.active) parts.push(`<strong>${esc(p.stage)}</strong> ${esc(p.file)}`);
+  else if (p.error) parts.push(`<strong class="warn">Did not start ${esc(p.last_file)}</strong> ${esc(p.error)}`);
+  if (p.notes && p.notes.length) parts.push('Prepared: ' + p.notes.map(esc).join('; ') + '.');
+  if (p.ignored && p.ignored.length) parts.push('The printer skips these commands in the file: ' + p.ignored.map(esc).join(', ') + '.');
+  el.innerHTML = parts.join('<br>');
+  el.style.display = parts.length ? 'block' : 'none';
+}
+
+async function savePrintOptions() {
+  const on = id => !!document.getElementById(id)?.checked;
+  const r = await apiPost('/opens1/settings', {
+    print_auto_level: on('optAutoLevel'), print_flow_cal: on('optFlowCal'), print_vibration_cal: on('optVibCal')
+  });
+  toast(r.error ? r.error.message : 'Pre-print steps saved');
+}
+
+async function setNozzleSize(d) {
+  if (!confirm(`Set the fitted nozzle to ${d} mm? The motion engine restarts, and files sliced for another size will be refused.`)) return;
+  const r = await apiPost('/opens1/nozzle', { diameter: d });
+  toast(r.error ? r.error.message : `Nozzle set to ${d} mm`);
+  setTimeout(loadCalibration, 4000);
+}
+
+async function aceDry(action, temp, duration) {
+  const r = await apiPost('/opens1/ace/dry', { action, id: 0, temp, duration, fan_speed: 7000 });
+  toast(r.error ? 'ACE Pro: ' + r.error.message : (action === 'stop' ? 'ACE Pro dryer stopped' : `ACE Pro dryer ON (${temp}°C)`));
+}
+
+function fmtTime(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  const h = String(Math.floor(sec / 3600)).padStart(2, '0');
+  const m = String(Math.floor((sec % 3600) / 60)).padStart(2, '0');
+  const s = String(sec % 60).padStart(2, '0');
+  return `${h}:${m}:${s}`;
+}
+
+function fmtSize(bytes) {
+  if (bytes > 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+  if (bytes > 1024) return (bytes / 1024).toFixed(1) + ' KB';
+  return bytes + ' B';
+}
+
+function drawTempChart(temps) {
+  lastTemps = temps;
+  const c = document.getElementById('tempChart');
+  if (!c || !temps) return;
+  const ctx = c.getContext('2d');
+  const W = c.width, H = c.height;
+  ctx.clearRect(0, 0, W, H);
+  const ext = (temps.extruder && temps.extruder.temperatures) || [];
+  const bed = (temps.heater_bed && temps.heater_bed.temperatures) || [];
+  const maxT = Math.max(100, ...ext, ...bed, 260);
+  const isLight = currentTheme === 'light';
+
+  ctx.strokeStyle = isLight ? '#e4e7e1' : '#343434';
+  ctx.fillStyle = isLight ? '#666c61' : '#8c8c8c';
+  ctx.font = '10px monospace';
+  ctx.lineWidth = 1;
+  for (let i = 1; i <= 4; i++) {
+    const y = (H / 5) * i;
+    ctx.beginPath(); ctx.moveTo(32, y); ctx.lineTo(W - 6, y); ctx.stroke();
+    const tLbl = Math.round(maxT * (1 - i / 5)) + '°';
+    ctx.fillText(tLbl, 4, y + 3);
+  }
+
+  const plot = (arr, color) => {
+    if (arr.length < 2) return;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    arr.forEach((v, i) => {
+      const x = 34 + (i / Math.max(1, arr.length - 1)) * (W - 42);
+      const y = H - 8 - (v / maxT) * (H - 18);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  };
+  plot(bed, isLight ? '#1f6fc4' : '#6cb6ff');
+  plot(ext, isLight ? '#c9372c' : '#ff6f61');
+}
+
+function heatColor(norm) {
+  // Smooth thermal palette: Blue (low) -> Cyan -> Emerald (flat) -> Amber -> Red (high)
+  const stops = [
+    [0.00, 37, 99, 235],
+    [0.28, 6, 182, 212],
+    [0.50, 16, 185, 129],
+    [0.75, 245, 158, 11],
+    [1.00, 239, 68, 68]
+  ];
+  const t = Math.max(0, Math.min(1, norm));
+  for (let i = 0; i < stops.length - 1; i++) {
+    const a = stops[i], b = stops[i + 1];
+    if (t >= a[0] && t <= b[0]) {
+      const f = (t - a[0]) / (b[0] - a[0]);
+      return `rgb(${Math.round(a[1] + (b[1] - a[1]) * f)},${Math.round(a[2] + (b[2] - a[2]) * f)},${Math.round(a[3] + (b[3] - a[3]) * f)})`;
+    }
+  }
+  return 'rgb(16,185,129)';
+}
+
+function drawBedMesh(meshObj) {
+  lastMeshObj = meshObj;
+  const c = document.getElementById('meshCanvas');
+  const stats = document.getElementById('meshStats');
+  if (!c) return;
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, c.width, c.height);
+  let mat = meshObj && ((meshObj.probed_matrix && meshObj.probed_matrix.length ? meshObj.probed_matrix : null)
+    || (meshObj.mesh_matrix && meshObj.mesh_matrix.length ? meshObj.mesh_matrix : null)
+    || (meshObj.profiles && meshObj.profiles.default && meshObj.profiles.default.points));
+  if (!mat || !mat.length) {
+    if (stats) stats.textContent = 'No bed mesh data yet — click Run Bed Level above';
+    ctx.fillStyle = currentTheme === 'light' ? '#64748b' : '#94a3b8';
+    ctx.font = '13px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('No active bed mesh matrix — select 5×5 to 9×9 and click Run Bed Level', c.width / 2, c.height / 2);
+    return;
+  }
+  const rows = mat.length, cols = mat[0].length;
+  let mn = Infinity, mx = -Infinity;
+  mat.forEach(r => r.forEach(v => { if (v < mn) mn = v; if (v > mx) mx = v; }));
+  const rng = mx - mn;
+  if (stats) stats.textContent = `Active Mesh: ${cols}×${rows} (${cols * rows} pts) · Min ${mn.toFixed(3)} mm · Max ${mx.toFixed(3)} mm · Variance ${rng.toFixed(3)} mm`;
+  const mnL = document.getElementById('meshMinLbl');
+  const mxL = document.getElementById('meshMaxLbl');
+  if (mnL) mnL.textContent = `Low (${mn.toFixed(3)} mm)`;
+  if (mxL) mxL.textContent = `High (${mx.toFixed(3)} mm)`;
+
+  const pad = 12;
+  const cw = (c.width - pad * 2) / cols;
+  const ch = (c.height - pad * 2) / rows;
+  const fontSize = Math.max(9, Math.min(13, Math.floor(Math.min(cw / 5.4, ch * 0.44))));
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `600 ${fontSize}px ui-monospace, Consolas, monospace`;
+
+  for (let r = 0; r < rows; r++) {
+    for (let col = 0; col < cols; col++) {
+      const v = mat[rows - 1 - r][col];
+      const norm = mx === mn ? 0.5 : (v - mn) / (mx - mn);
+      const x = pad + col * cw + 2;
+      const y = pad + r * ch + 2;
+      const w = Math.max(4, cw - 4);
+      const h = Math.max(4, ch - 4);
+      ctx.fillStyle = heatColor(norm);
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(x, y, w, h, 4);
+      else ctx.rect(x, y, w, h);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(0,0,0,0.65)';
+      ctx.fillText(v.toFixed(3), x + w / 2 + 0.8, y + h / 2 + 0.8);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(v.toFixed(3), x + w / 2, y + h / 2);
+    }
+  }
+}
+
+async function pollState() {
+  try {
+    const data = await apiGet('/opens1/state');
+    document.getElementById('fwVer').textContent = 'v' + (data.version || '');
+    if (data.theme && data.theme !== currentTheme) applyTheme(data.theme);
+    const ip = data.ip || window.location.hostname;
+    printerIP = ip;
+    document.getElementById('ipBadge').textContent = ip;
+    document.getElementById('orcaHost').textContent = ip + ':7125';
+    document.getElementById('orcaUiUrl').textContent = 'http://' + ip;
+    const ro = document.getElementById('railOrca');
+    if (ro) ro.textContent = ip + ':7125';
+
+    const cp = document.getElementById('connPill');
+    cp.textContent = data.connected ? 'Connected' : 'Motion system offline';
+    cp.className = 'pill ' + (data.connected ? 'pill-green' : 'pill-red');
+    const cc = document.getElementById('connCheck');
+    if (cc) cc.style.display = data.connected ? 'inline-flex' : 'none';
+
+    ledOn = !!data.led;
+    const ll = document.getElementById('ledLbl');
+    if (ll) ll.textContent = ledOn ? 'LED On' : 'LED Off';
+
+    const st = data.status || {};
+    const ext = st.extruder || {};
+    const bed = st.heater_bed || {};
+    const ps = st.print_stats || {};
+    const vsd = st.virtual_sdcard || {};
+    const th = st.toolhead || {};
+
+    const extVal = (ext.temperature || 0).toFixed(1);
+    const extT = Math.round(ext.target || 0);
+    const bedVal = (bed.temperature || 0).toFixed(1);
+    const bedT = Math.round(bed.target || 0);
+    document.getElementById('extTemp').textContent = extVal;
+    document.getElementById('extTarget').textContent = extT;
+    document.getElementById('bedTemp').textContent = bedVal;
+    document.getElementById('bedTarget').textContent = bedT;
+    if (document.getElementById('railExt')) {
+      document.getElementById('railExt').textContent = extVal;
+      document.getElementById('railExtTgt').textContent = extT;
+      document.getElementById('railBed').textContent = bedVal;
+      document.getElementById('railBedTgt').textContent = bedT;
+      const eb = document.getElementById('railExtBar');
+      const bb = document.getElementById('railBedBar');
+      if (eb) eb.style.width = Math.min(100, ((ext.temperature || 0) / 300) * 100) + '%';
+      if (bb) bb.style.width = Math.min(100, ((bed.temperature || 0) / 120) * 100) + '%';
+    }
+
+    renderPrep(data.prep);
+    renderJob(data);
+    const job = data.job || {};
+    const stTxt = job.stage || 'Ready';
+    const pct = Math.floor((job.progress || 0) * 100);
+    const gcm = st.gcode_move || {};
+    const zv = document.getElementById('zOffsetVal');
+    if (zv && gcm.homing_origin && gcm.homing_origin.length >= 3) {
+      zv.textContent = Number(gcm.homing_origin[2] || 0).toFixed(3) + ' mm';
+    }
+    const syncPct = (v, valId, slId) => {
+      const se = document.getElementById(slId);
+      if (!v || document.activeElement === se) return;
+      document.getElementById(valId).textContent = Math.round(v * 100) + '%';
+      se.value = Math.round(v * 100);
+    };
+    syncPct(gcm.speed_factor, 'speedVal', 'speedSlider');
+    syncPct(gcm.extrude_factor, 'flowVal', 'flowSlider');
+    if (data.z_trim) renderTrim(data.z_trim);
+    // Sync live fan sliders from gklib
+    const syncFan = (obj, valId, slId) => {
+      if (!obj) return;
+      const p = Math.round((obj.speed || 0) * 100);
+      const ve = document.getElementById(valId);
+      const se = document.getElementById(slId);
+      if (ve) ve.textContent = p + '%';
+      if (se && document.activeElement !== se) se.value = p;
+    };
+    syncFan(st.fan, 'fan0Val', 'fan0Slider');
+    syncFan(st['fan_generic box_fan'], 'fan2Val', 'fan2Slider');
+    syncFan(st['fan_generic air_filter_fan'], 'fan3Val', 'fan3Slider');
+    if (document.getElementById('railState')) {
+      document.getElementById('railState').textContent = stTxt + (job.active && pct > 0 ? ' · ' + pct + '%' : '');
+    }
+
+    const pos = th.position || [0, 0, 0, 0];
+    document.getElementById('posX').textContent = Number(pos[0] || 0).toFixed(1);
+    document.getElementById('posY').textContent = Number(pos[1] || 0).toFixed(1);
+    document.getElementById('posZ').textContent = Number(pos[2] || 0).toFixed(2);
+    document.getElementById('homedAxes').textContent = th.homed_axes || 'none';
+    if (document.getElementById('railPos')) {
+      document.getElementById('railPos').textContent = `X${Number(pos[0]||0).toFixed(0)} Y${Number(pos[1]||0).toFixed(0)} Z${Number(pos[2]||0).toFixed(1)}`;
+    }
+
+    if (data.camera && !camStreaming) {
+      document.getElementById('camStatusText').textContent = data.camera.active
+        ? `Camera ready on ${data.camera.device} (${data.camera.card})`
+        : (data.camera.error || 'No camera detected');
+    }
+
+    const aceEl = document.getElementById('aceSummary');
+    const railAce = document.getElementById('railAce');
+    const hubs = data.ace && data.ace.hub_status && data.ace.hub_status.filament_hubs;
+    if (hubs && hubs.length) {
+      const h0 = hubs[0];
+      const ds = h0.dryer_status || {};
+      const drying = !!(ds.status && ds.status !== 'stop');
+      const dryTxt = drying ? `Drying ${ds.target_temp}°C (${ds.remain_time || 0}m left)` : 'Dryer Standby';
+      const slotsTxt = (h0.slots || []).map(s => `S${s.index + 1}: ${s.type || '?'} (${s.status})`).join(' · ');
+      aceEl.textContent = `${h0.filament_model || 'ACE Pro'} — ${dryTxt}${h0.temp ? ' · Chamber ' + h0.temp + '°C' : ''}`;
+      if (railAce) railAce.textContent = drying ? `Drying ${ds.target_temp}°C` : 'ACE Pro · 4 Slots';
+      const db = document.getElementById('aceDryBadge');
+      if (db) {
+        db.textContent = drying ? `Drying ${ds.target_temp}°C` : 'Dryer Standby';
+        db.className = 'pill ' + (drying ? 'pill-green' : 'pill-neutral');
+      }
+      renderSpools(h0, data.ace.hub_status);
+    } else if (data.ace && data.ace.connected !== false && Object.keys(data.ace).length > 0) {
+      aceEl.textContent = 'ACE Pro Connected (4 Slots Ready)';
+      if (railAce) railAce.textContent = 'ACE Pro · 4 Slots';
+    } else {
+      aceEl.textContent = 'No ACE Pro detected (single-spool mode)';
+      if (railAce) railAce.textContent = 'Single Spool';
+    }
+
+    drawTempChart(data.temps);
+    drawBedMesh(st.bed_mesh);
+    if (data.settings) {
+      const at = document.getElementById('adaptiveToggle');
+      if (at) at.checked = !!data.settings.adaptive_mesh_enabled;
+      const opts = { optAutoLevel: 'print_auto_level', optFlowCal: 'print_flow_cal', optVibCal: 'print_vibration_cal' };
+      for (const [id, key] of Object.entries(opts)) {
+        const o = document.getElementById(id);
+        if (o) o.checked = !!data.settings[key];
+      }
+      const stg = document.getElementById('spaghettiToggle');
+      if (stg) stg.checked = !!data.settings.spaghetti_enabled;
+      const spt = document.getElementById('spaghettiPauseToggle');
+      if (spt) spt.checked = !!data.settings.spaghetti_auto_pause;
+      const ss = document.getElementById('spagSensSlider');
+      const sv = document.getElementById('spagSensVal');
+      if (ss && data.settings.spaghetti_sensitivity) { ss.value = data.settings.spaghetti_sensitivity; if (sv) sv.textContent = data.settings.spaghetti_sensitivity + '%'; }
+      const tl = document.getElementById('timelapseToggle');
+      if (tl) tl.checked = !!data.settings.timelapse_enabled;
+      const sm = job.speed_mode || 'standard'; // what the engine really uses
+      document.querySelectorAll('.speed-chip').forEach(b => b.classList.toggle('active', b.dataset.mode === sm));
+      const rsm = document.getElementById('railSpeedMode');
+      if (rsm) rsm.textContent = sm === 'custom' ? job.speed + '%' : sm.charAt(0).toUpperCase() + sm.slice(1);
+      if (data.settings.mesh_grid_size) updateMeshGridUI(data.settings.mesh_grid_size);
+    }
+    if (data.vision) renderVisionStatus(data.vision);
+    if (data.hms) {
+      renderHMS(data.hms);
+      const rh = document.getElementById('railHms');
+      if (rh) rh.textContent = `Health ${data.hms.health_score}%`;
+      const dot = document.getElementById('hmsDot');
+      const open = (data.hms.alerts || []).filter(a => a.severity !== 'info').length;
+      dot.hidden = !open;
+      dot.textContent = open;
+    }
+    loadObjects();
+  } catch (e) {
+    const cp = document.getElementById('connPill');
+    cp.textContent = 'Disconnected';
+    cp.className = 'pill pill-red';
+  }
+}
+
+// Files & OrcaSlicer upload
+function copyOrcaHost() {
+  navigator.clipboard?.writeText(printerIP + ':7125');
+  toast('Copied ' + printerIP + ':7125');
+}
+
+function pickFile(andPrint) {
+  uploadAndPrint = andPrint;
+  document.getElementById('fileInput').click();
+}
+
+async function handleFileSelect(files) {
+  if (!files || !files.length) return;
+  const f = files[0];
+  const st = document.getElementById('uploadStatus');
+  st.textContent = `Uploading ${f.name} (${fmtSize(f.size)})...`;
+  const fd = new FormData();
+  fd.append('file', f);
+  if (uploadAndPrint) fd.append('print', 'true');
+  try {
+    const r = await fetch('/server/files/upload', { method: 'POST', body: fd });
+    const j = await r.json();
+    if (j.error) { st.textContent = 'Upload error: ' + j.error.message; return; }
+    if (uploadAndPrint && j.print_error) st.textContent = `Uploaded, but not started: ${j.print_error}`;
+    else st.textContent = uploadAndPrint ? `Uploaded & started: ${f.name}` : `Uploaded: ${f.name}`;
+    toast(st.textContent);
+    loadFiles();
+  } catch (e) {
+    st.textContent = 'Upload failed: ' + e.message;
+  }
+}
+
+async function deleteFile(path) {
+  if (!confirm('Delete ' + path + '?')) return;
+  const r = await fetch('/server/files/gcodes/' + path.split('/').map(encodeURIComponent).join('/'), { method: 'DELETE' }).then(r => r.json()).catch(e => ({ error: e }));
+  toast(r.error ? r.error.message : 'Deleted ' + path);
+  loadFiles();
+}
+
+// Console
+async function loadConsole() {
+  const box = document.getElementById('consoleBox');
+  if (!box) return;
+  try {
+    const res = await apiGet('/server/gcode_store?count=120');
+    const logs = (res.result && res.result.gcode_store) || [];
+    box.innerHTML = logs.map(l => {
+      const cls = l.type === 'command' ? 'log-cmd' : (l.message.startsWith('!!') ? 'log-err' : 'log-resp');
+      const prefix = l.type === 'command' ? '&gt; ' : '';
+      return `<div class="${cls}">${prefix}${l.message.replace(/</g, '&lt;')}</div>`;
+    }).join('');
+    box.scrollTop = box.scrollHeight;
+  } catch {}
+}
+
+function submitConsole() {
+  const inp = document.getElementById('gcodeInput');
+  const cmd = inp.value.trim();
+  if (!cmd) return;
+  cmdHistory.unshift(cmd);
+  histIdx = -1;
+  inp.value = '';
+  sendGcode(cmd);
+}
+
+function handleConsoleKey(e) {
+  if (e.key === 'Enter') submitConsole();
+  else if (e.key === 'ArrowUp' && cmdHistory.length) {
+    histIdx = Math.min(cmdHistory.length - 1, histIdx + 1);
+    e.target.value = cmdHistory[histIdx];
+  } else if (e.key === 'ArrowDown') {
+    histIdx = Math.max(-1, histIdx - 1);
+    e.target.value = histIdx === -1 ? '' : cmdHistory[histIdx];
+  }
+}
+
+function clearConsole() { document.getElementById('consoleBox').innerHTML = ''; }
+
+// System & Privacy
+async function loadPrivacy() {
+  const box = document.getElementById('privacyReport');
+  try {
+    const p = await apiGet('/opens1/privacy');
+    box.innerHTML = `
+      <div class="audit-row"><span>Zero-Cloud Status</span><span class="${p.zero_cloud_verified ? 'ok' : 'warn'}">${p.zero_cloud_verified ? 'VERIFIED 100% LOCAL' : 'CHECK CONNECTIONS'}</span></div>
+      <div class="audit-row"><span>Stock Cloud Daemons Removed</span><span class="ok">${(p.cloud_daemons_removed || []).join(', ')}</span></div>
+      <div class="audit-row"><span>Running Cloud Processes</span><span class="${(p.running_cloud_daemons || []).length === 0 ? 'ok' : 'warn'}">${(p.running_cloud_daemons || []).length}</span></div>
+      <div class="audit-row"><span>External (Non-LAN) TCP Sockets</span><span class="${(p.external_tcp_connections || []).length === 0 ? 'ok' : 'warn'}">${(p.external_tcp_connections || []).length}</span></div>
+      <div class="audit-row"><span>Vendor servers blocked</span><span class="${p.hosts_sinkhole_active ? 'ok' : 'muted'}">${p.hosts_sinkhole_active ? 'ACTIVE (0.0.0.0)' : 'Standby'}</span></div>
+      <div class="audit-row"><span>Camera Mode</span><span class="ok">${(p.camera && p.camera.protocol) || 'Local V4L2'}</span></div>
+      <div class="audit-row"><span>Stock Firmware Backup</span><span class="${p.stock_backup_available ? 'ok' : 'muted'}">${p.stock_backup_available ? 'Saved (/userdata/opens1/stock_backup)' : 'Not detected'}</span></div>
+    `;
+  } catch {
+    box.textContent = 'Privacy audit unavailable';
+  }
+}
+
+async function scanWifi() {
+  toast('Scanning Wi-Fi...');
+  const res = await apiGet('/opens1/wifi/scan');
+  const list = document.getElementById('wifiScanList');
+  list.innerHTML = (res.networks || []).map(n => `<button class="chip" onclick="document.getElementById('wifiSsid').value='${n.replace(/'/g, "\\'")}'">${n}</button>`).join('') || '<span class="muted">No networks returned</span>';
+}
+
+async function connectWifi() {
+  const ssid = document.getElementById('wifiSsid').value.trim();
+  const password = document.getElementById('wifiPass').value;
+  if (!ssid) { toast('Enter an SSID first'); return; }
+  const r = await apiPost('/opens1/wifi/connect', { ssid, password });
+  toast(r.error ? r.error.message : 'Connecting. If it fails, the printer returns to this network in a minute.');
+}
+
+async function loadConfig() {
+  const ed = document.getElementById('cfgEditor');
+  try {
+    const res = await apiGet('/opens1/config');
+    ed.value = res.content || '';
+  } catch {}
+}
+
+async function saveConfig() {
+  const content = document.getElementById('cfgEditor').value;
+  const res = await apiPost('/opens1/config', { content });
+  toast(res.error ? 'Save error: ' + res.error.message : 'Saved printer.cfg (backup created). Click Firmware Restart to apply.');
+}
+
+async function restartFirmware() {
+  const r = await apiPostGuarded('/printer/firmware_restart');
+  if (!r.cancelled) toast(r.error ? r.error.message : 'Restarting the motion system');
+}
+
+function confirmReboot() {
+  if (confirm('Reboot the Kobra S1 now?')) {
+    apiPostGuarded('/machine/reboot').then(r => { if (!r.cancelled) toast(r.error ? r.error.message : 'Rebooting printer...'); });
+  }
+}
+
+function confirmRestoreStock() {
+  if (confirm('Restore stock Anycubic startup scripts and reboot?')) {
+    apiPostGuarded('/opens1/restore-stock').then(r => { if (!r.cancelled) toast(r.message || r.error?.message || 'Restoring...'); });
+  }
+}
+
+// Local Wi-Fi OTA
+let otaUploadKind = 'bundle';
+
+async function loadOTA() {
+  const box = document.getElementById('otaStatus');
+  if (!box) return;
+  try {
+    const o = await apiGet('/opens1/ota/status');
+    const sha = o.binary_sha256 ? o.binary_sha256.slice(0, 16) + '...' : 'n/a';
+    box.innerHTML = `
+      <div class="audit-row"><span>Firmware / Build</span><span class="ok">Open S1 v${o.version} (${o.build_id || 'dev'})</span></div>
+      <div class="audit-row"><span>Wi-Fi OTA Receiver</span><span class="ok">ACTIVE (Local LAN Only)</span></div>
+      <div class="audit-row"><span>Running Binary SHA-256</span><span class="muted" style="font-family:monospace">${sha}</span></div>
+      <div class="audit-row"><span>Previous Binary Rollback</span><span class="${o.has_prev_binary ? 'ok' : 'muted'}">${o.has_prev_binary ? 'Available' : 'None yet'}</span></div>
+      <div class="audit-row"><span>Last Update</span><span class="muted">${o.last_update || 'Initial install'}</span></div>
+    `;
+  } catch {
+    box.textContent = 'OTA status unavailable';
+  }
+}
+
+function pickOTA(kind) {
+  otaUploadKind = kind;
+  document.getElementById('otaFileInput').click();
+}
+
+async function uploadOTAFile(files) {
+  if (!files || !files.length) return;
+  const f = files[0];
+  const msg = document.getElementById('otaMsg');
+  msg.textContent = `Uploading ${f.name} over Wi-Fi...`;
+  const fd = new FormData();
+  fd.append('file', f);
+  const endpoint = otaUploadKind === 'bundle' ? '/opens1/ota/bundle' : '/opens1/ota/binary';
+  try {
+    const r = await fetch(endpoint, { method: 'POST', body: fd });
+    const j = await r.json();
+    if (j.print_active) { msg.textContent = 'A print is running. Install the update when it is done.'; return; }
+    if (j.error) { msg.textContent = 'OTA Error: ' + j.error.message; return; }
+    msg.textContent = j.message || 'Update applied! Reconnecting in 4s...';
+    toast('Wi-Fi OTA applied — restarting daemon');
+    setTimeout(() => { loadOTA(); pollState(); }, 4500);
+  } catch (e) {
+    msg.textContent = 'OTA upload failed: ' + e.message;
+  }
+}
+
+async function rollbackOTA() {
+  if (!confirm('Go back to the previous version of Open S1?')) return;
+  const r = await apiPostGuarded('/opens1/ota/rollback');
+  if (r.cancelled) return;
+  toast(r.error ? r.error.message : 'Rolling back & restarting...');
+  setTimeout(() => { loadOTA(); pollState(); }, 4500);
+}
+
+// Drag & drop support
+const dz = document.getElementById('dropzone');
+if (dz) {
+  ['dragenter', 'dragover'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.add('drag'); }));
+  ['dragleave', 'drop'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.remove('drag'); }));
+  dz.addEventListener('drop', e => { uploadAndPrint = false; handleFileSelect(e.dataTransfer.files); });
+}
+
+// Skip Failed Objects + Adaptive Bed Mesh
+let lastObjectsData = null;
+
+async function loadObjects() {
+  const canvas = document.getElementById('plateCanvas');
+  if (!canvas) return;
+  try {
+    const d = await apiGet('/opens1/objects');
+    lastObjectsData = d;
+    drawPlateObjects(d);
+  } catch {}
+}
+
+function drawPlateObjects(d) {
+  const canvas = document.getElementById('plateCanvas');
+  const listEl = document.getElementById('objectList');
+  const metaEl = document.getElementById('plateMeta');
+  const planEl = document.getElementById('adaptivePlanTxt');
+  if (!canvas || !d) return;
+
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  const pad = 16;
+  const bedW = (d.bed_size && d.bed_size[0]) || 250;
+  const bedH = (d.bed_size && d.bed_size[1]) || 250;
+  const sx = (W - pad * 2) / bedW;
+  const sy = (H - pad * 2) / bedH;
+  const toX = x => pad + x * sx;
+  const toY = y => H - pad - y * sy;
+
+  ctx.clearRect(0, 0, W, H);
+  // 25mm grid
+  ctx.strokeStyle = currentTheme === 'light' ? '#dcdfd9' : '#343434';
+  ctx.lineWidth = 1;
+  for (let g = 0; g <= bedW; g += 25) {
+    ctx.beginPath(); ctx.moveTo(toX(g), toY(0)); ctx.lineTo(toX(g), toY(bedH)); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(toX(0), toY(g)); ctx.lineTo(toX(bedW), toY(g)); ctx.stroke();
+  }
+  ctx.strokeStyle = currentTheme === 'light' ? '#a3a99e' : '#5a5a5a';
+  ctx.strokeRect(pad, pad, W - pad * 2, H - pad * 2);
+
+  // Adaptive mesh probe footprint box
+  const plan = d.adaptive_plan;
+  if (plan && plan.adaptive && plan.mesh_min && plan.mesh_max) {
+    const x0 = toX(plan.mesh_min[0]), y0 = toY(plan.mesh_max[1]);
+    const x1 = toX(plan.mesh_max[0]), y1 = toY(plan.mesh_min[1]);
+    ctx.save();
+    ctx.setLineDash([5, 4]);
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+    ctx.restore();
+    if (planEl) {
+      planEl.textContent = `Next adaptive probe: [${plan.mesh_min[0]},${plan.mesh_min[1]}] → [${plan.mesh_max[0]},${plan.mesh_max[1]}] (${plan.probe_count[0]}×${plan.probe_count[1]} ${plan.algorithm})`;
+    }
+  } else if (planEl) {
+    planEl.textContent = 'Probes only the print footprint for faster, flatter first layers.';
+  }
+
+  const objs = d.objects || [];
+  objs.forEach(o => {
+    const fill = o.excluded ? 'rgba(239,68,68,0.22)' : (o.current ? 'rgba(255,138,31,0.34)' : 'rgba(56,189,248,0.22)');
+    const stroke = o.excluded ? '#ef4444' : (o.current ? '#ff8a1f' : '#38bdf8');
+    ctx.fillStyle = fill;
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = o.current ? 2.2 : 1.5;
+    if (o.polygon && o.polygon.length >= 3) {
+      ctx.beginPath();
+      o.polygon.forEach((pt, idx) => {
+        if (idx === 0) ctx.moveTo(toX(pt[0]), toY(pt[1]));
+        else ctx.lineTo(toX(pt[0]), toY(pt[1]));
+      });
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    } else if (o.max_x > o.min_x) {
+      const rx = toX(o.min_x), ry = toY(o.max_y);
+      const rw = toX(o.max_x) - rx, rh = toY(o.min_y) - ry;
+      ctx.fillRect(rx, ry, rw, rh);
+      ctx.strokeRect(rx, ry, rw, rh);
+    }
+    if (o.center) {
+      ctx.fillStyle = currentTheme === 'light' ? '#0f172a' : '#f1f5f9';
+      ctx.font = '10px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText((o.name || '').slice(0, 14), toX(o.center[0]), toY(o.center[1]) + 3);
+    }
+  });
+
+  if (metaEl) {
+    metaEl.textContent = objs.length
+      ? `${objs.length} object(s) · ${d.excluded_count || 0} skipped${d.current_object ? ' · Printing: ' + d.current_object : ''}`
+      : (d.filename ? `Active: ${d.filename} (no object labels)` : 'No active print');
+  }
+  if (listEl) {
+    if (!objs.length) {
+      listEl.innerHTML = '<span class="muted">Start a multi-part print sliced with OrcaSlicer "Label objects" enabled to skip failed parts mid-print.</span>';
+    } else {
+      listEl.innerHTML = objs.map(o => {
+        const cls = o.excluded ? 'excluded' : (o.current ? 'current' : '');
+        const tag = o.excluded ? 'SKIPPED' : (o.current ? 'PRINTING' : 'Skip');
+        const safe = (o.name || '').replace(/'/g, "\\'");
+        return `<button class="obj-chip ${cls}" onclick="excludeObject('${safe}', ${!!o.excluded})">${o.name} <small>(${tag})</small></button>`;
+      }).join('');
+    }
+  }
+}
+
+const plateCanvasEl = document.getElementById('plateCanvas');
+if (plateCanvasEl) {
+  plateCanvasEl.addEventListener('click', e => {
+    if (!lastObjectsData || !lastObjectsData.objects || !lastObjectsData.objects.length) return;
+    const rect = plateCanvasEl.getBoundingClientRect();
+    const px = ((e.clientX - rect.left) / rect.width) * plateCanvasEl.width;
+    const py = ((e.clientY - rect.top) / rect.height) * plateCanvasEl.height;
+    const pad = 16, bedW = 250, bedH = 250;
+    const bx = ((px - pad) / (plateCanvasEl.width - pad * 2)) * bedW;
+    const by = ((plateCanvasEl.height - pad - py) / (plateCanvasEl.height - pad * 2)) * bedH;
+    const hit = lastObjectsData.objects.find(o => bx >= o.min_x && bx <= o.max_x && by >= o.min_y && by <= o.max_y);
+    if (hit) excludeObject(hit.name, !!hit.excluded);
+  });
+}
+
+async function excludeObject(name, alreadyExcluded) {
+  if (alreadyExcluded) { toast(name + ' is already skipped'); return; }
+  if (!confirm(`Skip failed object "${name}"?\n\nThe printer will stop printing this object and continue all remaining parts on the bed.`)) return;
+  const r = await apiPost('/opens1/objects/exclude', { name });
+  toast(r.error ? 'Skip failed: ' + r.error.message : 'Skipped object: ' + name);
+  loadObjects();
+}
+
+async function setAdaptiveMesh(enabled) {
+  await apiPost('/opens1/settings', { adaptive_mesh_enabled: !!enabled });
+  toast(enabled ? 'Adaptive Bed Mesh ON (auto-probes print area)' : 'Adaptive Bed Mesh OFF');
+}
+
+async function runAdaptiveMesh(highRes) {
+  const msg = highRes ? 'Starting 7×7 High-Res Bicubic Bed Leveling...' : 'Starting KAMP Adaptive Bed Mesh...';
+  toast(msg);
+  const r = await apiPost('/opens1/mesh/adaptive', { high_res: !!highRes, home_first: true, save: !!highRes });
+  toast(r.error ? 'Mesh error: ' + r.error.message : (highRes ? '7×7 High-Res mesh saved!' : 'Adaptive bed mesh complete!'));
+}
+
+// Phase 2: Speed Modes, Auto Calibration Suite & Smart ACE Pro-Mode
+async function setSpeedMode(mode) {
+  toast('Switching to ' + mode.toUpperCase() + ' speed mode...');
+  const r = await apiPost('/opens1/speed', { mode });
+  if (r.error) { toast('Speed mode error: ' + r.error.message); return; }
+  document.querySelectorAll('.speed-chip').forEach(b => b.classList.toggle('active', b.dataset.mode === mode));
+  const sv = document.getElementById('speedVal');
+  const sl = document.getElementById('speedSlider');
+  if (sv && r.percent) sv.textContent = r.percent + '%';
+  if (sl && r.percent) sl.value = r.percent;
+  toast(`Speed mode: ${mode.toUpperCase()} (${r.percent}%)`);
+}
+
+async function loadCalibration() {
+  const row = document.getElementById('calInfoRow');
+  if (!row) return;
+  try {
+    const c = await apiGet('/opens1/calibrate/info');
+    row.innerHTML = `
+      <div><span class="muted">Input Shaper X:</span> <strong>${c.shaper_type_x || 'mzv'} @ ${c.shaper_freq_x || '60'} Hz</strong></div>
+      <div><span class="muted">Input Shaper Y:</span> <strong>${c.shaper_type_y || 'mzv'} @ ${c.shaper_freq_y || '60'} Hz</strong></div>
+      <div><span class="muted">Installed Nozzle:</span> <strong>${c.nozzle_diameter || 0.4} mm (${c.nozzle_material || 'std'})</strong></div>
+      <div><span class="muted">Dynamic PA:</span> <strong>${c.dyna_pa_enabled ? 'ON' : 'OFF'} (PA ${Number(c.pressure_advance || 0).toFixed(3)})</strong></div>
+    `;
+    document.querySelectorAll('.nozzle-chip').forEach(b =>
+      b.classList.toggle('active', Math.abs(Number(b.dataset.nozzle) - Number(c.nozzle_diameter || 0)) < 0.001));
+    const banner = document.getElementById('fix06Banner');
+    if (banner) banner.style.display = c.needs_06mm_pa_fix ? 'flex' : 'none';
+    const ps = document.getElementById('paSlider');
+    const pv = document.getElementById('paLiveVal');
+    if (ps && c.pressure_advance !== undefined) ps.value = c.pressure_advance;
+    if (pv && c.pressure_advance !== undefined) pv.textContent = Number(c.pressure_advance).toFixed(3);
+  } catch {}
+}
+
+async function runCal(kind, save) {
+  toast('Running calibration: ' + kind + '...');
+  const r = await apiPost('/opens1/calibrate/run', { kind, save: !!save });
+  toast(r.error ? 'Calibration error: ' + r.error.message : (r.message || 'Calibration complete: ' + kind));
+  loadCalibration();
+}
+
+async function setLivePA(val) {
+  const r = await apiPost('/opens1/calibrate/run', { kind: 'set_pa', advance: Number(val) });
+  toast(r.error ? r.error.message : 'Pressure Advance set to ' + Number(val).toFixed(3));
+}
+
+function updateFlushLabel(val) {
+  const v = Number(val);
+  const el = document.getElementById('flushVal');
+  const sv = document.getElementById('flushSave');
+  if (el) el.textContent = v.toFixed(2) + '×';
+  if (sv) {
+    const diff = Math.round((1 - v / 1.5) * 100);
+    sv.textContent = diff > 0 ? `(saves ~${diff}% purge vs 1.50× stock)` : `(vs 1.50× stock)`;
+  }
+}
+
+async function loadAceConfig() {
+  try {
+    const c = await apiGet('/opens1/ace/config');
+    const ar = document.getElementById('aceAutoRefill');
+    const fl = document.getElementById('flushSlider');
+    if (ar) ar.checked = !!c.auto_refill;
+    if (fl && c.flush_multiplier) { fl.value = c.flush_multiplier; updateFlushLabel(c.flush_multiplier); }
+  } catch {}
+}
+
+async function saveAceConfig() {
+  const auto_refill = !!document.getElementById('aceAutoRefill')?.checked;
+  const flush_multiplier = Number(document.getElementById('flushSlider')?.value || 1.0);
+  const r = await apiPost('/opens1/ace/config', { auto_refill, flush_multiplier });
+  toast(r.error ? 'ACE config error: ' + r.error.message : `ACE Pro saved (Refill:${auto_refill?'ON':'OFF'}, Flush:${flush_multiplier.toFixed(2)}×)`);
+}
+
+async function aceAction(action, slot) {
+  toast(`ACE Pro: ${action}...`);
+  const r = await apiPost('/opens1/ace/action', { action, slot });
+  toast(r.error ? 'ACE error: ' + r.error.message : `ACE Pro ${action} done`);
+}
+
+// Phase 3: Local Timelapse & Local CV Spaghetti Detection
+function renderVisionStatus(v) {
+  const txt = document.getElementById('spagScoreTxt');
+  if (txt) {
+    const m = v.metrics || {};
+    txt.textContent = `Anomaly: ${v.anomaly_score || 0}/100 · Edges: ${m.edge_density || 0}%${v.recording ? ' · REC ' + v.frames_recorded + 'f' : ''}`;
+  }
+  const ban = document.getElementById('spaghettiAlertBanner');
+  const at = document.getElementById('spaghettiAlertTxt');
+  if (ban && at) {
+    ban.style.display = v.alert_active ? 'flex' : 'none';
+    at.textContent = v.alert_message || '';
+  }
+}
+
+async function saveVisionSettings() {
+  const spaghetti_enabled = !!document.getElementById('spaghettiToggle')?.checked;
+  const spaghetti_auto_pause = !!document.getElementById('spaghettiPauseToggle')?.checked;
+  const spaghetti_sensitivity = Number(document.getElementById('spagSensSlider')?.value || 60);
+  const timelapse_enabled = !!document.getElementById('timelapseToggle')?.checked;
+  await apiPost('/opens1/settings', { spaghetti_enabled, spaghetti_auto_pause, spaghetti_sensitivity, timelapse_enabled });
+  toast('Saved local vision & timelapse settings');
+}
+
+async function runSpaghettiScan() {
+  toast('Running local CV camera scan...');
+  const r = await apiPost('/opens1/spaghetti/scan');
+  if (r.error) { toast('CV scan error: ' + r.error.message); return; }
+  renderVisionStatus(r);
+  toast(`CV Scan: Anomaly ${r.anomaly_score || 0}/100 (Edges ${(r.metrics && r.metrics.edge_density) || 0}%)`);
+}
+
+async function resetSpaghetti() {
+  const r = await apiPost('/opens1/spaghetti/reset');
+  renderVisionStatus(r);
+  toast('CV baseline reset & alert cleared');
+}
+
+async function takeTimelapseSnap() {
+  toast('Capturing local timelapse clip...');
+  const r = await apiPost('/opens1/timelapse/snap');
+  toast(r.error ? 'Snap failed: ' + r.error.message : 'Saved local timelapse: ' + (r.file || 'frame appended'));
+  loadTimelapses();
+}
+
+async function loadTimelapses() {
+  const box = document.getElementById('timelapseList');
+  if (!box) return;
+  try {
+    const res = await apiGet('/opens1/timelapse/list');
+    const files = timelapses = res.files || [];
+    if (!files.length) { box.innerHTML = '<span class="muted">No local timelapses yet — enable recording or click Test Snap.</span>'; return; }
+    box.innerHTML = files.map((f, i) => {
+      const recording = res.status && res.status.recording && res.status.recording_file === f.name;
+      const thumb = f.thumb_url ? `<img src="${esc(f.thumb_url)}" alt="" loading="lazy" />` : '';
+      return `<div class="tl-item">
+        <button class="tl-play" onclick="openPlayer(${i})" title="Play">${thumb}<svg class="ico" viewBox="0 0 24 24"><path d="M8 5l11 7-11 7V5z"/></svg></button>
+        <div class="tl-name"><span>${esc(timelapseName(f.name))}</span><small class="muted">${recording ? 'Recording now' : new Date(f.modified * 1000).toLocaleDateString() + ' · ' + fmtSize(f.size)}</small></div>
+        <div class="btn-group">
+          <a class="btn btn-sm btn-plain" href="${esc(f.url)}" download>Save</a>
+          ${recording ? '' : `<button class="btn btn-sm btn-danger-outline" onclick="deleteTimelapse('${esc(f.name)}')">Delete</button>`}
+        </div>
+      </div>`;
+    }).join('');
+  } catch {}
+}
+
+async function deleteTimelapse(name) {
+  await fetch('/opens1/timelapse/file/' + encodeURIComponent(name), { method: 'DELETE' });
+  toast('Deleted timelapse ' + name);
+  loadTimelapses();
+}
+
+// Phase 4: OpenS1 HMS Health & Maintenance Tracker
+function renderHMS(h) {
+  const pill = document.getElementById('hmsScorePill');
+  if (pill) {
+    pill.textContent = `${h.health_score}% ${h.status || 'Healthy'}`;
+    pill.className = 'pill ' + (h.health_score >= 85 ? 'pill-green' : 'pill-red');
+  }
+  const list = document.getElementById('hmsAlertList');
+  if (list) {
+    const alerts = h.alerts || [];
+    if (!alerts.length) {
+      list.innerHTML = '<div class="audit-row"><span class="ok">All systems nominal — zero active faults</span><span class="muted">HMS Clear</span></div>';
+    } else {
+      list.innerHTML = alerts.map(a => `
+        <div class="hms-card ${a.severity}">
+          <div>
+            <div class="hms-title">[${esc(a.code)}] ${esc(a.title)}</div>
+            <div class="hms-desc">${esc(a.description)}</div>
+          </div>
+          ${a.fix_action ? `<button class="btn btn-sm btn-primary" onclick="runHMSFix('${a.fix_action}')">${a.fix_label || 'Fix'}</button>` : ''}
+        </div>`).join('');
+    }
+  }
+  const sg = document.getElementById('hmsStatsGrid');
+  if (sg && h.stats) {
+    sg.innerHTML = `
+      <div><span class="muted">Total Print Time:</span> <strong>${h.stats.total_print_hours || 0} hrs</strong></div>
+      <div><span class="muted">Nozzle Hours:</span> <strong>${h.stats.nozzle_hours || 0} hrs</strong></div>
+      <div><span class="muted">Filament Used:</span> <strong>${h.stats.filament_meters || 0} m</strong></div>
+      <div><span class="muted">Completed / Canceled:</span> <strong>${h.stats.prints_completed || 0} / ${h.stats.prints_canceled || 0}</strong></div>
+    `;
+  }
+  const ml = document.getElementById('maintList');
+  if (ml && h.maintenance) {
+    ml.innerHTML = h.maintenance.map(m => `
+      <div class="audit-row">
+        <div>
+          <strong>${m.name}</strong>
+          <div class="muted" style="font-size:11.5px">${m.remaining_hours}h remaining of ${m.interval_hours}h interval (${m.percent_used}% used)</div>
+        </div>
+        <button class="btn btn-sm ${m.due ? 'btn-primary' : 'btn-plain'}" onclick="markServiced('${m.id}')">${m.due ? 'Due · Mark Done' : 'Reset'}</button>
+      </div>`).join('');
+  }
+}
+
+async function loadHMS() {
+  try { renderHMS(await apiGet('/opens1/hms')); } catch {}
+}
+
+async function runHMSFix(action) {
+  toast('Running HMS fix: ' + action + '...');
+  const r = await apiPostGuarded('/opens1/hms/fix', { action });
+  if (r.cancelled) return;
+  toast(r.error ? 'HMS fix error: ' + r.error.message : (r.message || 'HMS fix applied'));
+  loadHMS();
+  loadCalibration();
+}
+
+async function markServiced(item) {
+  const r = await apiPost('/opens1/hms/service', { item });
+  renderHMS(r);
+  toast('Maintenance timer reset');
+}
+
+// Configurable Bed Mesh Grid Selector (5x5, 6x6, 7x7, 8x8, 9x9)
+function updateMeshGridUI(sz) {
+  selectedMeshGrid = Math.max(5, Math.min(9, Number(sz) || 5));
+  const pts = selectedMeshGrid * selectedMeshGrid;
+  const alg = selectedMeshGrid >= 6 ? 'bicubic' : 'lagrange';
+  document.querySelectorAll('.mesh-chip').forEach(b => b.classList.toggle('active', Number(b.dataset.grid) === selectedMeshGrid));
+  const btn = document.getElementById('runMeshBtn');
+  if (btn) btn.textContent = `Run ${selectedMeshGrid}×${selectedMeshGrid} Bed Level`;
+  const ql = document.getElementById('qLevelLbl');
+  if (ql) ql.textContent = `Level ${selectedMeshGrid}×${selectedMeshGrid}`;
+  const hint = document.getElementById('meshGridHint');
+  if (hint) hint.textContent = `${pts} probe points · ${alg}`;
+  const rmg = document.getElementById('railMeshGrid');
+  if (rmg) rmg.textContent = `${selectedMeshGrid}×${selectedMeshGrid}`;
+}
+
+async function selectMeshGrid(sz) {
+  updateMeshGridUI(sz);
+  const r = await apiPost('/opens1/mesh/grid', { size: selectedMeshGrid, run_now: false });
+  toast(r.error ? 'Grid error: ' + r.error.message : (r.message || `Bed mesh grid set to ${selectedMeshGrid}×${selectedMeshGrid}`));
+}
+
+async function runSelectedMeshGrid() {
+  const sz = selectedMeshGrid;
+  toast(`Starting ${sz}×${sz} (${sz * sz} pts) Bed Leveling...`);
+  const r = await apiPost('/opens1/mesh/grid', { size: sz, run_now: true, home_first: true, save: true });
+  toast(r.error ? 'Bed mesh error: ' + r.error.message : `${sz}×${sz} Bed Mesh complete & saved!`);
+}
+

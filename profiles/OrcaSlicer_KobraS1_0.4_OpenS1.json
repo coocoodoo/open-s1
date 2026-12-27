@@ -1,0 +1,133 @@
+{
+  "type": "machine",
+  "from": "User",
+  "instantiation": "true",
+  "version": "2.4.0.9",
+  "inherits": "MyKlipper 0.4 nozzle",
+  "name": "Kobra S1 0.4 nozzle (OpenS1)",
+  "printer_settings_id": "Kobra S1 0.4 nozzle (OpenS1)",
+  "host_type": "octoprint",
+  "print_host": "opens1.local:7125",
+  "print_host_webui": "http://opens1.local",
+  "gcode_flavor": "klipper",
+  "nozzle_diameter": [
+    "0.4"
+  ],
+  "nozzle_type": [
+    "undefine"
+  ],
+  "printable_area": [
+    "0x0",
+    "250x0",
+    "250x250",
+    "0x250"
+  ],
+  "printable_height": "250",
+  "max_layer_height": [
+    "0.28"
+  ],
+  "min_layer_height": [
+    "0.08"
+  ],
+  "auxiliary_fan": "1",
+  "support_air_filtration": "1",
+  "single_extruder_multi_material": "1",
+  "use_relative_e_distances": "1",
+  "machine_max_speed_x": [
+    "600",
+    "300"
+  ],
+  "machine_max_speed_y": [
+    "600",
+    "300"
+  ],
+  "machine_max_speed_z": [
+    "15",
+    "7.5"
+  ],
+  "machine_max_speed_e": [
+    "600",
+    "300"
+  ],
+  "machine_max_acceleration_x": [
+    "20000",
+    "20000"
+  ],
+  "machine_max_acceleration_y": [
+    "20000",
+    "20000"
+  ],
+  "machine_max_acceleration_z": [
+    "1000",
+    "1000"
+  ],
+  "machine_max_acceleration_e": [
+    "20000",
+    "20000"
+  ],
+  "machine_max_acceleration_extruding": [
+    "20000",
+    "20000"
+  ],
+  "machine_max_acceleration_retracting": [
+    "20000",
+    "20000"
+  ],
+  "machine_max_acceleration_travel": [
+    "20000",
+    "20000"
+  ],
+  "machine_max_jerk_x": [
+    "15",
+    "15"
+  ],
+  "machine_max_jerk_y": [
+    "15",
+    "15"
+  ],
+  "machine_max_jerk_z": [
+    "15",
+    "15"
+  ],
+  "machine_max_jerk_e": [
+    "15",
+    "15"
+  ],
+  "retraction_length": [
+    "0.8"
+  ],
+  "retraction_speed": [
+    "30"
+  ],
+  "deretraction_speed": [
+    "0"
+  ],
+  "z_hop": [
+    "0.4"
+  ],
+  "z_hop_types": [
+    "Slope Lift"
+  ],
+  "retract_lift_above": [
+    "0.3"
+  ],
+  "retract_lift_below": [
+    "249"
+  ],
+  "retraction_minimum_travel": [
+    "1"
+  ],
+  "wipe": [
+    "1"
+  ],
+  "wipe_distance": [
+    "2"
+  ],
+  "thumbnails": "300x300/PNG",
+  "machine_start_gcode": "; Kobra S1 stock start: heat, wipe, home, auto Z-offset, load bed mesh\nG9111 bedTemp=[bed_temperature_initial_layer_single] extruderTemp=[nozzle_temperature_initial_layer]\nM117",
+  "before_layer_change_gcode": "{if layer_num==0} ; PURGE LINE\nM204 P500\nSET_VELOCITY_LIMIT SQUARE_CORNER_VELOCITY=9\nG1 Z0.50 F900 ; for object exclusion\nG1 X89.365 Y255 F18000\nG1 Z.25 F900\nG1 E0.8 F2400\nG1 E0.6 F2400\nG1 F3000\nG1 X158.835 Y255 E3.72454\nG1 X158.835 Y255.45 E.0252\nG1 X89.365 Y255.45 E3.72454\nG1 X89.365 Y255.02 E.02305\nG1 Z0.5 F600\n{endif}\n;BEFORE_LAYER_CHANGE\n;[layer_z]\nG92 E0",
+  "layer_change_gcode": "; AFTER_LAYER_CHANGE [layer_num] @ [layer_z]mm",
+  "change_filament_gcode": "T[next_extruder]",
+  "machine_pause_gcode": "M600",
+  "machine_end_gcode": "G92 E0\nG1 E-2 F3000\n{if max_layer_z < max_print_height-1}G1 Z{z_offset+min(max_layer_z+2, max_print_height)} F900 ; Move print head further up{endif} \nG1 F12000; present print\nG1 X44;  throw_position_x\nG1 Y270; throw_position_y\nM140 S0 ; turn off heatbed\nM104 S0 ; turn off temperature\nM106 P1 S0 ; turn off fan\nM106 P2 S0\nM106 P3 S0\nM84; disable motors                  \n; disable stepper motors"
+}

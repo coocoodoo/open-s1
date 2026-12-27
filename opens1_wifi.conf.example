@@ -1,0 +1,11 @@
+ctrl_interface=/var/run/wpa_supplicant
+update_config=1
+
+# Optional USB Wi-Fi override:
+# Rename this file to "opens1_wifi.conf", edit your SSID/PSK below,
+# and drop it onto the root of a FAT32 USB drive before powering on.
+network={
+	ssid="YOUR_WIFI_NAME"
+	psk="YOUR_WIFI_PASSWORD"
+	key_mgmt=WPA-PSK
+}

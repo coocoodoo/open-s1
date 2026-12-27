@@ -1,0 +1,22 @@
+# built files
+/build/
+/dist/
+__pycache__/
+*.exe
+*.swu
+*.tar.gz
+
+# never publish: the manufacturer's update password, keys, and files from a real printer
+swu_password.txt
+ota.token
+wpa_supplicant.conf
+opens1_wifi.conf
+printer.cfg
+printer.cfg.bak
+settings.json
+history.json
+*.gcode
+
+# local tools
+/graphify-out/
+.claude/

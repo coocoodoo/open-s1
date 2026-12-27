@@ -1,0 +1,24 @@
+127.0.0.1       localhost
+127.0.1.1       KobraS1-OpenS1
+
+# OpenS1: vendor cloud and telemetry domains are not reachable from the printer
+0.0.0.0         mqtt.anycubic.com
+0.0.0.0         mqtt-test.anycubic.com
+0.0.0.0         mqtt-universe.anycubic.com
+0.0.0.0         mqtt-universe-test.anycubic.com
+0.0.0.0         mqtt-universe-testnew.anycubic.com
+0.0.0.0         cloud-platform.anycubicloud.com
+0.0.0.0         cloud-universe.anycubic.com
+0.0.0.0         cloud-universe-test.anycubic.com
+0.0.0.0         cdn.anycubic-cloud.anycubicloud.com
+0.0.0.0         cdn.cloud-universe.anycubic.com
+0.0.0.0         ntp.anycubic.com
+0.0.0.0         ntp.aliyun.com
+0.0.0.0         aliyun.com
+0.0.0.0         www.baidu.com
+0.0.0.0         dldir1.qq.com
+0.0.0.0         weixin.qq.com
+0.0.0.0         www.makeronline.com
+0.0.0.0         api.agora.io
+0.0.0.0         ap.agora.io
+0.0.0.0         logservice.agora.io
