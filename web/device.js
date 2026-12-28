@@ -57,6 +57,7 @@ function renderJob(data) {
   badge.className = 'badge' + (job.paused ? ' warn-badge' : busy ? ' on' : job.state === 'error' || job.state === 'cancelled' ? ' bad' : '');
   $('printFilename').textContent = hasJob ? shortName(job.file) : 'No print running';
   const pct = hasJob ? Math.floor((job.progress || 0) * 100) : 0;
+  $('jobMeta').hidden = $('jobBar').hidden = !!job.task; // leveling and the like have no percentage or layers
   $('progressFill').style.width = pct + '%';
   $('progressPct').textContent = pct + '%';
   $('printTime').textContent = fmtTime(job.elapsed);
@@ -67,13 +68,15 @@ function renderJob(data) {
   $('jobMaterial').innerHTML = hasJob ? (job.colors || []).map(c => `<i class="swatch" style="background:rgb(${c.map(Number).join(',')})"></i>`).join('') + esc(job.material || '') : '';
   $('btnPause').hidden = !busy || job.paused || job.state === 'preparing';
   $('btnResume').hidden = !job.paused;
-  $('btnCancel').hidden = !busy;
+  $('btnCancel').hidden = !busy || !job.can_stop;
   $('btnSkip').hidden = !busy || job.state === 'preparing';
   $('btnFiles').hidden = busy;
 
-  document.title = busy ? `${pct}% ${shortName(job.file)}` : 'Open S1 · Kobra S1';
+  document.title = busy ? (job.task ? '' : pct + '% ') + shortName(job.file) : 'Open S1 · Kobra S1';
   renderResume(data);
-  showJobModel(job, hasJob);
+  renderCalibration(data);
+  fillTestSources(data);
+  showJobModel(job, hasJob && !job.task);
   const gm = (data.status && data.status.gcode_move) || {}, p = gm.gcode_position;
   jobView.setHead(busy && job.state === 'printing' && job.layer > 0 && p ? [p[0], p[1], p[2]] : null);
 }
@@ -88,7 +91,8 @@ async function showJobModel(job, hasJob) {
     shownKey = shownFile = null;
     jobView.setModel(null);
     showImage(poster, ''); showImage(thumb, '');
-    msg.textContent = 'Start a print to see it here in 3D';
+    msg.textContent = job.task ? `${job.file}: ${job.stage}` : 'Start a print to see it here in 3D';
+    msg.classList.toggle('stage-big', !!job.task);
     msg.hidden = false; $('layerBar').hidden = true;
     return;
   }
@@ -317,7 +321,7 @@ function renderFiles() {
 // Print dialog
 // ---------------------------------------------------------------------------
 
-let dialogFile = null;
+let dialogFile = null, dialogCheck = null;
 
 async function openPrintDialog(index) {
   const f = dialogFile = fileList[index], s = (lastState && lastState.settings) || {};
@@ -325,6 +329,9 @@ async function openPrintDialog(index) {
   $('dialogName').textContent = shortName(f.path);
   $('dialogFacts').innerHTML = [f.estimated_time && ['Time', shortTime(f.estimated_time)], f.layer_height && ['Layer height', f.layer_height + ' mm'], f.filament_total && ['Filament', (f.filament_total / 1000).toFixed(1) + ' m'], ['Size', fmtSize(f.size)]]
     .filter(Boolean).map(([k, v]) => `<div><span>${k}</span><strong>${esc(v)}</strong></div>`).join('');
+  dialogCheck = null;
+  $('dlgCalMode').value = s.auto_calibrate ? 'auto' : 'manual';
+  renderCalChoice(null);
   $('dlgLevel').checked = !!s.print_auto_level;
   $('dlgFlow').checked = !!s.print_flow_cal;
   $('dlgVib').checked = !!s.print_vibration_cal;
@@ -365,7 +372,10 @@ async function openPrintDialog(index) {
 
 async function loadSlotChoice(f) {
   const c = await apiGet('/opens1/print/check?filename=' + encodeURIComponent(f.path)).catch(() => null);
-  if (!c || c.error && !c.slots || !c.ace_active || dialogFile !== f) return;
+  if (!c || dialogFile !== f) return;
+  dialogCheck = c;
+  renderCalChoice(c);
+  if (c.error && !c.slots || !c.ace_active) return;
   const a = c.analysis || {}, tools = a.tools && a.tools.length ? a.tools : [0];
   $('dialogSlots').innerHTML = tools.map(t => {
     const auto = c.mapping ? c.mapping[t] : undefined;
@@ -395,9 +405,11 @@ async function printFromDialog() {
   }
   $('dialogPrint').disabled = true;
   $('dialogNote').textContent = 'Checking the file';
-  const opt = { print_auto_level: $('dlgLevel').checked, print_flow_cal: $('dlgFlow').checked, print_vibration_cal: $('dlgVib').checked, timelapse_enabled: $('dlgTimelapse').checked };
+  const mode = $('dlgCalMode').value, opt = { timelapse_enabled: $('dlgTimelapse').checked };
+  if (mode !== 'skip') opt.auto_calibrate = mode === 'auto'; // skipping counts for this print only
+  if (mode === 'manual') Object.assign(opt, { print_auto_level: $('dlgLevel').checked, print_flow_cal: $('dlgFlow').checked, print_vibration_cal: $('dlgVib').checked });
   let r = await apiPost('/opens1/settings', opt);
-  if (!r.error) r = await apiPost('/printer/print/start', chosen ? { filename: f.path, slots } : { filename: f.path });
+  if (!r.error) r = await apiPost('/printer/print/start', { filename: f.path, calibration: mode, ...(chosen ? { slots } : {}) });
   $('dialogPrint').disabled = false;
   if (r.error) { $('dialogNote').textContent = r.error.message; return; }
   $('printDialog').close();

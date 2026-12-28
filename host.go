@@ -200,25 +200,74 @@ func buildWPAConfig(ssid, password string) (string, error) {
 
 // switchWifi tries a new network and goes back to the old one if it does not connect. A typing
 // mistake would otherwise cut the printer off until someone comes with a USB stick.
+//
+// While the new network is tried, the one from before waits in a file next to it. Before 1.1.13
+// it was only in memory: a power cut during the try left the printer with a network it had never
+// reached, and a power cut during the write with none at all.
 func switchWifi(path, cfg string, reconnect func(), online func() bool, wait time.Duration) error {
 	old, readErr := os.ReadFile(path)
-	if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
+	had := readErr == nil && len(old) > 0
+	if had {
+		if err := writeSynced(path+wifiKept, old, 0600); err != nil {
+			return err
+		}
+	}
+	if err := replaceFile(path, []byte(cfg), 0600); err != nil {
+		_ = os.Remove(path + wifiKept)
 		return err
 	}
 	reconnect()
 	for end := time.Now().Add(wait); time.Now().Before(end); time.Sleep(wait / 30) {
 		if online() {
+			_ = os.Remove(path + wifiKept)
 			return nil
 		}
 	}
-	if readErr != nil || len(old) == 0 {
+	if !had {
 		return errors.New("no connection, and there is no earlier network to go back to")
 	}
-	if err := os.WriteFile(path, old, 0600); err != nil {
+	if err := replaceFile(path, old, 0600); err != nil {
 		return err
 	}
+	_ = os.Remove(path + wifiKept)
 	reconnect()
 	return errors.New("could not connect, went back to the previous network")
+}
+
+const wifiKept = ".before" // the network from before a change, while the new one is tried
+
+// replaceFile puts new content in a file in one step: after a power cut it holds the old content
+// or the new, never half of either.
+func replaceFile(path string, data []byte, mode os.FileMode) error {
+	tmp := path + ".tmp"
+	if err := writeSynced(tmp, data, mode); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// restoreWifi is for the start of the printer: a change of network that was never finished,
+// because the power went or the printer was switched off while it tried, is taken back.
+func restoreWifi(path string) bool {
+	old, err := os.ReadFile(path + wifiKept)
+	if err != nil {
+		return false
+	}
+	if len(old) > 0 {
+		if err := replaceFile(path, old, 0600); err != nil {
+			return false
+		}
+	}
+	_ = os.Remove(path + wifiKept)
+	return true
+}
+
+func wifiReconnect() {
+	_ = exec.Command("sh", "-c", "ip addr flush dev wlan0 2>/dev/null; wpa_cli -i wlan0 reconfigure; killall udhcpc 2>/dev/null; udhcpc -b -i wlan0 >/tmp/udhcpc.log 2>&1 &").Run()
 }
 
 const wpaConfigPath = "/userdata/wifi_cfg/wpa_supplicant.conf"
@@ -229,16 +278,29 @@ func (s *OpenS1Server) connectWifi(ssid, password string) error {
 		return err
 	}
 	_ = os.MkdirAll(filepath.Dir(wpaConfigPath), 0755)
+	return s.changeWifi(wpaConfigPath, cfg, ssid, wifiReconnect, func() bool {
+		out, _ := exec.Command("wpa_cli", "-i", "wlan0", "status").CombinedOutput()
+		return strings.Contains(string(out), "wpa_state=COMPLETED") && getLocalIP() != ""
+	}, 60*time.Second)
+}
+
+// changeWifi tries a network in the background, one at a time. A second change that began while
+// the first was still being tried took the network of the first for the one to go back to. A
+// double click on the button with a wrong password left the printer on a network it had never
+// reached, with nothing to go back to.
+func (s *OpenS1Server) changeWifi(path, cfg, ssid string, reconnect func(), online func() bool, wait time.Duration) error {
+	if !s.wifiBusy.CompareAndSwap(false, true) {
+		return errors.New("another network is still being tried. Wait for the message about it")
+	}
 	go func() {
-		err := switchWifi(wpaConfigPath, cfg, func() {
-			_ = exec.Command("sh", "-c", "ip addr flush dev wlan0 2>/dev/null; wpa_cli -i wlan0 reconfigure; killall udhcpc 2>/dev/null; udhcpc -b -i wlan0 >/tmp/udhcpc.log 2>&1 &").Run()
-		}, func() bool {
-			out, _ := exec.Command("wpa_cli", "-i", "wlan0", "status").CombinedOutput()
-			return strings.Contains(string(out), "wpa_state=COMPLETED") && getLocalIP() != ""
-		}, 60*time.Second)
+		defer s.wifiBusy.Store(false)
+		err := switchWifi(path, cfg, reconnect, online, wait)
 		if err != nil {
 			log.Printf("[wifi] %s: %v", ssid, err)
+			s.notices.add(Notice{Title: "Wi-Fi did not connect", Text: "The printer could not join " + ssid + " and went back to the network from before. Check the password."})
+			return
 		}
+		s.notices.add(Notice{Title: "Wi-Fi connected", Text: fmt.Sprintf("The printer is on %s now. Its address is %s.", ssid, getLocalIP()), OK: true})
 	}()
 	return nil
 }

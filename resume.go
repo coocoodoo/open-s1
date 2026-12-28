@@ -42,7 +42,11 @@ func (s *OpenS1Server) tickResume() {
 	if ps, _ := st["print_stats"].(map[string]any); len(ps) == 0 {
 		return
 	}
-	active := s.activePrintState() != "" || s.prep.snapshot()["active"] == true
+	// Only a print settles the question. Loading a spool or leveling the bed before answering
+	// took the offer away until the printer was switched off and on again.
+	ps, _ := st["print_stats"].(map[string]any)
+	prep := s.prep.snapshot()
+	active := s.activePrintState() != "" && !ownJob(toString(ps["filename"])) || prep["active"] == true && prep["task"] != true
 	r := &s.resume
 	r.mu.Lock()
 	if active {
@@ -56,12 +60,14 @@ func (s *OpenS1Server) tickResume() {
 	if !due {
 		return
 	}
-	info, err := s.queryResume()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !r.settled && err == nil {
-		r.info = info
-	}
+	inBackground(func() { // not in the loop that runs once a second, see tickZTrim
+		info, err := s.queryResume()
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if !r.settled && err == nil {
+			r.info = info
+		}
+	})
 }
 
 // queryResume returns nil without an error when there is nothing to continue.
@@ -88,6 +94,9 @@ func (s *OpenS1Server) queryResume() (*ResumeInfo, error) {
 		return nil, nil
 	}
 	path := filepath.ToSlash(rec.GcodePath)
+	if ownJob(path) { // a calibration is simply started again
+		return nil, s.klipper.RunGcode("SDCARD_RESUME_PRINT enable=0")
+	}
 	clean := ""
 	for _, rel := range []string{strings.TrimPrefix(path, strings.TrimSuffix(filepath.ToSlash(s.gcodeDir), "/")+"/"), filepath.Base(path)} {
 		if full, c, err := s.safeGcodePath(rel); err == nil && fileExists(full) {
@@ -142,6 +151,8 @@ func (s *OpenS1Server) answerResume(goOn bool) error {
 	}
 	log.Printf("[resume] %s", cmd)
 	done := make(chan error, 1)
+	var told sync.Mutex // guards late, and the handing over of the result
+	late := false       // the user was told "it goes on" already
 	go func() {
 		err := s.klipper.RunGcode(cmd) // heating is part of it, so this can take minutes
 		r.mu.Lock()
@@ -153,17 +164,39 @@ func (s *OpenS1Server) answerResume(goOn bool) error {
 		if err != nil {
 			log.Printf("[resume] %v", err)
 		}
+		told.Lock()
+		if err != nil && late && goOn {
+			// A refusal after minutes of heating: before 1.1.13 the printer went idle and
+			// nothing said why.
+			s.notices.add(Notice{Title: "The print was not continued", Text: sentence(ExplainEngineError(err))})
+			TriggerBuzzer(400)
+		}
 		done <- err
+		told.Unlock()
 	}()
+	wait := time.NewTimer(resumeAnswerWait)
+	defer wait.Stop()
 	select {
 	case err := <-done:
 		if err != nil {
 			return errors.New(ExplainEngineError(err))
 		}
-	case <-time.After(5 * time.Second): // no refusal so far: it is heating
+	case <-wait.C: // no refusal so far: it is heating
+		told.Lock()
+		late = true
+		told.Unlock()
+		select {
+		case err := <-done: // it came in this very moment
+			if err != nil {
+				return errors.New(ExplainEngineError(err))
+			}
+		default:
+		}
 	}
 	return nil
 }
+
+var resumeAnswerWait = 5 * time.Second // shortened by tests
 
 func (s *OpenS1Server) resuming() bool {
 	s.resume.mu.Lock()

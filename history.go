@@ -47,15 +47,16 @@ type HistoryService struct {
 	path string
 	pics string
 
-	mu      sync.Mutex
-	jobs    []HistoryJob // newest first
-	current bool         // jobs[0] is running
+	mu        sync.Mutex
+	jobs      []HistoryJob // newest first
+	current   bool         // jobs[0] is running
+	undecided int          // seconds since the engine stopped without saying how it ended
 }
 
 func NewHistoryService(srv *OpenS1Server, dir string) *HistoryService {
 	h := &HistoryService{srv: srv, path: filepath.Join(dir, "history.json"), pics: filepath.Join(dir, "history")}
-	if b, err := os.ReadFile(h.path); err == nil {
-		_ = json.Unmarshal(b, &h.jobs)
+	if !loadSaved(h.path, &h.jobs) {
+		h.jobs = nil
 	}
 	_ = os.MkdirAll(h.pics, 0755)
 	return h
@@ -87,7 +88,7 @@ func (h *HistoryService) tick() {
 		return
 	}
 	file, state := toString(ps["filename"]), strings.ToLower(toString(ps["state"]))
-	active := h.srv.activePrintState() != "" && file != ""
+	active := h.srv.activePrintState() != "" && file != "" && !ownJob(file)
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -120,6 +121,7 @@ func (h *HistoryService) tick() {
 		return
 	}
 	if active {
+		h.undecided = 0
 		h.fillLocked(ps, sd)
 		return
 	}
@@ -129,8 +131,12 @@ func (h *HistoryService) tick() {
 		h.closeLocked("completed")
 	case "error":
 		h.closeLocked("error")
-	default:
+	case "cancelled", "canceled":
 		h.closeLocked("cancelled")
+	default: // not decided yet, see endingTicks
+		if h.undecided++; h.undecided >= endingTicks {
+			h.closeLocked("cancelled")
+		}
 	}
 }
 
@@ -151,7 +157,7 @@ func (h *HistoryService) closeLocked(status string) {
 	if status == "completed" && j.Layers > 0 {
 		j.Layer = j.Layers
 	}
-	h.current = false
+	h.current, h.undecided = false, 0
 	h.saveLocked()
 }
 
@@ -200,6 +206,24 @@ func (h *HistoryService) savePicture(id, file string) {
 			return
 		}
 	}
+}
+
+// printed tells how long the last print of a file took, once it has ended.
+func (h *HistoryService) printed(file string) (seconds int, ok bool) {
+	if h == nil || file == "" {
+		return 0, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for i, j := range h.jobs {
+		if j.File == file {
+			if (i == 0 && h.current) || j.Status == jobRunning || j.Printed <= 0 {
+				return 0, false
+			}
+			return j.Printed, true
+		}
+	}
+	return 0, false
 }
 
 func (h *HistoryService) list() []HistoryJob {

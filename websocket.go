@@ -355,8 +355,11 @@ func (h *WSHub) handleRPC(c *WSClient, payload []byte) {
 			reply("ok", "")
 		}
 	case "printer.emergency_stop":
-		_ = s.klipper.EmergencyStop()
-		reply("ok", "")
+		if err := s.emergencyStop(); err != nil {
+			reply(nil, err.Error())
+		} else {
+			reply("ok", "")
+		}
 	case "printer.restart", "printer.firmware_restart", "machine.reboot", "machine.shutdown":
 		if why := s.printAtRisk(); why != "" {
 			reply(nil, "this would stop the print: "+why)
@@ -371,12 +374,8 @@ func (h *WSHub) handleRPC(c *WSClient, payload []byte) {
 			scheduleSystemCommand("poweroff")
 			reply("ok", "")
 			return
-		case "printer.firmware_restart":
-			_, _ = s.klipper.Call("gcode/firmware_restart", nil, 5*time.Second)
-			reply("ok", "")
-			return
 		}
-		_, _ = s.klipper.Call("gcode/restart", nil, 5*time.Second)
+		s.restartMotion()
 		reply("ok", "")
 	case "server.history.list":
 		reply(s.history.moonrakerList(), "")

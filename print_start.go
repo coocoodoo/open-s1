@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -21,7 +22,8 @@ import (
 // the printer now" interlock used by every calibration and maintenance route.
 
 type PrintOptions struct {
-	Slots map[int]int // tool index -> ACE slot index (hub*4 + slot); empty means automatic
+	Slots       map[int]int // tool index -> ACE slot index (hub*4 + slot); empty means automatic
+	Calibration string      // auto, skip or manual; empty means what the settings say
 }
 
 // printPrep tracks the print being prepared. The zero value is ready to use.
@@ -34,8 +36,15 @@ type printPrep struct {
 	lastErr   string
 	lastFile  string
 	needSlot  bool
+	canSkip   bool // a calibration step is running that can be left out
+	skipped   bool
+	task      bool // not a print: leveling, loading and the like, see tasks.go
+	own       bool // a task the printer began by itself; what the last print left to read stays
+	canStop   bool // for a task
+	plan      []calStep
 	notes     []string
 	ignored   []string
+	clean     bool // pressed clean and not hot since
 }
 
 var (
@@ -50,9 +59,25 @@ func (p *printPrep) begin(file string) bool {
 	if p.busy {
 		return false
 	}
-	p.busy, p.cancelled, p.needSlot = true, false, false
+	p.busy, p.cancelled, p.needSlot, p.canSkip, p.skipped, p.task, p.canStop, p.plan = true, false, false, false, false, false, true, nil
+	p.clean, p.own = false, false
 	p.file, p.stage, p.lastErr = file, "Checking file", ""
 	p.lastFile, p.notes, p.ignored = file, nil, nil
+	return true
+}
+
+// beginOwn is begin for what the printer does by itself, such as rolling up a loose spool. Why
+// the last print did not start, and what was said about its file, stays on the pages: the user
+// asked for none of this, and the message used to vanish a few seconds after it appeared.
+func (p *printPrep) beginOwn(what, stage string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.busy {
+		return false
+	}
+	p.busy, p.cancelled, p.canSkip, p.skipped, p.plan = true, false, false, false, nil
+	p.task, p.own, p.canStop, p.clean = true, true, false, false
+	p.file, p.stage = what, stage
 	return true
 }
 
@@ -72,15 +97,23 @@ func (p *printPrep) isCancelled() bool {
 	return p.cancelled
 }
 
-func (p *printPrep) finish(err error) {
+// finish ends a preparation or a task. stopped says that a print came through although a stop
+// was asked for meanwhile, see endLaunch.
+func (p *printPrep) finish(err error) (stopped bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	stopped = err == nil && p.busy && p.cancelled && !p.task
 	p.busy, p.stage, p.file = false, "", ""
+	if p.task && !p.own {
+		p.notes, p.lastFile = nil, ""
+	}
+	p.task, p.own = false, false
 	if err != nil && !errors.Is(err, errPrepCancelled) {
 		p.lastErr = err.Error()
 		var mismatch *SlotMismatchError
 		p.needSlot = errors.As(err, &mismatch)
 	}
+	return stopped
 }
 
 // requestCancel reports whether a print was being prepared.
@@ -91,6 +124,13 @@ func (p *printPrep) requestCancel() bool {
 		p.cancelled = true
 	}
 	return p.busy
+}
+
+// lastError is what the screens show about the last print that did not start.
+func (p *printPrep) lastError() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lastErr
 }
 
 func (p *printPrep) clearError() {
@@ -109,6 +149,11 @@ func (p *printPrep) snapshot() map[string]any {
 		"error":     p.lastErr,
 		"last_file": p.lastFile,
 		"need_slot": p.needSlot,
+		"can_skip":  p.canSkip && !p.skipped,
+		"skipped":   p.skipped,
+		"task":      p.task,
+		"can_stop":  p.busy && p.canStop && !p.cancelled,
+		"plan":      append([]calStep{}, p.plan...),
 		"notes":     append([]string{}, p.notes...),
 		"ignored":   append([]string{}, p.ignored...),
 	}
@@ -127,9 +172,31 @@ func (s *OpenS1Server) activePrintState() string {
 	return st
 }
 
+// fileInUse says why a file must stay as it is: it is being prepared or printed. Before 1.1.12 the
+// slicer could send a file of the same name during the minutes of calibration; the new file was
+// then printed without having been prepared, with the start sequence of another printer.
+func (s *OpenS1Server) fileInUse(clean string) string {
+	same := func(other string) bool {
+		return other != "" && strings.EqualFold(filepath.ToSlash(strings.TrimPrefix(other, "/")), filepath.ToSlash(clean))
+	}
+	if p := s.prep.snapshot(); p["active"] == true && p["task"] != true && same(toString(p["file"])) {
+		return "it is being prepared for printing"
+	}
+	if s.activePrintState() != "" {
+		ps, _ := s.klipper.GetStatusSnapshot()["print_stats"].(map[string]any)
+		if same(toString(ps["filename"])) {
+			return "it is being printed"
+		}
+	}
+	return ""
+}
+
 func (s *OpenS1Server) busyReason() string {
 	s.klipper.RefreshPrintState()
 	if p := s.prep.snapshot(); p["active"] == true {
+		if p["task"] == true {
+			return "the printer is busy (" + toString(p["file"]) + ")"
+		}
 		return "a print is being prepared"
 	}
 	if st := s.activePrintState(); st != "" {
@@ -160,11 +227,19 @@ func (s *OpenS1Server) requireFilamentAccess(w http.ResponseWriter) bool {
 	return s.requireIdle(w)
 }
 
-func (s *OpenS1Server) startPrintFile(rel string, opts ...PrintOptions) error {
+func (s *OpenS1Server) startPrintFile(rel string, opts ...PrintOptions) (err error) {
 	full, clean, err := s.safeGcodePath(rel)
 	if err != nil {
 		return err
 	}
+	begun := false
+	defer func() {
+		if r := recover(); r != nil && begun {
+			err = s.panicked("The print", r)
+		} else if r != nil {
+			panic(r)
+		}
+	}()
 	var opt PrintOptions
 	if len(opts) > 0 {
 		opt = opts[0]
@@ -173,28 +248,68 @@ func (s *OpenS1Server) startPrintFile(rel string, opts ...PrintOptions) error {
 	if st := s.activePrintState(); st != "" {
 		return fmt.Errorf("cannot start %s: a print is already active (%s)", clean, st)
 	}
+	if strings.IndexFunc(clean, badNameChar) >= 0 {
+		return fmt.Errorf("cannot start %s: its name has a quote, a semicolon or a line break, which the printer cannot take in a file name. Rename the file", clean)
+	}
+	if s.resuming() { // the engine does not say "printing" yet while it heats for it
+		return fmt.Errorf("cannot start %s: the interrupted print is being continued", clean)
+	}
 	if !s.prep.begin(clean) {
 		return fmt.Errorf("cannot start %s: another print is already being prepared", clean)
 	}
+	begun = true
 
-	analysis, err := s.prepareForPrint(full, opt)
+	analysis, spools, err := s.prepareForPrint(full, opt)
 	if err != nil {
 		s.prep.finish(err)
 		log.Printf("[print] not started: %v", err)
 		return err
 	}
+	s.notices.remove(func(n Notice) bool { return n.Print }) // how the last print ended is old news now
+	fp := ParseGcodeFootprintCached(full, clean)
+	area := areaFor(fp)
+	steps := s.calibrationPlan(analysis, fp, spools, s.calibrationMode(opt.Calibration))
+	s.prep.mu.Lock()
+	s.prep.plan = steps
+	s.prep.mu.Unlock()
+	if !planHas(steps, "level") && !planHas(steps, "fullbed") {
+		if err := s.mapUnusable(); err != nil {
+			s.prep.finish(err)
+			log.Printf("[print] not started: %v", err)
+			return err
+		}
+		s.warnMeshArea(area)
+	}
 
-	if s.settings != nil && s.settings.Get().AdaptiveMeshEnabled {
+	if planHas(steps, "level") || planHas(steps, "vibration") || planHas(steps, "flow") || planHas(steps, "flow_engine") {
 		// Heating and probing take minutes: run them in the background so the upload request
 		// from OrcaSlicer returns instead of timing out.
 		go func() {
-			err := s.heatAndMesh(full, clean, analysis)
-			if err == nil {
-				err = s.launchPrint(clean)
-			} else if herr := s.klipper.RunGcode("M104 S0\nM140 S0"); herr != nil {
-				log.Printf("[print] could not switch the heaters off: %v", herr)
+			defer func() {
+				if r := recover(); r != nil {
+					_ = s.panicked("The print", r)
+				}
+			}()
+			err := s.calibrateBeforePrint(steps, analysis, spools, area, fp)
+			if errors.Is(err, errCalSkipped) {
+				s.prep.note("Calibration skipped")
+				steps, err = nil, nil
+				s.restoreBedMap()
+				if err = s.mapUnusable(); err == nil {
+					s.warnMeshArea(area)
+				}
 			}
-			s.prep.finish(err)
+			if err == nil {
+				err = s.launchPrint(clean, analysis, spools, steps)
+			}
+			if err != nil {
+				s.dropTest(clean)
+				if herr := s.klipper.RunGcode("M104 S0\nM140 S0"); herr != nil {
+					log.Printf("[print] could not switch the heaters off: %v", herr)
+				}
+				s.restoreBedMap()
+			}
+			err = s.endLaunch(err)
 			if err != nil && !errors.Is(err, errPrepCancelled) {
 				log.Printf("[print] not started: %v", err)
 				TriggerBuzzer(400)
@@ -203,44 +318,131 @@ func (s *OpenS1Server) startPrintFile(rel string, opts ...PrintOptions) error {
 		return nil
 	}
 
-	err = s.launchPrint(clean)
-	s.prep.finish(err)
-	return err
+	err = s.launchPrint(clean, analysis, spools, steps)
+	return s.endLaunch(err)
+}
+
+// endLaunch closes the preparation of a print. A stop that came in the last moment, after the
+// engine took the file and before the preparation was over, was confirmed to the user: the
+// print is cancelled. Before 1.1.13 it ran, unless the engine already said "printing".
+func (s *OpenS1Server) endLaunch(err error) error {
+	if stopped := s.prep.finish(err); !stopped {
+		return err
+	}
+	log.Printf("[print] a stop came in the last moment: cancelling the print")
+	if cerr := s.klipper.RunGcode("CANCEL_PRINT"); cerr != nil {
+		log.Printf("[print] cancel: %v", cerr)
+	}
+	s.endJobCal()
+	return errPrepCancelled
+}
+
+// restoreBedMap brings the saved bed map back when none is in use. Cleaning the nozzle begins by
+// putting the map aside; a skip or a stop in the middle left the printer without one, and the
+// print that followed ran on a bed that was taken to be flat.
+func (s *OpenS1Server) restoreBedMap() {
+	s.klipper.pollOnce()
+	bm, _ := s.klipper.GetStatusSnapshot()["bed_mesh"].(map[string]any)
+	if raw, _ := bm["probed_matrix"].([]any); len(raw) > 0 {
+		return // one is in use
+	}
+	profs, _ := bm["profiles"].(map[string]any)
+	if _, saved := profs["default"]; !saved {
+		return
+	}
+	if err := s.klipper.RunGcode("BED_MESH_PROFILE LOAD=default"); err != nil {
+		log.Printf("[print] the saved bed map could not be loaded: %v", err)
+		return
+	}
+	log.Printf("[print] the saved bed map is in use again")
+}
+
+// badNameChars are characters that a file name cannot have in a command for the engine: the quote
+// ends the name, the semicolon starts a comment, and a line break starts another command.
+func badNameChar(r rune) bool { return r == '"' || r == ';' || r < 0x20 || r == 0x7f }
+
+// engineSafeName replaces them, for a file that comes in.
+func engineSafeName(name string) string {
+	return strings.Map(func(r rune) rune {
+		if badNameChar(r) {
+			return '_'
+		}
+		return r
+	}, name)
+}
+
+func (s *OpenS1Server) calibrationMode(asked string) string {
+	switch asked {
+	case calAuto, calSkip, calManual:
+		return asked
+	}
+	if s.settings.Get().AutoCalibrate {
+		return calAuto
+	}
+	return calManual
+}
+
+// mapUnusable says when no print can run on the bed map the printer has. A measurement that came
+// out impossibly far off is turned down with "it was not used", but the engine keeps it, in use
+// and as the map it goes back to. A print without leveling then followed a map that was
+// millimetres wrong.
+func (s *OpenS1Server) mapUnusable() error {
+	pts := meshPoints(s.klipper.GetStatusSnapshot())
+	if len(pts) == 0 {
+		return nil
+	}
+	if lo, hi := meshRange(pts); hi-lo > meshWorst {
+		return fmt.Errorf("the bed map of the printer is %.1f mm off, from a measurement that went wrong, so nothing can be printed on it. Start this print with bed leveling, or level the bed under Calibration first", hi-lo)
+	}
+	return nil
+}
+
+// warnMeshArea tells the user when the saved bed measurement does not reach this print.
+func (s *OpenS1Server) warnMeshArea(area meshArea) {
+	if off, ok := meshAt(s.klipper.GetStatusSnapshot(), homeX, homeY); ok && math.Abs(off) > fixWorst {
+		s.prep.note(fmt.Sprintf("The saved bed map is %.2f mm off, so the first layer may fail. Level the bed again", math.Abs(off)))
+		return
+	}
+	var last *meshArea
+	s.cal.read(func(d *calData) { last = d.MeshArea })
+	if last != nil && !last.covers(area) {
+		s.prep.note("The last bed measurement covers another part of the plate, so the first layer may be uneven")
+	}
 }
 
 // prepareForPrint makes the file printable on this machine and writes the ACE slot mapping.
-func (s *OpenS1Server) prepareForPrint(full string, opt PrintOptions) (*GcodeAnalysis, error) {
+func (s *OpenS1Server) prepareForPrint(full string, opt PrintOptions) (*GcodeAnalysis, map[int]jobSpool, error) {
 	if !strings.EqualFold(filepath.Ext(full), ".gcode") {
-		return nil, fmt.Errorf("the printer only accepts .gcode files, not %s", filepath.Ext(full))
+		return nil, nil, fmt.Errorf("the printer only accepts .gcode files, not %s", filepath.Ext(full))
 	}
 	a, err := AnalyzeGcode(full, loadSDWhitelist(s.printerCfg))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	status := s.klipper.GetStatusSnapshot()
 	ext, _ := status["extruder"].(map[string]any)
 	if set := toFloat(ext["Nozzle_diameter"]); set > 0 && a.NozzleDiameter > 0 && diff(set, a.NozzleDiameter) > 0.001 {
-		return nil, fmt.Errorf("this file was sliced for a %.2g mm nozzle but the printer is set to %.2g mm: re-slice it, or change the nozzle size under Calibration", a.NozzleDiameter, set)
+		return nil, nil, fmt.Errorf("this file was sliced for a %.2g mm nozzle but the printer is set to %.2g mm: re-slice it, or change the nozzle size under Calibration", a.NozzleDiameter, set)
 	}
 
 	slots, aceActive := aceSlots(status)
 	var mapping map[int]int
 	if aceActive {
 		if mapping, err = MapToolsToSlots(a, slots, opt.Slots); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	rel, _ := filepath.Rel(s.gcodeDir, full)
 	oldKey := s.preview.KeyFor(rel)
 	notes, err := PrepareGcode(full, a, aceActive)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	s.preview.Rekey(oldKey, s.preview.KeyFor(rel))
 	if aceActive {
 		if err := WriteSlotMapping(full, a, slots, mapping); err != nil {
-			return nil, fmt.Errorf("could not write the ACE slot mapping: %w", err)
+			return nil, nil, fmt.Errorf("could not write the ACE slot mapping: %w", err)
 		}
 		tools := make([]int, 0, len(mapping))
 		for t := range mapping {
@@ -268,7 +470,8 @@ func (s *OpenS1Server) prepareForPrint(full string, opt PrintOptions) (*GcodeAna
 	if len(ignored) > 0 {
 		log.Printf("[print] the engine will skip these commands in the file: %s", strings.Join(ignored, ", "))
 	}
-	return a, nil
+	nozzle := firstPositive(toFloat(ext["Nozzle_diameter"]), a.NozzleDiameter)
+	return a, jobSpools(a, slots, mapping, nozzle), nil
 }
 
 func diff(a, b float64) float64 {
@@ -278,61 +481,22 @@ func diff(a, b float64) float64 {
 	return b - a
 }
 
-// heatAndMesh probes only the printed area, with the bed at print temperature. A cold mesh
-// does not match the bed's shape once it is hot. BED_MESH_CALIBRATE saves the result as the
-// default profile, which G9111 then loads.
-func (s *OpenS1Server) heatAndMesh(full, clean string, a *GcodeAnalysis) error {
-	if a.BedTemp > 0 {
-		if err := s.prep.setStage(fmt.Sprintf("Heating bed to %.0f C", a.BedTemp)); err != nil {
-			return err
-		}
-		// 140 C softens residue on the nozzle (it is the probe) without oozing.
-		if err := s.klipper.RunGcode(fmt.Sprintf("M140 S%.0f\nM104 S140", a.BedTemp)); err != nil {
-			return errors.New(ExplainEngineError(err))
-		}
-		deadline := time.Now().Add(bedHeatTimeout)
-		for {
-			bed, _ := s.klipper.GetStatusSnapshot()["heater_bed"].(map[string]any)
-			if toFloat(bed["temperature"]) >= a.BedTemp-1 {
-				break
-			}
-			if s.prep.isCancelled() {
-				return errPrepCancelled
-			}
-			if time.Now().After(deadline) {
-				return fmt.Errorf("the bed did not reach %.0f C in time", a.BedTemp)
-			}
-			time.Sleep(prepPollInterval)
-		}
-	}
-	if err := s.prep.setStage("Probing the print area"); err != nil {
-		return err
-	}
-	meshCmd, _ := BuildAdaptiveMeshPlan(ParseGcodeFootprintCached(full, clean), 8.0)
-	log.Printf("[print] adaptive bed mesh: %s", meshCmd)
-	if err := s.klipper.RunGcode("G28\n" + meshCmd); err != nil {
-		return fmt.Errorf("bed leveling failed: %s", ExplainEngineError(err))
-	}
-	if s.prep.isCancelled() {
-		return errPrepCancelled
-	}
-	return nil
-}
+// beforeFileStart is set by tests that press "stop" at the last moment.
+var beforeFileStart func()
 
-func (s *OpenS1Server) launchPrint(clean string) error {
+func (s *OpenS1Server) launchPrint(clean string, a *GcodeAnalysis, spools map[int]jobSpool, steps []calStep) error {
 	if err := s.prep.setStage("Starting"); err != nil {
 		return err
 	}
-	cfg := s.settings.Get()
 	// The engine runs these stages itself before the first line of the file, reports them as
 	// print states, and stops them when the print is cancelled. Each RPC takes one value, "S".
 	for _, f := range []struct {
 		method string
 		on     bool
 	}{
-		{"level/auto_level", cfg.PrintAutoLevel && !cfg.AdaptiveMeshEnabled},
-		{"reson/resonance_detect", cfg.PrintVibrationCal},
-		{"flow/flow_cali", cfg.PrintFlowCal},
+		{"level/auto_level", planHas(steps, "fullbed")},
+		{"reson/resonance_detect", false}, // done already, see measureVibration
+		{"flow/flow_cali", planHas(steps, "flow_engine")},
 	} {
 		if _, err := s.klipper.Call(f.method, map[string]any{"S": boolInt(f.on)}, 3*time.Second); err != nil {
 			if f.on {
@@ -347,17 +511,60 @@ func (s *OpenS1Server) launchPrint(clean string) error {
 			return errors.New(ExplainEngineError(err))
 		}
 	}
+	if err := s.beginJobCal(clean, a, spools, planHas(steps, "flow_engine")); err != nil {
+		log.Printf("[calibrate] saved values not set: %v", err) // the print works without them
+	}
+	if planHas(steps, "fullbed") {
+		s.cal.update(func(d *calData) { d.MeshArea = nil })
+	}
+	s.keepNozzleClean(clean)
+	for slot := range spools {
+		if slot >= 0 { // not from the external spool
+			s.waitAtEnd(clean)
+			break
+		}
+	}
+	// The last steps can take a while with a big file. A stop that came meanwhile was confirmed
+	// to the user, and before 1.1.12 the print started all the same.
+	if beforeFileStart != nil {
+		beforeFileStart()
+	}
+	if s.prep.isCancelled() {
+		s.endJobCal()
+		return errPrepCancelled
+	}
 	cmd := fmt.Sprintf(`SDCARD_PRINT_FILE FILENAME="%s"`, clean)
 	log.Printf("[print] starting: %s", cmd)
 	if err := s.klipper.RunGcode(cmd); err != nil {
+		s.endJobCal()
 		return errors.New(ExplainEngineError(err))
 	}
+	if s.prep.isCancelled() { // it came while the engine took the file
+		// The engine has the file, so a print is on its way, whether or not it says "printing"
+		// already. It is cancelled without asking first.
+		if err := s.klipper.RunGcode("CANCEL_PRINT"); err != nil {
+			log.Printf("[print] cancel: %v", err)
+		}
+		s.endJobCal()
+		return errPrepCancelled
+	}
+	s.noteNozzleTemp(a.hottestTemp())
+	s.klipper.RefreshPrintState() // or both screens would say "Ready" until the next poll
 	return nil
 }
 
 func (s *OpenS1Server) cancelPrint() error {
 	if s.prep.requestCancel() {
-		return nil // the preparing goroutine stops at its next step and turns the heaters off
+		// The goroutine behind it stops at its next step and turns the heaters off. A calibration
+		// job in the engine is cut short.
+		if s.klipper.RefreshPrintState(); s.activePrintState() != "" {
+			go func() {
+				if err := s.klipper.RunGcode("CANCEL_PRINT"); err != nil {
+					log.Printf("[print] cancel: %v", err)
+				}
+			}()
+		}
+		return nil
 	}
 	return s.klipper.RunGcode("CANCEL_PRINT")
 }
@@ -416,7 +623,7 @@ func (s *OpenS1Server) registerPrintRoutes(mux *http.ServeMux) {
 		if !s.requireIdle(w) {
 			return
 		}
-		if err := s.SetNozzle(body.Diameter); err != nil {
+		if err := s.changeNozzle(body.Diameter); err != nil {
 			s.writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -443,6 +650,15 @@ func (s *OpenS1Server) registerPrintRoutes(mux *http.ServeMux) {
 			} else {
 				out["mapping"] = m
 			}
+		}
+		mapping, _ := out["mapping"].(map[int]int)
+		ext, _ := s.klipper.GetStatusSnapshot()["extruder"].(map[string]any)
+		spools := jobSpools(a, slots, mapping, firstPositive(toFloat(ext["Nozzle_diameter"]), a.NozzleDiameter))
+		fp := ParseGcodeFootprintCached(full, clean)
+		out["calibration"] = map[string]any{
+			"mode":   s.calibrationMode(""),
+			"auto":   s.calibrationPlan(a, fp, spools, calAuto),
+			"manual": s.calibrationPlan(a, fp, spools, calManual),
 		}
 		s.writeJSON(w, http.StatusOK, out)
 	})
@@ -511,6 +727,13 @@ var actionRoutes = map[string]bool{
 	"/opens1/spaghetti/reset":   true,
 }
 
+const maxRequestBody = 4 << 20 // the largest request is a printer.cfg, a few kilobytes
+
+// largeBody names the routes that take a file.
+func largeBody(path string) bool {
+	return path == "/server/files/upload" || path == "/api/files/local" || strings.HasPrefix(path, "/opens1/ota/")
+}
+
 func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
@@ -534,6 +757,11 @@ func corsMiddleware(next http.Handler) http.Handler {
 		if readOnly && actionRoutes[r.URL.Path] {
 			http.Error(w, "POST required", http.StatusMethodNotAllowed)
 			return
+		}
+		// A request is read into memory whole before it is understood, and the printer has
+		// 218 MB of it. Only files and updates may be large; they have limits of their own.
+		if r.Body != nil && !largeBody(r.URL.Path) {
+			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 		}
 		next.ServeHTTP(w, r)
 	})

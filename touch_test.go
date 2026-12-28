@@ -52,6 +52,9 @@ func touchFixture(t *testing.T) (*TouchApp, *fakeEngine) {
 	}
 	for srv.preview.bakeNext(context.Background()) {
 	}
+	srv.cal.setK(spool{"PLA", [3]int{255, 255, 255}, 0.6, 220, false}, 0.025, nil)
+	srv.cal.setFlow(spool{"PLA", [3]int{255, 255, 255}, 0.6, 220, false}, 0.96)
+	srv.cal.setK(spool{"PETG", [3]int{0, 120, 220}, 0.6, 240, false}, 0.041, nil)
 	a := NewTouchApp(srv, 800, 480)
 	a.cacheMu.Lock()
 	a.cachedIP, a.cachedLED, a.cachedFiles = "192.168.1.50", true, srv.listGcodeFiles()
@@ -75,7 +78,7 @@ func printing(a *TouchApp, eng *fakeEngine) {
 
 var touchPages = []string{"home", "home/files", "home/file", "home/parts", "control", "control/fans", "control/speed", "control/motion",
 	"control/nozzle", "control/bed", "control/preheat", "control/height", "filament", "filament/dryer", "filament/options", "settings",
-	"settings/calibration", "settings/level", "settings/print", "settings/network", "settings/device", "health"}
+	"settings/calibration", "settings/flowcal", "settings/flowtest", "settings/layertest", "settings/ghosttest", "settings/filaments", "settings/level", "settings/print", "settings/network", "settings/device", "health"}
 
 func (a *TouchApp) show(page string) {
 	a.tab, a.sub, _ = strings.Cut(page, "/")
@@ -84,6 +87,14 @@ func (a *TouchApp) show(page string) {
 		a.selected = &files[0]
 	}
 	a.render()
+}
+
+func pendingTest(a *TouchApp) {
+	a.srv.cal.update(func(d *calData) {
+		d.Test = &FlowTest{Type: "PLA", Color: [3]int{0, 187, 49}, Nozzle: 0.6, Temp: 220, Flows: flowSteps(0, false), File: "Flow test PLA.gcode"}
+		d.Layer = &LayerTest{Type: "PLA", Color: [3]int{0, 187, 49}, Nozzle: 0.6, Temp: 220, Heights: layerSteps(0, 0.2, false), File: "First layer test PLA.gcode"}
+		d.Ghost = &GhostTest{Type: "PLA", Color: [3]int{0, 187, 49}, Nozzle: 0.6, Temp: 220, Accels: ghostAccels, File: "Ghosting test PLA.gcode"}
+	})
 }
 
 // Every function of the previous touchscreen must still be reachable by tapping.
@@ -99,7 +110,25 @@ func TestEveryTouchFunctionIsStillThere(t *testing.T) {
 	idle := func() { setPrintState(a.srv, eng, map[string]any{"state": "standby"}, nil) }
 	seen := map[string]bool{}
 	files := a.cachedFiles
+	oldPoll := prepPollInterval
+	prepPollInterval = 5 * time.Millisecond
+	defer func() { prepPollInterval = oldPoll }()
 	fresh := func(page string) {
+		// One long job at a time, and its message covers the page until it is confirmed.
+		waitFor(t, "the last job, "+a.srv.jobStatus().File+": "+a.srv.jobStatus().Stage, func() bool { return a.srv.prep.snapshot()["active"] != true })
+		a.srv.notices.remove(func(Notice) bool { return true })
+		if a.srv.activePrintState() == "" { // the steps count from the target
+			eng.mu.Lock()
+			eng.setLocked("extruder", "temperature", 219.6)
+			eng.setLocked("extruder", "target", 220.0)
+			eng.setLocked("heater_bed", "target", 55.0)
+			eng.mu.Unlock()
+			a.srv.klipper.pollOnce()
+		}
+		a.cacheMu.Lock()
+		a.goHome = false
+		a.cacheMu.Unlock()
+		a.flowPick = -1
 		a.cacheMu.Lock()
 		a.cachedFiles = files
 		a.cacheMu.Unlock()
@@ -131,6 +160,10 @@ func TestEveryTouchFunctionIsStillThere(t *testing.T) {
 					a.modal.OnYes()
 					a.modal = nil
 				}
+				time.Sleep(10 * time.Millisecond) // let it begin
+				if id == "dv_fw" {
+					waitFor(t, "the restart", func() bool { return a.srv.notices.next(true) != nil })
+				}
 				break
 			}
 		}
@@ -139,6 +172,8 @@ func TestEveryTouchFunctionIsStillThere(t *testing.T) {
 	for _, p := range touchPages {
 		tapAll(p)
 	}
+	fresh("home")
+	idle()
 	printing(a, eng)
 	tapAll("home")
 	setPrintState(a.srv, eng, map[string]any{"state": "paused", "filename": "Twisted-vase_0.2mm_PLA_3h16m.gcode"}, nil)
@@ -214,8 +249,8 @@ func TestEveryTouchFunctionIsStillThere(t *testing.T) {
 		t.Error("no button reconnects the Wi-Fi")
 	}
 	for _, id := range []string{"home/files f_usb", "home/files f_int", "home/files f_ref", "home/files f_next", "control c_light", "settings st_4", "settings st_5",
-		"filament/dryer d_t0", "filament/dryer d_t2", "filament/options o_ref", "filament/options o_pg+", "settings/level l_ad", "settings/level l_n+",
-		"settings/print po_3", "home/parts o_mesh", "home estop", "home j_parts", "home s_gauge", "control/speed sp_ludicrous"} {
+		"filament/dryer d_t0", "filament/dryer d_t2", "filament/options o_ref", "filament/options o_pg+", "settings/level l_ad", "settings/level l_qc", "settings/level l_n+",
+		"settings/print po_3", "settings/print po_a", "settings/print po_4", "home/file p_c0", "home/file p_c1", "home/file p_c2", "home/file p_0", "settings/flowtest ft_go", "settings/layertest ft_go", "settings/ghosttest ft_go", "settings/calibration cal_7", "settings/level l_cl", "settings/calibration cal_1", "settings/flowcal fc_go", "settings/flowcal fc_0", "settings/flowcal fc_t+", "settings/filaments fl_a0", "settings/filaments fl_d0", "home/parts o_mesh", "home estop", "home j_parts", "home s_gauge", "control/speed sp_ludicrous"} {
 		if !seen[id] {
 			t.Errorf("button %q is gone", id)
 		}
@@ -257,6 +292,17 @@ func TestTouchTargets(t *testing.T) {
 	for _, p := range touchPages {
 		check(p)
 	}
+	pendingTest(a)
+	check("settings/flowtest")
+	check("settings/layertest")
+	check("settings/ghosttest")
+	a.srv.prep.begin("Benchy 0.28mm.gcode")
+	a.srv.prep.allowSkip(true)
+	check("home")
+	if !strings.Contains(fmt.Sprint(a.buttons), "j_skip") {
+		t.Error("no Skip button while calibrating")
+	}
+	a.srv.prep.finish(nil)
 	printing(a, eng)
 	for _, p := range touchPages {
 		check(p)
@@ -288,6 +334,28 @@ func TestTouchScreenshots(t *testing.T) {
 		}
 		shot(p)
 	}
+	a.skipCal, a.calFile = true, a.selected.Path
+	a.show("home/file")
+	shot("file skip")
+	a.srv.settings.Update(func(c *OpenS1Settings) { c.AutoCalibrate = true })
+	a.skipCal = false
+	a.show("home/file")
+	shot("file auto")
+	a.show("settings/print")
+	shot("options auto")
+	pendingTest(a)
+	a.show("settings/flowtest")
+	shot("flowtest pads")
+	a.show("settings/layertest")
+	shot("layertest pads")
+	a.show("settings/ghosttest")
+	shot("ghosttest sections")
+	a.srv.prep.begin("Benchy 0.28mm.gcode")
+	a.srv.prep.allowSkip(true)
+	_ = a.srv.prep.setStage("Measuring flow of PLA, 2")
+	a.show("home")
+	shot("calibrating")
+	a.srv.prep.finish(nil)
 	printing(a, eng)
 	a.show("home")
 	shot("printing")
@@ -343,5 +411,43 @@ func TestTouchOffersToContinueAfterAPowerCut(t *testing.T) {
 		}
 		a.modal.OnYes()
 		waitFor(t, want, func() bool { return strings.Contains(eng.sent(), want) && a.srv.resumeInfo() == nil })
+	}
+}
+
+// The engine goes on counting the print time after the end, which used to bring the screen back.
+func TestDonePutsAFinishedPrintAway(t *testing.T) {
+	a, eng := touchFixture(t)
+	const file = "Benchy 0.28mm.gcode"
+	at := func(state string, seconds float64) {
+		setPrintState(a.srv, eng, map[string]any{"state": state, "filename": file, "print_duration": seconds}, nil)
+		a.srv.tickJobClock()
+		a.show("home")
+	}
+	done := func() func() {
+		for _, b := range a.buttons {
+			if b.ID == "j_done" {
+				return b.Action
+			}
+		}
+		return nil
+	}
+	at("printing", 100)
+	at("complete", 101)
+	if done() == nil {
+		t.Fatal("a finished print is not shown")
+	}
+	at("complete", 150)
+	if e := a.srv.jobStatus().Elapsed; e != 101 {
+		t.Errorf("print time runs on: %d", e)
+	}
+	done()()
+	for sec := 151.0; sec < 160; sec++ {
+		if at("complete", sec); done() != nil {
+			t.Fatalf("back again after %.0f s", sec-150)
+		}
+	}
+	at("printing", 5) // the same file once more
+	if at("complete", 101); done() == nil {
+		t.Error("the next print of the same file must be shown when it is finished")
 	}
 }

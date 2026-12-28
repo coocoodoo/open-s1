@@ -152,10 +152,16 @@ func SetThemeMode(mode string) {
 	}
 	themeMu.Lock()
 	activeMode = mode
+	file := themeFile
 	themeMu.Unlock()
-	_ = os.MkdirAll(filepath.Dir(themeFile), 0755)
-	_ = os.WriteFile(themeFile, []byte(mode+"\n"), 0644)
+	// Written off the screen's own thread: this was the one save a tap still waited for.
+	themeSaver.save(func() {
+		_ = os.MkdirAll(filepath.Dir(file), 0755)
+		_ = os.WriteFile(file, []byte(GetThemeMode()+"\n"), 0644)
+	})
 }
+
+var themeSaver saver
 
 func CurrentTheme() Theme {
 	if GetThemeMode() == "light" {
@@ -232,7 +238,7 @@ func (ae *AssetEngine) loadFonts() {
 			DPI:     72,
 			Hinting: font.HintingFull,
 		})
-		return face
+		return newCachedFace(face)
 	}
 	ae.faces[FontXS] = mk(regFont, 11.5)
 	ae.faces[FontSM] = mk(regFont, 13.0)
@@ -372,9 +378,31 @@ func (c *Canvas) FillRectAlpha(x, y, w, h int, col Color, alpha byte) {
 	y0 := maxInt(0, y)
 	x1 := minInt(c.W, x+w)
 	y1 := minInt(c.H, y+h)
+	if alpha == 0 || x1 <= x0 || y1 <= y0 {
+		return
+	}
+	if (x1-x0)*(y1-y0) < 1024 {
+		for py := y0; py < y1; py++ {
+			for px := x0; px < x1; px++ {
+				c.BlendPixel(px, py, col, alpha)
+			}
+		}
+		return
+	}
+	// A question or a message dims the whole screen, 384,000 pixels, with every picture, and a
+	// message can stay for hours. One table for each colour replaces three divisions for each
+	// pixel; the result is the same as from BlendPixel.
+	a, ia := int(alpha), 255-int(alpha)
+	var r, g, b [256]byte
+	for v := 0; v < 256; v++ {
+		r[v] = byte((int(col.R)*a + v*ia + 127) / 255)
+		g[v] = byte((int(col.G)*a + v*ia + 127) / 255)
+		b[v] = byte((int(col.B)*a + v*ia + 127) / 255)
+	}
 	for py := y0; py < y1; py++ {
-		for px := x0; px < x1; px++ {
-			c.BlendPixel(px, py, col, alpha)
+		row := c.Img.Pix[py*c.Img.Stride+x0*4 : py*c.Img.Stride+x1*4]
+		for i := 0; i+3 < len(row); i += 4 {
+			row[i], row[i+1], row[i+2], row[i+3] = r[row[i]], g[row[i+1]], b[row[i+2]], 255
 		}
 	}
 }
@@ -622,6 +650,31 @@ func (c *Canvas) RenderRotated180(dst []byte, stride, bytesPerPx int) {
 			}
 		}
 	}
+}
+
+// fromDisplay turns what the display holds back into a picture: the opposite of RenderRotated180.
+// It is for checking from elsewhere that the display shows what was drawn.
+func fromDisplay(raw []byte, w, h, stride, bytesPerPx int) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	if len(raw) < (h-1)*stride+w*bytesPerPx {
+		return img
+	}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			so := (h-1-y)*stride + (w-1-x)*bytesPerPx
+			do := y*img.Stride + x*4
+			switch bytesPerPx {
+			case 4, 3:
+				img.Pix[do], img.Pix[do+1], img.Pix[do+2] = raw[so+2], raw[so+1], raw[so]
+			case 2:
+				v := uint16(raw[so]) | uint16(raw[so+1])<<8
+				r, g, b := byte(v>>11)&0x1F, byte(v>>5)&0x3F, byte(v)&0x1F
+				img.Pix[do], img.Pix[do+1], img.Pix[do+2] = r<<3|r>>2, g<<2|g>>4, b<<3|b>>2
+			}
+			img.Pix[do+3] = 0xFF
+		}
+	}
+	return img
 }
 
 func truncateText(s string, maxChars int) string {

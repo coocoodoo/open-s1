@@ -47,7 +47,8 @@ type TempSample struct {
 }
 
 type KlipperClient struct {
-	addr string
+	reconnect time.Duration // pause before a new connection; shorter in tests
+	addr      string
 
 	mu         sync.RWMutex
 	conn       net.Conn
@@ -62,16 +63,25 @@ type KlipperClient struct {
 	pending   map[int64]chan KlipperResponse
 	nextID    atomic.Int64
 
+	// writeMu lets one request at a time onto the socket. It is never held together with mu:
+	// before 1.1.12 the request was written under mu, and an engine that had stopped reading
+	// made every question about the status wait behind it, the touchscreen first of all.
+	writeMu sync.Mutex
+	heard   atomic.Int64 // when the engine last said anything, in nanoseconds
+	silent  atomic.Bool  // it has said nothing for engineQuiet
+
 	logMu    sync.RWMutex
 	gcodeLog []GcodeLogEntry
 	temps    []TempSample
 
 	onStatusUpdate func(map[string]any)
 	onGcodeOutput  func(string)
+	onScriptDone   func(string) // a script the engine finished without an error
 }
 
 func NewKlipperClient(addr string) *KlipperClient {
 	kc := &KlipperClient{
+		reconnect:  1500 * time.Millisecond,
 		addr:       addr,
 		pending:    make(map[int64]chan KlipperResponse),
 		klippyInfo: map[string]any{"state": "startup", "state_message": "Connecting to gklib..."},
@@ -108,6 +118,8 @@ func (kc *KlipperClient) connectionLoop(ctx context.Context) {
 			continue
 		}
 
+		kc.heard.Store(time.Now().UnixNano())
+		kc.silent.Store(false)
 		kc.mu.Lock()
 		kc.conn = conn
 		kc.connected = true
@@ -125,6 +137,7 @@ func (kc *KlipperClient) connectionLoop(ctx context.Context) {
 				log.Printf("[klipper] read error: %v", err)
 				break
 			}
+			kc.heard.Store(time.Now().UnixNano())
 			line = bytes.TrimSuffix(line, []byte{klipperETX})
 			line = bytes.TrimSpace(line)
 			if len(line) == 0 {
@@ -136,7 +149,7 @@ func (kc *KlipperClient) connectionLoop(ctx context.Context) {
 		conn.Close()
 		kc.setDisconnected("Disconnected from gklib, reconnecting...")
 		kc.failAllPending(errors.New("klipper socket disconnected"))
-		time.Sleep(1500 * time.Millisecond)
+		time.Sleep(kc.reconnect)
 	}
 }
 
@@ -225,22 +238,28 @@ func (kc *KlipperClient) Call(method string, params map[string]any, timeout time
 	kc.pending[id] = ch
 	kc.pendingMu.Unlock()
 
-	kc.mu.Lock()
-	if kc.conn == nil {
-		kc.mu.Unlock()
+	kc.writeMu.Lock()
+	kc.mu.RLock()
+	conn = kc.conn
+	kc.mu.RUnlock()
+	if conn == nil {
+		kc.writeMu.Unlock()
 		kc.pendingMu.Lock()
 		delete(kc.pending, id)
 		kc.pendingMu.Unlock()
 		return nil, errors.New("klipper disconnected")
 	}
-	_ = kc.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	_, werr := kc.conn.Write(payload)
-	kc.mu.Unlock()
+	_ = conn.SetWriteDeadline(time.Now().Add(writeLimit))
+	_, werr := conn.Write(payload)
+	kc.writeMu.Unlock()
 
 	if werr != nil {
 		kc.pendingMu.Lock()
 		delete(kc.pending, id)
 		kc.pendingMu.Unlock()
+		// Half a request may be on the wire, and the next one would be glued to it. The reader
+		// notices that the connection is gone, fails whoever waits, and connects anew.
+		_ = conn.Close()
 		return nil, werr
 	}
 
@@ -314,11 +333,44 @@ func (kc *KlipperClient) pollLoop(ctx context.Context) {
 			}
 			kc.pollOnce()
 			tick++
-			if tick%5 == 0 {
+			back := kc.noteSilence(time.Now())
+			if tick%5 == 0 || back {
 				kc.pollInfoAndACE()
 			}
 		}
 	}
+}
+
+// writeLimit is how long a request may take to get onto the socket; engineQuiet is how long the
+// engine may say nothing at all. It answers a question about its status within milliseconds, also
+// while it homes, heats or prints.
+var (
+	writeLimit  = 5 * time.Second
+	engineQuiet = 20 * time.Second
+)
+
+const engineSilentText = "The motion system does not answer. Restart it; if that does not help, turn the printer off and on."
+
+// noteSilence looks at when the engine was last heard. Without it the last state stayed for ever:
+// a "ready" from memory, with temperatures that no longer moved. It returns true when the engine
+// has just come back, so that its real state is asked for at once.
+func (kc *KlipperClient) noteSilence(now time.Time) (back bool) {
+	quiet := now.Sub(time.Unix(0, kc.heard.Load())) >= engineQuiet
+	if quiet == kc.silent.Load() {
+		return false
+	}
+	kc.silent.Store(quiet)
+	if !quiet {
+		log.Printf("[klipper] the engine answers again")
+		return true
+	}
+	log.Printf("[klipper] the engine has said nothing for %.0f s", engineQuiet.Seconds())
+	kc.mu.Lock()
+	if kc.connected {
+		kc.klippyInfo = map[string]any{"state": "error", "state_message": engineSilentText}
+	}
+	kc.mu.Unlock()
+	return false
 }
 
 func (kc *KlipperClient) pollInfoAndACE() {
@@ -492,6 +544,8 @@ func (kc *KlipperClient) RunGcode(script string) error {
 	_, err := kc.Call("gcode/script", map[string]any{"script": script}, -1)
 	if err != nil {
 		kc.appendGcodeLog("!! "+err.Error(), "response")
+	} else if kc.onScriptDone != nil {
+		kc.onScriptDone(script)
 	}
 	return err
 }

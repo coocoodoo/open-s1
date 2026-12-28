@@ -197,7 +197,4 @@ function stopPlayer() {
 // Start
 // ---------------------------------------------------------------------------
 
-loadTimelapses();
-pollState();
-setInterval(() => { if (!document.hidden) pollState(); }, 1500);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) pollState(); });
+// The page starts at the end of calibrate.js, the last file: what it shows first needs all of them.

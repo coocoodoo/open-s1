@@ -85,6 +85,25 @@
             </div>
 
             <!-- After a power cut -->
+            <div class="card" id="flowTestCard" hidden>
+              <div class="card-head"><h2>Flow test</h2><button class="btn btn-sm btn-plain" id="flowTestDrop" onclick="dropPadTest('flow')">Forget test</button></div>
+              <p class="hint" id="flowTestText"></p>
+              <div class="pads" id="flowTestPads"></div>
+              <div class="muted" id="flowTestNote"></div>
+            </div>
+            <div class="card" id="layerTestCard" hidden>
+              <div class="card-head"><h2>First layer test</h2><button class="btn btn-sm btn-plain" id="layerTestDrop" onclick="dropPadTest('layer')">Forget test</button></div>
+              <p class="hint" id="layerTestText"></p>
+              <div class="pads" id="layerTestPads"></div>
+              <div class="muted" id="layerTestNote"></div>
+            </div>
+            <div class="card" id="ghostTestCard" hidden>
+              <div class="card-head"><h2>Ghosting test</h2><button class="btn btn-sm btn-plain" id="ghostTestDrop" onclick="dropPadTest('ghost')">Forget test</button></div>
+              <p class="hint" id="ghostTestText"></p>
+              <div class="pads tower" id="ghostTestPads"></div>
+              <div class="muted" id="ghostTestNote"></div>
+            </div>
+
             <div class="card resume-card" id="resumeCard" hidden>
               <img id="resumePic" alt="" hidden />
               <div class="job-main">
@@ -105,8 +124,8 @@
                 <div class="job-main">
                   <div class="job-line"><span class="badge" id="printState">Idle</span><span class="muted" id="jobMaterial"></span></div>
                   <div class="print-file" id="printFilename">No print running</div>
-                  <div class="progress-bar"><div class="progress-fill" id="progressFill" style="width:0%"></div></div>
-                  <div class="progress-meta">
+                  <div class="progress-bar" id="jobBar"><div class="progress-fill" id="progressFill" style="width:0%"></div></div>
+                  <div class="progress-meta" id="jobMeta">
                     <strong id="progressPct">0%</strong>
                     <span id="printLayer">Layer 0 / 0</span>
                     <span>Printed <span id="printTime">00:00:00</span></span>
@@ -118,6 +137,7 @@
               <div class="job-actions">
                 <button class="btn btn-plain" id="btnPause" onclick="jobAction('/printer/print/pause','Pausing')"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg>Pause</button>
                 <button class="btn btn-primary" id="btnResume" onclick="jobAction('/printer/print/resume','Resuming')"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M7 5l12 7-12 7V5z"/></svg>Resume</button>
+                <button class="btn btn-plain" id="btnSkipCal" onclick="skipCalibration()" hidden>Skip calibration</button>
                 <button class="btn btn-danger" id="btnCancel" onclick="confirmCancel()"><svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>Stop</button>
                 <button class="btn btn-plain" id="btnSkip" onclick="document.getElementById('partsCard').scrollIntoView({behavior:'smooth',block:'center'})"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5l8 4.5 8-4.5M12 12v9"/></svg>Skip a part</button>
                 <button class="btn btn-primary" id="btnFiles" onclick="switchTab('files','Print files')">Choose a file</button>
@@ -138,6 +158,7 @@
               <div class="line"><span>Added to every print</span>
                 <span class="stepper"><button class="btn btn-sm btn-plain" onclick="setZTrim(-0.01)" aria-label="Lower">-</button><strong class="mono" id="zTrimVal">+0.00 mm</strong><button class="btn btn-sm btn-plain" onclick="setZTrim(0.01)" aria-label="Higher">+</button></span>
               </div>
+              <div class="line"><span>Not sure? Print a test and choose the best pad</span><button class="btn btn-sm btn-plain" onclick="switchTab('calibration','Calibration')">First layer test</button></div>
             </div>
 
             <div class="card">
@@ -157,7 +178,15 @@
                 <input type="range" min="70" max="130" value="100" id="flowSlider" onchange="setFlow(this.value)" oninput="document.getElementById('flowVal').textContent=this.value+'%'" />
               </div>
               <div class="sub-h">Before each print</div>
-              <div class="btn-row">
+              <label class="toggle-lbl"><input type="checkbox" id="optAutoAll" onchange="saveAutoOptions()" /> Calibrate automatically, only what is needed</label>
+              <div class="btn-row" id="autoSteps" style="margin-top:8px">
+                <label class="toggle-lbl"><input type="checkbox" id="optAutoStepLevel" onchange="saveAutoOptions()" /> Bed leveling</label>
+                <label class="toggle-lbl"><input type="checkbox" id="optCleanNozzle" onchange="saveAutoOptions()" /> Clean the nozzle before leveling</label>
+                <label class="toggle-lbl" title="If the bed was measured at this temperature before, only the points around the part are touched. Everything is measured again when one of them has changed."><input type="checkbox" id="optQuickBed" onchange="saveAutoOptions()" /> Quick bed check when the saved map still fits</label>
+                <label class="toggle-lbl"><input type="checkbox" id="optAutoStepFlow" onchange="saveAutoOptions()" /> Flow of a new filament</label>
+                <label class="toggle-lbl"><input type="checkbox" id="optAutoStepVib" onchange="saveAutoOptions()" /> Vibration when due</label>
+              </div>
+              <div class="btn-row" id="ownSteps" style="margin-top:8px">
                 <label class="toggle-lbl"><input type="checkbox" id="optAutoLevel" onchange="savePrintOptions()" /> Level the bed</label>
                 <label class="toggle-lbl"><input type="checkbox" id="optFlowCal" onchange="savePrintOptions()" /> Calibrate flow</label>
                 <label class="toggle-lbl"><input type="checkbox" id="optVibCal" onchange="savePrintOptions()" /> Measure vibration</label>
@@ -204,6 +233,10 @@
             <div class="card">
               <div class="card-head"><h2>Controls</h2>
                 <div class="btn-group">
+                  <label class="muted" title="Heaters that stay on with no print and no job are switched off after this time. Never during a print or a pause.">Forgotten heaters off after
+                    <select id="idleHeat" onchange="saveIdleHeat()">
+                      <option value="0">never</option><option value="30">30 min</option><option value="60">1 hour</option><option value="120">2 hours</option><option value="240">4 hours</option>
+                    </select></label>
                   <button class="btn btn-sm btn-plain" onclick="sendGcode('TURN_OFF_HEATERS')">Cool down</button>
                   <button class="btn btn-sm btn-plain" onclick="apiPost('/opens1/beep')">Beep</button>
                 </div>
@@ -316,6 +349,7 @@
                 <input type="range" min="0.4" max="1.8" step="0.05" value="1.0" id="flushSlider" onchange="saveAceConfig()" oninput="updateFlushLabel(this.value)" />
               </div>
               <label class="toggle-lbl"><input type="checkbox" id="aceAutoRefill" onchange="saveAceConfig()" /> Continue with a matching spool when one runs out</label>
+              <label class="toggle-lbl"><input type="checkbox" id="aceTighten" onchange="saveAceConfig()" /> Keep the spools tight: unload in short pieces</label>
             </div>
           </div>
         </div>
@@ -390,6 +424,35 @@
             </div>
 
             <div class="card-sep"></div>
+            <div class="sub-h">Flow calibration</div>
+            <p class="hint">Measures how the pressure in the nozzle behaves with a filament. Choose one of the slots or the external spool: the printer loads it, heats up to suit the material and measures by itself.</p>
+            <div class="mesh-toolbar" style="margin-bottom:14px"><button class="btn btn-sm btn-primary" onclick="openFlowCal()">Choose a filament</button></div>
+            <div class="sub-h">First layer test</div>
+            <p class="hint">Prints seven small pads, one layer each, from very close to the plate to farther away. You choose the best one, and every later print starts at that height.</p>
+            <div class="mesh-toolbar" style="margin-bottom:14px">
+              <label class="muted">Filament <select id="layerSource"></select></label>
+              <label class="toggle-lbl"><input type="checkbox" id="layerFine" /> Fine steps, 0.02 mm around the saved height</label>
+              <button class="btn btn-sm btn-primary" onclick="startPadTest('layer')">Print the test</button>
+            </div>
+            <div class="sub-h">Flow test print</div>
+            <p class="hint">Prints seven small pads with slightly different amounts of plastic. You choose the smoothest one, and every later print with that filament uses its value.</p>
+            <div class="mesh-toolbar" style="margin-bottom:10px">
+              <label class="muted">Filament <select id="testSource"></select></label>
+              <label class="muted">Nozzle <input type="number" id="testTemp" min="170" max="320" placeholder="usual" style="width:76px" /> °C</label>
+              <label class="toggle-lbl"><input type="checkbox" id="testFine" /> Fine steps, 1% around the saved value</label>
+              <button class="btn btn-sm btn-primary" onclick="startPadTest('flow')">Print the test</button>
+            </div>
+            <div class="sub-h">Ghosting test</div>
+            <p class="hint">Prints a hollow tower with seven sections. The printer accelerates harder in every one, from the bottom to the top. You choose the highest section without waves behind the corners, and enter its value in OrcaSlicer.</p>
+            <div class="mesh-toolbar" style="margin-bottom:14px">
+              <label class="muted">Filament <select id="ghostSource"></select></label>
+              <button class="btn btn-sm btn-primary" onclick="startPadTest('ghost')">Print the test</button>
+            </div>
+            <div class="sub-h">Saved filaments</div>
+            <div id="filamentList"></div>
+            <div class="muted" id="shaperNote" style="margin-top:8px"></div>
+
+            <div class="card-sep"></div>
             <div class="sub-h">Auto Calibration Suite (Accelerometer · Load-Cell Flow/PA · PID)</div>
             <div id="calInfoRow" class="orca-grid" style="margin-bottom:10px">Loading calibration telemetry…</div>
             <div class="mesh-toolbar" style="margin-bottom:10px">
@@ -411,7 +474,7 @@
             </div>
             <div class="btn-row">
               <button class="btn btn-sm btn-primary" onclick="runCal('input_shaper', true)">Input Shaper Sweep (lis2dw12)</button>
-              <button class="btn btn-sm btn-plain" onclick="runCal('flow_pa', false)">Dynamic Flow / PA Cal</button>
+              <button class="btn btn-sm btn-primary" onclick="openFlowCal()">Flow calibration</button>
               <button class="btn btn-sm btn-plain" onclick="runCal('pid_nozzle', true)">PID Nozzle (220&deg;C)</button>
               <button class="btn btn-sm btn-plain" onclick="runCal('pid_bed', true)">PID Bed (65&deg;C)</button>
               <button class="btn btn-sm btn-plain" onclick="runCal('auto_zoffset', false)">Auto Z-Offset (LEVIQ2)</button>
@@ -504,6 +567,10 @@
               <button class="btn btn-primary" onclick="connectWifi()">Save &amp; Connect Wi-Fi</button>
             </div>
             </div>
+          <div class="card" id="screenCard"><div class="card-head"><h2>Printer screen</h2><button class="btn btn-sm btn-plain" onclick="loadScreen()">Refresh</button></div><div class="card-sep"></div>
+            <img id="screenImg" class="screen-view" alt="What the printer's touchscreen shows" onclick="tapScreen(event)" />
+            <p class="muted" id="screenNote">A click on the picture is a tap on the printer.</p>
+          </div>
           <div class="card"><div class="card-head"><h2>Storage</h2><button class="btn btn-sm btn-plain" onclick="clearPreviews()">Clear 3D previews</button></div><div class="card-sep"></div>
             <div class="progress-bar"><div class="progress-fill" id="storageFill" style="width:0%"></div></div>
             <div class="facts" id="storageFacts"></div>
@@ -532,7 +599,7 @@
               </div>
             </div>
             <div class="card-sep"></div>
-            <textarea id="cfgEditor" class="cfg-editor" spellcheck="false"></textarea>
+            <textarea id="cfgEditor" class="cfg-editor" spellcheck="false" oninput="cfgDirty = true"></textarea>
           </div>
         </div>
       </section>
@@ -556,9 +623,13 @@
         <h2 id="dialogName">Print</h2>
         <div class="facts" id="dialogFacts"></div>
         <div id="dialogSlots"></div>
-        <label class="line"><span>Level the bed</span><input type="checkbox" class="switch" id="dlgLevel" /></label>
-        <label class="line"><span>Calibrate flow</span><input type="checkbox" class="switch" id="dlgFlow" /></label>
-        <label class="line"><span>Measure vibration</span><input type="checkbox" class="switch" id="dlgVib" /></label>
+        <label class="line"><span>Calibration</span><select id="dlgCalMode" onchange="renderCalChoice(dialogCheck)"><option value="auto">Automatic</option><option value="skip">Skip this time</option><option value="manual">My choice</option></select></label>
+        <div class="cal-plan" id="dlgPlan"></div>
+        <div id="dlgOwn" hidden>
+          <label class="line"><span>Level the bed</span><input type="checkbox" class="switch" id="dlgLevel" /></label>
+          <label class="line"><span>Calibrate flow</span><input type="checkbox" class="switch" id="dlgFlow" /></label>
+          <label class="line"><span>Measure vibration</span><input type="checkbox" class="switch" id="dlgVib" /></label>
+        </div>
         <label class="line"><span>Record a timelapse</span><input type="checkbox" class="switch" id="dlgTimelapse" /></label>
         <div class="muted" id="dialogNote"></div>
         <div class="dialog-actions">
@@ -583,10 +654,39 @@
     </div>
   </dialog>
 
+  <!-- Flow calibration -->
+  <dialog id="flowDialog" class="dialog dialog-small" aria-labelledby="flowTitle">
+    <div class="dialog-side">
+      <h2 id="flowTitle">Flow calibration</h2>
+      <p class="hint">Which filament? The printer loads it, heats up and measures by itself.</p>
+      <div class="flow-picks" id="flowPicks"></div>
+      <label class="line" id="flowMaterialLine" hidden><span>Material on the external spool</span><select id="flowMaterial" onchange="pickFlowMaterial()"></select></label>
+      <label class="line"><span>Nozzle temperature</span><span><input type="number" id="flowTemp" min="180" max="300" step="5" style="width:84px" onchange="flowTempChanged()" /> °C</span></label>
+      <div class="muted" id="flowNote"></div>
+      <div class="dialog-actions">
+        <button class="btn btn-plain" onclick="document.getElementById('flowDialog').close()">Cancel</button>
+        <button class="btn btn-primary" id="flowStart" onclick="startFlowCal()">Start</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- How something ended. Stays until it is confirmed here or on the printer. -->
+  <dialog id="noticeDialog" class="dialog dialog-small" aria-labelledby="noticeTitle">
+    <div class="dialog-side">
+      <h2 id="noticeTitle"></h2>
+      <p id="noticeText"></p>
+      <div class="dialog-actions">
+        <button class="btn btn-plain" id="noticeGo" onclick="confirmNotice(true)" hidden>Choose now</button>
+        <button class="btn btn-primary" onclick="confirmNotice(false)" autofocus>OK</button>
+      </div>
+    </div>
+  </dialog>
+
   <div id="toast" class="toast" role="status"></div>
   <script src="viewer3d.js"></script>
   <script src="app.js"></script>
   <script src="device.js"></script>
   <script src="library.js"></script>
+  <script src="calibrate.js"></script>
 </body>
 </html>

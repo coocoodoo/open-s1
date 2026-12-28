@@ -13,8 +13,8 @@ It runs next to the printer's own motion software (`gklib`), which stays in plac
 
 > [!WARNING]
 > This is an unofficial project, not made or supported by Anycubic. Installing it is at your own risk and may
-> affect your warranty. The features new in v1.0 have passed automated tests and a simulator, but this exact build
-> has **not yet run on a printer**. Stay near the printer for the first prints.
+> affect your warranty. It is developed and used on one Kobra S1, with automated tests behind every change, and
+> **no other printer has run it yet**. Stay near the printer for the first prints.
 
 ![Web page while printing](docs/images/web_printing.jpg)
 
@@ -28,10 +28,20 @@ It runs next to the printer's own motion software (`gklib`), which stays in plac
   flow calibration, ACE Pro slots and dryer, files, health.
 - **3D view** of the part in the colour of the loaded spool. It fills in layer by layer while printing.
 - **OrcaSlicer** connects as an Octo/Klipper printer (Moonraker and OctoPrint interfaces).
-- **ACE Pro:** picks the slot by material and colour, or lets you choose.
+- **ACE Pro:** picks the slot by material and colour, or lets you choose. Unloads without leaving loose loops on the spools.
+- **Automatic calibration:** each print starts with what it needs and nothing else. The nozzle is cleaned
+  every time. The bed is measured once for a bed temperature; after that a few touches around the part show whether
+  that map still fits, and only a bed that has changed is measured again. A new filament is measured once and
+  remembered, vibration is measured now and then. You can skip it.
+- **Flow test print:** choose the smoothest of seven pads, and every later print with that filament uses its value.
+- **First layer test:** choose the best of seven pads, and every later print starts at its height.
+- **Ghosting test:** a tower shows how hard the printer may accelerate before waves appear behind the corners.
 - **First layer height** can be adjusted while printing and kept for every print.
 - **Continue after a power cut**, print history, timelapses that play in the browser, and a camera check that can
   pause a failed print.
+- **Looks after itself:** keeps the logs in memory short, switches forgotten heaters off, reports a motion system
+  that does not answer, and starts its own screen anew if it ever gets stuck. The web page shows the printer's screen,
+  and a click there is a tap.
 - **Updates over Wi-Fi**, with a way back to the previous version, and a USB file that restores the stock interface.
 
 ## Install
@@ -70,11 +80,15 @@ python deploy_wifi.py --ip <printer address>
 | --- | --- |
 | `main.go`, `klipper.go`, `moonraker.go`, `websocket.go` | program start, connection to `gklib`, interfaces for slicers |
 | `gcode_prep.go`, `print_start.go`, `job_status.go`, `resume.go` | checking and starting prints, status, power cuts |
+| `calibrate_*.go`, `nozzle_clean.go`, `bed_check.go` | automatic calibration, clean nozzle, quick bed check, filament memory, flow calibration |
+| `flowtest.go`, `layertest.go`, `ghosttest.go` | test prints with seven pads or sections |
+| `tasks.go`, `idle_heat.go` | long jobs in the background and the messages at their end, forgotten heaters |
+| `saved_files.go`, `file_cache.go`, `log_cap.go` | saving settings safely, small files kept in memory, logs kept short |
 | `preview_*.go`, `web/viewer3d.js` | 3D previews |
-| `touch_*.go`, `boot_splash.go`, `fbui_linux.go` | touchscreen |
+| `touch_*.go`, `boot_splash.go`, `fbui_linux.go`, `screen_routes.go` | touchscreen, and its picture for the web page |
 | `web/` | web page |
 | `scripts/` | start, watchdog, installer and restore scripts on the printer |
-| `tools/` | generators for the logo and the drawing of the printer |
+| `tools/` | generators for the logo, the drawing of the printer and the OrcaSlicer presets |
 
 ## License
 
@@ -82,6 +96,9 @@ Open S1 is available under the [MIT License](LICENSE). The libraries and the typ
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Credits
+
+The 0.6 mm presets start from the values of the official Kobra S1 and Kobra S1 Max profiles in
+[OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer).
 
 Built with [oksvg](https://github.com/srwiley/oksvg), [rasterx](https://github.com/srwiley/rasterx) and the Go
 project's libraries, and the Roboto typeface. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

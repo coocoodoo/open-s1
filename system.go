@@ -11,12 +11,37 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 var blockedCloudDaemons = []string{"gkapi", "gkcam", "logmain", "K3SysUi"}
 
+// The printer's own address is asked for with every name query on the network, and a home network
+// is full of those; for every picture of the screen and every answer to a page too. Looking it up
+// means asking the system about all its network parts, so the answer is kept for a moment.
+var localIP struct {
+	mu sync.Mutex
+	at time.Time
+	ip string
+}
+
+var lookupLocalIP = findLocalIP // replaced in tests
+
 func getLocalIP() string {
+	localIP.mu.Lock()
+	defer localIP.mu.Unlock()
+	keep := 3 * time.Second
+	if localIP.ip == "" {
+		keep = time.Second // not on the network yet: look again soon
+	}
+	if localIP.at.IsZero() || time.Since(localIP.at) >= keep {
+		localIP.ip, localIP.at = lookupLocalIP(), time.Now()
+	}
+	return localIP.ip
+}
+
+func findLocalIP() string {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return ""
@@ -196,25 +221,29 @@ func (s *OpenS1Server) registerOpenS1Routes(mux *http.ServeMux) {
 			hmsState = s.hms.Evaluate()
 		}
 		s.writeJSON(w, http.StatusOK, map[string]any{
-			"version":   OpenS1Version,
-			"theme":     GetThemeMode(),
-			"connected": s.klipper.IsConnected(),
-			"ip":        getLocalIP(),
-			"led":       GetChamberLED(),
-			"info":      s.buildPrinterInfo(),
-			"status":    s.klipper.GetStatusSnapshot(),
-			"temps":     s.klipper.GetTempStore(),
-			"ace":       s.klipper.GetACEInfo(),
-			"camera":    s.camera.Status(),
-			"settings":  s.settings.Get(),
-			"vision":    visionState,
-			"hms":       hmsState,
-			"prep":      s.prep.snapshot(),
-			"job":       s.jobStatus(),
-			"resume":    s.resumeInfo(),
-			"resuming":  s.resuming(),
-			"storage":   getDiskUsage(s.gcodeDir),
-			"z_trim":    map[string]any{"saved": s.settings.Get().FirstLayerTrim, "unsaved": s.liveTrim()},
+			"version":    OpenS1Version,
+			"theme":      GetThemeMode(),
+			"connected":  s.klipper.IsConnected(),
+			"ip":         getLocalIP(),
+			"led":        GetChamberLED(),
+			"info":       s.buildPrinterInfo(),
+			"status":     s.klipper.GetStatusSnapshot(),
+			"temps":      s.klipper.GetTempStore(),
+			"ace":        s.klipper.GetACEInfo(),
+			"camera":     s.camera.Status(),
+			"settings":   s.settings.Get(),
+			"vision":     visionState,
+			"hms":        hmsState,
+			"prep":       s.prep.snapshot(),
+			"job":        s.jobStatus(),
+			"flow_test":  s.flowTest(),
+			"layer_test": s.layerTest(),
+			"ghost_test": s.ghostTest(),
+			"notice":     s.notices.next(false),
+			"resume":     s.resumeInfo(),
+			"resuming":   s.resuming(),
+			"storage":    getDiskUsage(s.gcodeDir),
+			"z_trim":     map[string]any{"saved": s.settings.Get().FirstLayerTrim, "unsaved": s.liveTrim()},
 		})
 	})
 
@@ -300,22 +329,13 @@ func (s *OpenS1Server) registerOpenS1Routes(mux *http.ServeMux) {
 		if !s.requireFilamentAccess(w) {
 			return
 		}
-		var cmd string
-		switch body.Action {
-		case "feed":
-			cmd = fmt.Sprintf("FEED_FILAMENT ID=%d INDEX=%d", body.ID, body.Index)
-		case "unwind":
-			cmd = fmt.Sprintf("UNWIND_FILAMENT ID=%d INDEX=%d", body.ID, body.Index)
-		case "unwind_all":
-			cmd = "UNWIND_ALL_FILAMENT"
-		default:
-			cmd = fmt.Sprintf("T%d", body.Index)
-		}
-		if err := s.klipper.RunGcode(cmd); err != nil {
-			s.writeError(w, http.StatusInternalServerError, err.Error())
+		action := map[string]string{"unwind": "unload", "unwind_all": "unload_all"}[body.Action]
+		started, err := s.filamentCommand(nonEmpty(action, "load"), body.ID*4+body.Index)
+		if err != nil {
+			s.writeError(w, http.StatusConflict, err.Error())
 			return
 		}
-		s.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "command": cmd})
+		s.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": started})
 	})
 
 	// printer.cfg viewer & safe editor

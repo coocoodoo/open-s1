@@ -324,7 +324,8 @@ class ModelView {
         pinch = d;
         slide(dx / 2, dy / 2);
       } else if (e.buttons & 6 || e.shiftKey) slide(dx, dy);
-      else { this.yaw += dx * 0.008; this.pitch = Math.min(1.55, Math.max(-0.15, this.pitch + dy * 0.008)); }
+      // The part follows the pointer: the camera goes the other way around it.
+      else { this.yaw -= dx * 0.008; this.pitch = Math.min(1.55, Math.max(-0.15, this.pitch + dy * 0.008)); }
       this.draw();
     });
     c.addEventListener('wheel', e => { e.preventDefault(); this.zoom = Math.min(12, Math.max(0.35, this.zoom * Math.exp(-e.deltaY * 0.0012))); this.draw(); }, { passive: false });

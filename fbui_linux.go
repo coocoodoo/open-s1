@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"image"
 	"log"
 	"os"
 	"sync"
@@ -132,6 +133,20 @@ func (d *fbScreen) Show(c *Canvas, y0, y1 int) {
 	}
 }
 
+// Shown reads back what the display holds.
+func (d *fbScreen) Shown() *image.RGBA {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	raw := d.mem
+	if raw == nil {
+		raw = make([]byte, len(d.buf))
+		if _, err := d.f.ReadAt(raw, 0); err != nil {
+			return nil
+		}
+	}
+	return fromDisplay(raw, d.w, d.h, d.rowBytes, d.px)
+}
+
 var screen *fbScreen
 
 // StartBootSplash opens the display and shows the logo. It runs before anything else, so that
@@ -140,6 +155,7 @@ func StartBootSplash(ctx context.Context) *BootSplash {
 	if screen = openScreen(); screen == nil {
 		return nil
 	}
+	readDisplay = screen.Shown
 	return startSplash(ctx, screen.w, screen.h, screen)
 }
 
@@ -171,11 +187,6 @@ func StartFramebufferUI(ctx context.Context, s *OpenS1Server, splash *BootSplash
 		touchCh := make(chan TouchEvent, 64)
 		startTouchReader(ctx, w, h, true, touchCh)
 
-		flush := func() {
-			app.render()
-			screen.Show(app.canvas, 0, h)
-		}
-
 		for waiting := true; waiting; {
 			select {
 			case <-ctx.Done():
@@ -188,25 +199,10 @@ func StartFramebufferUI(ctx context.Context, s *OpenS1Server, splash *BootSplash
 				}
 			}
 		}
-		flush()
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case ev := <-touchCh:
-				app.handleTouch(ev)
-				for len(touchCh) > 0 {
-					app.handleTouch(<-touchCh)
-				}
-				flush()
-			case <-app.redraw:
-				flush()
-			case <-ticker.C:
-				flush()
-			}
-		}
+		s.touch.Store(app)
+		go app.watch(ctx, time.Second)
+		app.loop(ctx, screen, touchCh, ticker.C)
 	}()
 }

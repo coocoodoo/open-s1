@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"log"
 	"math"
 	"net/http"
 	"os"
@@ -55,14 +54,11 @@ func parseSectionValues(cfgText, sectionName string) map[string]string {
 }
 
 func (s *OpenS1Server) GetCalibrationInfo() map[string]any {
-	cfgBytes, _ := os.ReadFile(s.printerCfg)
-	cfgText := string(cfgBytes)
-
-	shaper := parseSectionValues(cfgText, "input_shaper")
-	flow := parseSectionValues(cfgText, "flow_calibration")
-	extCfg := parseSectionValues(cfgText, "extruder")
-	bedCfg := parseSectionValues(cfgText, "heater_bed")
-	hubCfg := parseSectionValues(cfgText, "filament_hub")
+	shaper := s.savedConfig("input_shaper")
+	flow := cfgSection(s.printerCfg, "flow_calibration")
+	extCfg := cfgSection(s.printerCfg, "extruder")
+	bedCfg := cfgSection(s.printerCfg, "heater_bed")
+	hubCfg := cfgSection(s.printerCfg, "filament_hub")
 
 	st := s.klipper.GetStatusSnapshot()
 	extLive, _ := st["extruder"].(map[string]any)
@@ -144,9 +140,13 @@ func setPAMin(cfgPath, val string) (bool, error) {
 // writeFileAtomic replaces a file in one step, so losing power mid-write cannot leave the
 // printer with a truncated printer.cfg.
 func writeFileAtomic(path string, data []byte) error {
+	smallFiles.forget(path)
 	if real, err := filepath.EvalSymlinks(path); err == nil {
 		path = real // replace the file itself, not a link to it
 	}
+	l := saveLock(path)
+	l.Lock()
+	defer l.Unlock()
 	tmp := path + ".new"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 	if err != nil {
@@ -161,7 +161,9 @@ func writeFileAtomic(path string, data []byte) error {
 			return e
 		}
 	}
-	return os.Rename(tmp, path)
+	err = os.Rename(tmp, path)
+	smallFiles.forget(path)
+	return err
 }
 
 // Speed modes scale the sliced speeds and nothing else. Earlier versions also sent
@@ -213,6 +215,7 @@ func (s *OpenS1Server) GetACEProConfig() map[string]any {
 		"auto_refill":      cfg.AceAutoRefill,
 		"flush_multiplier": cfg.AceFlushMultiplier,
 		"clog_detect":      cfg.AceClogDetect,
+		"tighten_spool":    cfg.TightenSpool,
 		"enable_rfid":      true,
 	}
 	// Query live gklib filament_hub/get_config if supported
@@ -277,6 +280,11 @@ func (s *OpenS1Server) registerCalibrationAndACERoutes(mux *http.ServeMux) {
 		s.writeJSON(w, http.StatusOK, s.GetCalibrationInfo())
 	})
 
+	mux.HandleFunc("/opens1/calibrate/flow", func(w http.ResponseWriter, r *http.Request) {
+		slots, external := s.flowChoices(s.klipper.GetStatusSnapshot())
+		s.writeJSON(w, http.StatusOK, map[string]any{"slots": slots, "external": external})
+	})
+
 	mux.HandleFunc("/opens1/calibrate/run", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			s.writeError(w, http.StatusMethodNotAllowed, "POST required")
@@ -288,6 +296,8 @@ func (s *OpenS1Server) registerCalibrationAndACERoutes(mux *http.ServeMux) {
 			Advance    float64 `json:"advance"`
 			SmoothTime float64 `json:"smooth_time"`
 			Save       bool    `json:"save"`
+			Slot       *int    `json:"slot"`     // for flow_pa: an ACE slot, or -1 for the external spool
+			Material   string  `json:"material"` // for flow_pa, when the printer does not know it
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			s.writeError(w, http.StatusBadRequest, "invalid JSON")
@@ -329,70 +339,32 @@ func (s *OpenS1Server) registerCalibrationAndACERoutes(mux *http.ServeMux) {
 			s.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "command": cmd})
 			return
 
-		case "input_shaper":
-			cmd := "G28\nSHAPER_CALIBRATE"
-			if body.Save {
-				cmd += "\nSAVE_CONFIG"
-			}
-			log.Printf("[calibrate] starting Input Shaper sweep")
-			if err := s.klipper.RunGcode(cmd); err != nil {
-				s.writeError(w, http.StatusInternalServerError, err.Error())
+		case "input_shaper", "flow_pa":
+			kind := map[string]string{"input_shaper": "vibration", "flow_pa": "flow"}[body.Kind]
+			if err := s.runCalibration(kind, body.Slot, body.Material, body.TargetTemp); err != nil {
+				s.writeError(w, http.StatusConflict, err.Error())
 				return
 			}
-			s.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "command": cmd})
+			s.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": kind})
 			return
 
-		case "flow_pa":
-			cmd := "G28\nPA_AUTO_CALIBRATE"
-			log.Printf("[calibrate] starting Dynamic Flow / PA Auto-Calibration")
-			if err := s.klipper.RunGcode(cmd); err != nil {
-				s.writeError(w, http.StatusInternalServerError, err.Error())
+		case "pid_nozzle", "pid_bed":
+			if err := s.tuneHeater(body.Kind == "pid_bed", body.TargetTemp); err != nil {
+				s.writeError(w, http.StatusConflict, err.Error())
 				return
 			}
-			s.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "command": cmd})
-			return
-
-		case "pid_nozzle":
-			tgt := body.TargetTemp
-			if tgt < 170 || tgt > 300 {
-				tgt = 220
-			}
-			cmd := fmt.Sprintf("PID_CALIBRATE HEATER=extruder TARGET=%.0f", tgt)
-			if body.Save {
-				cmd += "\nSAVE_CONFIG"
-			}
-			log.Printf("[calibrate] starting Nozzle PID @ %.0fC", tgt)
-			if err := s.klipper.RunGcode(cmd); err != nil {
-				s.writeError(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			s.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "command": cmd})
-			return
-
-		case "pid_bed":
-			tgt := body.TargetTemp
-			if tgt < 40 || tgt > 110 {
-				tgt = 65
-			}
-			cmd := fmt.Sprintf("PID_CALIBRATE HEATER=heater_bed TARGET=%.0f", tgt)
-			if body.Save {
-				cmd += "\nSAVE_CONFIG"
-			}
-			log.Printf("[calibrate] starting Bed PID @ %.0fC", tgt)
-			if err := s.klipper.RunGcode(cmd); err != nil {
-				s.writeError(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			s.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "command": cmd})
+			s.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": body.Kind})
 			return
 
 		case "auto_zoffset":
-			cmd := "G28\nLEVIQ2"
-			if err := s.klipper.RunGcode(cmd); err != nil {
-				s.writeError(w, http.StatusInternalServerError, err.Error())
+			err := s.runTask("Nozzle height measurement", "Measuring the nozzle height", false, func() (string, error) {
+				return "The printer has measured the nozzle height again.", s.klipper.RunGcode("G28\nLEVIQ2")
+			})
+			if err != nil {
+				s.writeError(w, http.StatusConflict, err.Error())
 				return
 			}
-			s.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "command": cmd})
+			s.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": body.Kind})
 			return
 
 		default:
@@ -415,6 +387,7 @@ func (s *OpenS1Server) registerCalibrationAndACERoutes(mux *http.ServeMux) {
 			FlushMultiplier *float64 `json:"flush_multiplier"`
 			ClogDetect      *bool    `json:"clog_detect"`
 			EnableRFID      *bool    `json:"enable_rfid"`
+			TightenSpool    *bool    `json:"tighten_spool"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			s.writeError(w, http.StatusBadRequest, "invalid JSON")
@@ -430,6 +403,9 @@ func (s *OpenS1Server) registerCalibrationAndACERoutes(mux *http.ServeMux) {
 			}
 			if body.ClogDetect != nil {
 				cfg.AceClogDetect = *body.ClogDetect
+			}
+			if body.TightenSpool != nil {
+				cfg.TightenSpool = *body.TightenSpool
 			}
 		})
 
@@ -542,12 +518,15 @@ func (s *OpenS1Server) registerCalibrationAndACERoutes(mux *http.ServeMux) {
 			cmd = "EXTRUDE_FILAMENT"
 		case "clean_pipe":
 			cmd = "CLEAN_PIPE"
-		case "feed":
-			cmd = fmt.Sprintf("FEED_FILAMENT ID=0 INDEX=%d", body.Slot)
-		case "unwind":
-			cmd = fmt.Sprintf("UNWIND_FILAMENT ID=0 INDEX=%d", body.Slot)
-		case "unwind_all":
-			cmd = "UNWIND_ALL_FILAMENT"
+		case "feed", "unwind", "unwind_all":
+			action := map[string]string{"feed": "load", "unwind": "unload", "unwind_all": "unload_all"}[body.Action]
+			started, err := s.filamentCommand(action, body.Slot)
+			if err != nil {
+				s.writeError(w, http.StatusConflict, err.Error())
+				return
+			}
+			s.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": started})
+			return
 		default:
 			s.writeError(w, http.StatusBadRequest, "unknown ACE action")
 			return

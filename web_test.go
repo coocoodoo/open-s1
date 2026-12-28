@@ -54,7 +54,7 @@ var webControls = []string{
 	`runAdaptiveMesh(false)`,
 	`runCal('auto_zoffset', false)`,
 	`runCal('fix_06mm_pa')`,
-	`runCal('flow_pa', false)`,
+	`openFlowCal()`, `startFlowCal()`, `pickFlowMaterial()`, `confirmNotice(false)`, `confirmNotice(true)`,
 	`runCal('input_shaper', true)`,
 	`runCal('pid_bed', true)`,
 	`runCal('pid_nozzle', true)`,
@@ -106,6 +106,7 @@ var webControls = []string{
 	`setNozzleSize(0.6)`,
 	`setNozzleSize(0.8)`,
 	`setSpeed(this.value)`,
+	`saveAutoOptions()`, `skipCalibration()`, `startPadTest('flow')`, `startPadTest('layer')`, `dropPadTest('flow')`, `dropPadTest('layer')`, `renderCalChoice(dialogCheck)`,
 	`answerResume(true)`, `answerResume(false)`, `showFilesView('history')`, `clearHistory()`, `clearPreviews()`, `togglePlayer()`, `restartFirmware()`,
 	`setSpeedMode('ludicrous')`,
 	`setSpeedMode('silent')`,
@@ -140,7 +141,7 @@ func webSource(t *testing.T, name string) string {
 
 func TestWebPageKeepsEveryControlAndHasNoLooseEnds(t *testing.T) {
 	page := webSource(t, "index.html")
-	js := webSource(t, "viewer3d.js") + "\n" + webSource(t, "app.js") + "\n" + webSource(t, "device.js") + "\n" + webSource(t, "library.js")
+	js := webSource(t, "viewer3d.js") + "\n" + webSource(t, "app.js") + "\n" + webSource(t, "device.js") + "\n" + webSource(t, "library.js") + "\n" + webSource(t, "calibrate.js")
 
 	for _, c := range webControls {
 		if !strings.Contains(page, `"`+c+`"`) {

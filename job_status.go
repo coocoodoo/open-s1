@@ -6,14 +6,78 @@ import (
 	"log"
 	"math"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"time"
 )
 
 // JobStatus is what both screens show about the current print.
+// jobClock tells prints apart and stops their time at the end: the engine goes on counting
+// print_duration after the last line.
+type jobClock struct {
+	mu      sync.Mutex
+	run     int // number of prints since the start of the program
+	active  bool
+	stopped bool
+	elapsed int
+	file    string
+	ending  int // seconds left to wait for the final state
+}
+
+func (s *OpenS1Server) tickJobClock() {
+	ps, _ := s.klipper.GetStatusSnapshot()["print_stats"].(map[string]any)
+	if len(ps) == 0 {
+		return
+	}
+	active := s.activePrintState() != ""
+	c := &s.clock
+	// Open S1 has just started and finds a print that has ended: the engine has gone on counting
+	// since then, and an update in the night made a print of 17 minutes one of an hour and a
+	// half. The list of prints knows how long it took.
+	c.mu.Lock()
+	fresh := !active && !c.active && !c.stopped
+	c.mu.Unlock()
+	took, known := 0, false
+	if fresh {
+		took, known = s.history.printed(toString(ps["filename"]))
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state := strings.ToLower(toString(ps["state"]))
+	if active {
+		c.ending = 0
+		if file := toString(ps["filename"]); file != "" {
+			c.file = file
+		}
+	} else if c.active {
+		c.ending = endingTicks
+	}
+	if active && !c.active {
+		c.run++
+	}
+	if !active && (c.active || !c.stopped) {
+		c.elapsed = int(toFloat(ps["print_duration"]))
+		if known {
+			c.elapsed = took
+		}
+	}
+	c.active, c.stopped = active, !active
+	if c.ending > 0 {
+		c.ending--
+		if endStates[state] {
+			c.ending = 0
+			defer s.printEnded(state, c.file, toString(ps["message"]), c.elapsed)
+		}
+	}
+}
+
+// After the last line the engine shows "standby" for a moment before it says how the print ended.
+const endingTicks = 30
+
+var endStates = map[string]bool{"complete": true, "completed": true, "cancelled": true, "canceled": true, "error": true}
+
 type JobStatus struct {
+	Run       int      `json:"run"`   // changes with every print, also of the same file
 	State     string   `json:"state"` // engine state, or "preparing"
 	Stage     string   `json:"stage"` // plain-language description
 	Active    bool     `json:"active"`
@@ -31,12 +95,15 @@ type JobStatus struct {
 	ZOffset   float64  `json:"z_offset"`
 	SpeedMode string   `json:"speed_mode"` // from the engine: a preset, or "custom"
 	Speed     int      `json:"speed"`      // percent of the sliced speed
+	CanSkip   bool     `json:"can_skip"`   // a calibration step can be left out now
+	Task      bool     `json:"task"`       // not a print but leveling, loading and the like
+	CanStop   bool     `json:"can_stop"`
 }
 
 var stageNames = map[string]string{
 	"preparing": "Preparing", "printing": "Printing", "paused": "Paused", "complete": "Finished",
 	"cancelled": "Cancelled", "error": "Stopped", "standby": "Ready", "": "Ready",
-	"leveling": "Leveling the bed", "resonance": "Measuring vibration", "flow_cali": "Calibrating flow",
+	"leveling": "Leveling the bed", "resonance": "Measuring vibration", "flow_cali": "Measuring flow",
 	"ace_drying": "Drying filament", "heating": "Heating", "heatingonpause": "Heating", "onpause": "Pausing", "fod": "Checking the plate",
 }
 
@@ -51,6 +118,10 @@ func (s *OpenS1Server) jobStatus() JobStatus {
 	j.SpeedMode, j.Speed = speedMode(st)
 	j.Active = s.activePrintState() != ""
 	j.Paused = j.State == "paused"
+	j.CanStop = j.Active
+	if ownJob(j.File) && !j.Active { // nothing the user has to know about
+		j.File, j.State = "", "standby"
+	}
 	j.Stage = stageNames[j.State]
 	if j.Stage == "" {
 		j.Stage = strings.ReplaceAll(j.State, "_", " ")
@@ -58,6 +129,8 @@ func (s *OpenS1Server) jobStatus() JobStatus {
 	if prep["active"] == true {
 		j.State, j.Stage, j.File, j.Active = "preparing", toString(prep["stage"]), toString(prep["file"]), true
 		j.Paused = false
+		j.CanSkip = prep["can_skip"] == true
+		j.Task, j.CanStop = prep["task"] == true, prep["can_stop"] == true
 	}
 	if home, ok := gm["homing_origin"].([]any); ok && len(home) >= 3 {
 		j.ZOffset = math.Round(toFloat(home[2])*1000) / 1000
@@ -87,6 +160,12 @@ func (s *OpenS1Server) jobStatus() JobStatus {
 		j.Layers = n
 	}
 	j.Elapsed = int(toFloat(ps["print_duration"]))
+	s.clock.mu.Lock()
+	j.Run = s.clock.run
+	if !j.Active && s.clock.stopped {
+		j.Elapsed = s.clock.elapsed
+	}
+	s.clock.mu.Unlock()
 	j.FilePos = int64(toFloat(sd["file_position"]))
 	size := toFloat(sd["file_size"])
 	if size > 0 {
@@ -101,6 +180,12 @@ func (s *OpenS1Server) jobStatus() JobStatus {
 	}
 	if j.State == "complete" {
 		j.Progress, j.Remaining, j.Layer = 1, 0, j.Layers
+	} else if j.Active && !j.Paused && s.slack.partDone(j.File, j.FilePos) {
+		// Seen on 2026-12-27: "Printing, 99%" stayed for three minutes after the last layer.
+		j.Stage, j.Progress, j.Remaining = "Print is done, rolling up the spool", 1, 0
+		if j.Layers > 0 {
+			j.Layer = j.Layers
+		}
 	}
 	return j
 }
@@ -111,25 +196,29 @@ func (s *OpenS1Server) loadedColors(rel string) [][3]int {
 	if err != nil {
 		return nil
 	}
-	b, err := os.ReadFile(acmPath(full))
-	if err != nil {
+	// Asked for with every picture of the screen while a print runs.
+	v, _ := smallFiles.parsed(acmPath(full), "colors", func(text string) any {
+		var doc acmFile
+		if json.Unmarshal([]byte(text), &doc) != nil {
+			return nil
+		}
+		var out [][3]int
+		for _, it := range doc.Mapping {
+			if it.PaintIndex < 0 || it.PaintIndex > 15 || len(it.AmsColor) < 3 {
+				continue
+			}
+			for len(out) <= it.PaintIndex {
+				out = append(out, [3]int{160, 160, 160})
+			}
+			out[it.PaintIndex] = [3]int{it.AmsColor[0], it.AmsColor[1], it.AmsColor[2]}
+		}
+		return out
+	})
+	colors, _ := v.([][3]int)
+	if colors == nil {
 		return nil
 	}
-	var doc acmFile
-	if json.Unmarshal(b, &doc) != nil {
-		return nil
-	}
-	var out [][3]int
-	for _, it := range doc.Mapping {
-		if it.PaintIndex < 0 || it.PaintIndex > 15 || len(it.AmsColor) < 3 {
-			continue
-		}
-		for len(out) <= it.PaintIndex {
-			out = append(out, [3]int{160, 160, 160})
-		}
-		out[it.PaintIndex] = [3]int{it.AmsColor[0], it.AmsColor[1], it.AmsColor[2]}
-	}
-	return out
+	return append([][3]int(nil), colors...)
 }
 
 // =============================================================================
@@ -137,7 +226,8 @@ func (s *OpenS1Server) loadedColors(rel string) [][3]int {
 // =============================================================================
 
 // The engine works out a new Z offset for every print and forgets live corrections. zTrim
-// remembers them: the saved trim is added once per print, when the first layer begins.
+// remembers them: the saved trim is added once per print, when the first layer begins, together with
+// what the bed map is off, see mapFix.
 type zTrim struct {
 	mu      sync.Mutex
 	seen    bool // a status has been processed since the daemon started
@@ -147,6 +237,10 @@ type zTrim struct {
 }
 
 const maxZTrim = 0.20
+
+// inBackground runs fn without waiting for it. Tests run it at once, so that they can look at
+// what it did.
+var inBackground = func(fn func()) { go fn() }
 
 // tickZTrim runs once a second from the status poll.
 func (s *OpenS1Server) tickZTrim() {
@@ -186,11 +280,16 @@ func (s *OpenS1Server) tickZTrim() {
 	s.trim.mu.Unlock()
 
 	if due {
-		if trim := s.settings.Get().FirstLayerTrim; trim != 0 {
-			log.Printf("[ztrim] first layer height %+.3f mm", trim)
-			if err := s.klipper.RunGcode(fmt.Sprintf("SET_GCODE_OFFSET Z_ADJUST=%.3f MOVE=1", trim)); err != nil {
-				log.Printf("[ztrim] %v", err)
-			}
+		saved, fix := s.settings.Get().FirstLayerTrim, mapFix(st)
+		if trim := saved + fix; math.Abs(trim) >= 0.001 {
+			log.Printf("[ztrim] first layer height %+.3f mm: %+.3f saved, %+.3f for the bed map", trim, saved, fix)
+			// Not in this loop: it also runs the clock, the messages and the history, and an
+			// engine that answers late would hold all of that up.
+			inBackground(func() {
+				if err := s.klipper.RunGcode(fmt.Sprintf("SET_GCODE_OFFSET Z_ADJUST=%.3f MOVE=1", trim)); err != nil {
+					log.Printf("[ztrim] %v", err)
+				}
+			})
 		}
 	}
 }
@@ -271,11 +370,20 @@ func (s *OpenS1Server) startJobTicker(done <-chan struct{}) {
 			select {
 			case <-done:
 				return
-			case <-t.C:
-				s.tickZTrim()
-				s.tickResume()
-				s.history.tick()
+			case now := <-t.C:
+				s.everySecond(now)
 			}
 		}
 	}()
+}
+
+func (s *OpenS1Server) everySecond(now time.Time) {
+	s.tickJobClock()
+	s.tickZTrim()
+	s.tickResume()
+	s.tickCalibration()
+	s.tickNotices()
+	s.tickSlack()
+	s.tickIdleHeat(now)
+	s.history.tick()
 }

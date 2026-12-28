@@ -48,26 +48,40 @@ function switchTab(name, title) {
   const cr = document.getElementById('crumbPage');
   if (cr && title) cr.textContent = title;
   if (name === 'dashboard') { loadAceConfig(); loadTimelapses(); }
-  if (name === 'calibration') loadCalibration();
+  if (name === 'calibration') { loadCalibration(); loadFilaments(); }
   if (name === 'health') loadHMS();
   if (name === 'files') loadFiles();
   if (name === 'console') loadConsole();
-  if (name === 'system') { loadStorage(); loadPrivacy(); loadOTA(); loadConfig(); }
+  if (name === 'system') { loadStorage(); loadPrivacy(); loadOTA(); loadConfig(true); loadScreen(); }
   window.scrollTo(0, 0);
 }
 
-async function apiGet(url) {
-  const r = await fetch(url);
-  return r.json();
+// A printer that was switched off does not refuse a question, it never answers, and the browser
+// waits for minutes. The page then stood still with "Connected" and the last temperatures.
+async function apiGet(url, ms = 20000) {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), ms);
+  try {
+    const r = await fetch(url, { signal: stop.signal });
+    return await r.json();
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
+// A printer that does not answer, or answers with something that is no JSON, gives an error like
+// any other. Before, the button that was pressed stayed switched off and nothing was said.
 async function apiPost(url, body) {
-  const r = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: body ? JSON.stringify(body) : '{}'
-  });
-  return r.json();
+  try {
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : '{}'
+    });
+    return await r.json();
+  } catch (e) {
+    return { error: { message: 'The printer did not answer. Check that it is on and try again.' } };
+  }
 }
 
 // For anything that would stop a running print: the printer refuses, the user may insist.
@@ -84,9 +98,10 @@ async function sendGcode(script) {
   setTimeout(loadConsole, 150);
   try {
     const res = await apiPost('/printer/gcode/script', { script });
-    if (res.error) { toast('Error: ' + res.error.message); loadConsole(); return; }
+    if (res.error) { toast('Error: ' + res.error.message); loadConsole(); return false; }
     toast('Done: ' + firstLine);
     loadConsole();
+    return true;
   } catch (e) {
     toast('G-code failed: ' + e.message);
     loadConsole();
@@ -95,11 +110,16 @@ async function sendGcode(script) {
 
 async function emergencyStop() {
   if (!confirm('Trigger EMERGENCY STOP (M112)? Heaters and steppers will immediately halt.')) return;
-  await apiPost('/printer/emergency_stop');
-  toast('EMERGENCY STOP SENT');
+  const r = await apiPost('/printer/emergency_stop');
+  toast(r.error ? 'EMERGENCY STOP FAILED: ' + r.error.message + ' Switch the printer off.' : 'EMERGENCY STOP SENT');
 }
 
 function confirmCancel() {
+  const job = (lastState && lastState.job) || {};
+  if (job.task) {
+    if (confirm(`Stop: ${job.file}? The step that is running may still finish first.`)) apiPost('/printer/print/cancel').then(r => toast(r.error ? r.error.message : 'Stopping'));
+    return;
+  }
   if (confirm('Stop the print? It cannot be continued afterwards.')) {
     apiPost('/printer/print/cancel').then(r => toast(r.error ? r.error.message : 'Print stopped'));
   }
@@ -136,6 +156,8 @@ function setStep(val, btn) {
   btn.classList.add('active');
 }
 
+// When the printer refuses the move (not homed, past the end), it switches back by itself: see
+// RunUserGcode on the printer.
 function jog(axis, dir) {
   const dist = (jogStep * dir).toFixed(2);
   const feed = axis === 'Z' ? 600 : 6000;
@@ -145,6 +167,12 @@ function jog(axis, dir) {
 function extrude(mm) {
   // Restore the extrusion mode: leaving M82 active would ruin a paused relative-E print.
   sendGcode(`SAVE_GCODE_STATE NAME=opens1_ui\nM83\nG1 E${mm} F300\nRESTORE_GCODE_STATE NAME=opens1_ui`);
+}
+
+async function saveIdleHeat() {
+  const minutes = Number(document.getElementById('idleHeat').value);
+  const r = await apiPost('/opens1/settings', { idle_heat_minutes: minutes });
+  toast(r.error ? r.error.message : minutes ? 'Saved. Forgotten heaters go off after ' + minutes + ' minutes' : 'Saved. Heaters are never switched off by themselves');
 }
 
 async function toggleLED() {
@@ -172,9 +200,10 @@ function toggleCam() {
 }
 
 async function aceSlotSwitch(index) {
-  toast(`Loading slot ${index + 1}...`);
+  if (!confirm(`Load slot ${index + 1}? The printer heats the nozzle, takes out the old filament and loads this one.`)) return;
   const r = await apiPost('/opens1/ace/slot', { action: 'switch', id: 0, index });
-  toast(r.error ? r.error.message : `Slot ${index + 1} loaded`);
+  toast(r.error ? r.error.message : `Loading slot ${index + 1}. A message tells when it is done`);
+  pollState();
 }
 
 function esc(s) {
@@ -187,6 +216,7 @@ function renderPrep(p) {
   if (!el || !p) return;
   const parts = [];
   if (p.active) parts.push(`<strong>${esc(p.stage)}</strong> ${esc(p.file)}`);
+  if (p.active && p.plan && p.plan.length) parts.push('Calibration: ' + p.plan.map(s => esc(s.title)).join(', ') + (p.skipped ? '. The rest is skipped.' : '.'));
   else if (p.error) parts.push(`<strong class="warn">Did not start ${esc(p.last_file)}</strong> ${esc(p.error)}`);
   if (p.notes && p.notes.length) parts.push('Prepared: ' + p.notes.map(esc).join('; ') + '.');
   if (p.ignored && p.ignored.length) parts.push('The printer skips these commands in the file: ' + p.ignored.map(esc).join(', ') + '.');
@@ -205,7 +235,7 @@ async function savePrintOptions() {
 async function setNozzleSize(d) {
   if (!confirm(`Set the fitted nozzle to ${d} mm? The motion engine restarts, and files sliced for another size will be refused.`)) return;
   const r = await apiPost('/opens1/nozzle', { diameter: d });
-  toast(r.error ? r.error.message : `Nozzle set to ${d} mm`);
+  toast(r.error ? r.error.message : 'Restarting the motion system. A message tells when it is done');
   setTimeout(loadCalibration, 4000);
 }
 
@@ -346,7 +376,7 @@ function drawBedMesh(meshObj) {
 
 async function pollState() {
   try {
-    const data = await apiGet('/opens1/state');
+    const data = await apiGet('/opens1/state', 8000);
     document.getElementById('fwVer').textContent = 'v' + (data.version || '');
     if (data.theme && data.theme !== currentTheme) applyTheme(data.theme);
     const ip = data.ip || window.location.hostname;
@@ -394,6 +424,7 @@ async function pollState() {
     }
 
     renderPrep(data.prep);
+    renderNotice(data.notice);
     renderJob(data);
     const job = data.job || {};
     const stTxt = job.stage || 'Ready';
@@ -492,6 +523,8 @@ async function pollState() {
       const rsm = document.getElementById('railSpeedMode');
       if (rsm) rsm.textContent = sm === 'custom' ? job.speed + '%' : sm.charAt(0).toUpperCase() + sm.slice(1);
       if (data.settings.mesh_grid_size) updateMeshGridUI(data.settings.mesh_grid_size);
+      const ih = document.getElementById('idleHeat');
+      if (ih && document.activeElement !== ih) ih.value = String(data.settings.idle_heat_minutes || 0);
     }
     if (data.vision) renderVisionStatus(data.vision);
     if (data.hms) {
@@ -525,6 +558,8 @@ function pickFile(andPrint) {
 async function handleFileSelect(files) {
   if (!files || !files.length) return;
   const f = files[0];
+  // Choosing the same file once more is a change too, for a part that was sliced again.
+  document.getElementById('fileInput').value = '';
   const st = document.getElementById('uploadStatus');
   st.textContent = `Uploading ${f.name} (${fmtSize(f.size)})...`;
   const fd = new FormData();
@@ -610,9 +645,19 @@ async function loadPrivacy() {
 
 async function scanWifi() {
   toast('Scanning Wi-Fi...');
-  const res = await apiGet('/opens1/wifi/scan');
   const list = document.getElementById('wifiScanList');
-  list.innerHTML = (res.networks || []).map(n => `<button class="chip" onclick="document.getElementById('wifiSsid').value='${n.replace(/'/g, "\\'")}'">${n}</button>`).join('') || '<span class="muted">No networks returned</span>';
+  let res;
+  try { res = await apiGet('/opens1/wifi/scan'); } catch { toast('The scan did not work. Try again.'); return; }
+  // The names come from whoever is nearby: they go in as text, never as a piece of the page.
+  list.textContent = '';
+  for (const n of res.networks || []) {
+    const b = document.createElement('button');
+    b.className = 'chip';
+    b.textContent = n;
+    b.onclick = () => { document.getElementById('wifiSsid').value = n; };
+    list.appendChild(b);
+  }
+  if (!list.children.length) list.innerHTML = '<span class="muted">No networks returned</span>';
 }
 
 async function connectWifi() {
@@ -623,23 +668,30 @@ async function connectWifi() {
   toast(r.error ? r.error.message : 'Connecting. If it fails, the printer returns to this network in a minute.');
 }
 
-async function loadConfig() {
+// Changes in the editor that are not saved yet stay when the tab is opened again (keepEdits).
+// Only the Reload button takes them away.
+let cfgDirty = false;
+async function loadConfig(keepEdits) {
   const ed = document.getElementById('cfgEditor');
+  if (cfgDirty && keepEdits) return;
   try {
     const res = await apiGet('/opens1/config');
+    if (cfgDirty && keepEdits) return; // typed while the printer answered
     ed.value = res.content || '';
+    cfgDirty = false;
   } catch {}
 }
 
 async function saveConfig() {
   const content = document.getElementById('cfgEditor').value;
   const res = await apiPost('/opens1/config', { content });
+  if (!res.error && document.getElementById('cfgEditor').value === content) cfgDirty = false;
   toast(res.error ? 'Save error: ' + res.error.message : 'Saved printer.cfg (backup created). Click Firmware Restart to apply.');
 }
 
 async function restartFirmware() {
   const r = await apiPostGuarded('/printer/firmware_restart');
-  if (!r.cancelled) toast(r.error ? r.error.message : 'Restarting the motion system');
+  if (!r.cancelled) toast(r.error ? r.error.message : 'Restarting the motion system. A message tells when it is ready');
 }
 
 function confirmReboot() {
@@ -683,6 +735,7 @@ function pickOTA(kind) {
 async function uploadOTAFile(files) {
   if (!files || !files.length) return;
   const f = files[0];
+  document.getElementById('otaFileInput').value = '';
   const msg = document.getElementById('otaMsg');
   msg.textContent = `Uploading ${f.name} over Wi-Fi...`;
   const fd = new FormData();
@@ -719,6 +772,11 @@ if (dz) {
 
 // Skip Failed Objects + Adaptive Bed Mesh
 let lastObjectsData = null;
+
+function excludeObjectAt(i) {
+  const o = ((lastObjectsData || {}).objects || [])[i];
+  if (o) excludeObject(o.name, !!o.excluded);
+}
 
 async function loadObjects() {
   const canvas = document.getElementById('plateCanvas');
@@ -815,11 +873,11 @@ function drawPlateObjects(d) {
     if (!objs.length) {
       listEl.innerHTML = '<span class="muted">Start a multi-part print sliced with OrcaSlicer "Label objects" enabled to skip failed parts mid-print.</span>';
     } else {
-      listEl.innerHTML = objs.map(o => {
+      // The names come from the print file: shown as text, and the button passes a number.
+      listEl.innerHTML = objs.map((o, i) => {
         const cls = o.excluded ? 'excluded' : (o.current ? 'current' : '');
         const tag = o.excluded ? 'SKIPPED' : (o.current ? 'PRINTING' : 'Skip');
-        const safe = (o.name || '').replace(/'/g, "\\'");
-        return `<button class="obj-chip ${cls}" onclick="excludeObject('${safe}', ${!!o.excluded})">${o.name} <small>(${tag})</small></button>`;
+        return `<button class="obj-chip ${cls}" onclick="excludeObjectAt(${i})">${esc(o.name)} <small>(${tag})</small></button>`;
       }).join('');
     }
   }
@@ -854,10 +912,9 @@ async function setAdaptiveMesh(enabled) {
 }
 
 async function runAdaptiveMesh(highRes) {
-  const msg = highRes ? 'Starting 7×7 High-Res Bicubic Bed Leveling...' : 'Starting KAMP Adaptive Bed Mesh...';
-  toast(msg);
   const r = await apiPost('/opens1/mesh/adaptive', { high_res: !!highRes, home_first: true, save: !!highRes });
-  toast(r.error ? 'Mesh error: ' + r.error.message : (highRes ? '7×7 High-Res mesh saved!' : 'Adaptive bed mesh complete!'));
+  toast(r.error ? r.error.message : 'Measuring the bed. A message tells when it is done');
+  pollState();
 }
 
 // Phase 2: Speed Modes, Auto Calibration Suite & Smart ACE Pro-Mode
@@ -882,7 +939,7 @@ async function loadCalibration() {
       <div><span class="muted">Input Shaper X:</span> <strong>${c.shaper_type_x || 'mzv'} @ ${c.shaper_freq_x || '60'} Hz</strong></div>
       <div><span class="muted">Input Shaper Y:</span> <strong>${c.shaper_type_y || 'mzv'} @ ${c.shaper_freq_y || '60'} Hz</strong></div>
       <div><span class="muted">Installed Nozzle:</span> <strong>${c.nozzle_diameter || 0.4} mm (${c.nozzle_material || 'std'})</strong></div>
-      <div><span class="muted">Dynamic PA:</span> <strong>${c.dyna_pa_enabled ? 'ON' : 'OFF'} (PA ${Number(c.pressure_advance || 0).toFixed(3)})</strong></div>
+      <div><span class="muted">Pressure advance:</span> <strong>${Number(c.pressure_advance || 0).toFixed(3)}, ${c.dyna_pa_enabled ? 'speed dependent, not remembered' : 'remembered per filament'}</strong></div>
     `;
     document.querySelectorAll('.nozzle-chip').forEach(b =>
       b.classList.toggle('active', Math.abs(Number(b.dataset.nozzle) - Number(c.nozzle_diameter || 0)) < 0.001));
@@ -896,9 +953,9 @@ async function loadCalibration() {
 }
 
 async function runCal(kind, save) {
-  toast('Running calibration: ' + kind + '...');
   const r = await apiPost('/opens1/calibrate/run', { kind, save: !!save });
-  toast(r.error ? 'Calibration error: ' + r.error.message : (r.message || 'Calibration complete: ' + kind));
+  toast(r.error ? r.error.message : r.started ? 'Started. A message tells when it is done' : (r.message || 'Done'));
+  pollState();
   loadCalibration();
 }
 
@@ -924,6 +981,8 @@ async function loadAceConfig() {
     const ar = document.getElementById('aceAutoRefill');
     const fl = document.getElementById('flushSlider');
     if (ar) ar.checked = !!c.auto_refill;
+    const ti = document.getElementById('aceTighten');
+    if (ti) ti.checked = !!c.tighten_spool;
     if (fl && c.flush_multiplier) { fl.value = c.flush_multiplier; updateFlushLabel(c.flush_multiplier); }
   } catch {}
 }
@@ -931,14 +990,14 @@ async function loadAceConfig() {
 async function saveAceConfig() {
   const auto_refill = !!document.getElementById('aceAutoRefill')?.checked;
   const flush_multiplier = Number(document.getElementById('flushSlider')?.value || 1.0);
-  const r = await apiPost('/opens1/ace/config', { auto_refill, flush_multiplier });
+  const r = await apiPost('/opens1/ace/config', { auto_refill, flush_multiplier, tighten_spool: !!document.getElementById('aceTighten')?.checked });
   toast(r.error ? 'ACE config error: ' + r.error.message : `ACE Pro saved (Refill:${auto_refill?'ON':'OFF'}, Flush:${flush_multiplier.toFixed(2)}×)`);
 }
 
 async function aceAction(action, slot) {
-  toast(`ACE Pro: ${action}...`);
   const r = await apiPost('/opens1/ace/action', { action, slot });
-  toast(r.error ? 'ACE error: ' + r.error.message : `ACE Pro ${action} done`);
+  toast(r.error ? r.error.message : r.started ? 'Started. A message tells when it is done' : `ACE Pro ${action} done`);
+  pollState();
 }
 
 // Phase 3: Local Timelapse & Local CV Spaghetti Detection
@@ -1102,8 +1161,8 @@ async function selectMeshGrid(sz) {
 
 async function runSelectedMeshGrid() {
   const sz = selectedMeshGrid;
-  toast(`Starting ${sz}×${sz} (${sz * sz} pts) Bed Leveling...`);
   const r = await apiPost('/opens1/mesh/grid', { size: sz, run_now: true, home_first: true, save: true });
-  toast(r.error ? 'Bed mesh error: ' + r.error.message : `${sz}×${sz} Bed Mesh complete & saved!`);
+  toast(r.error ? r.error.message : `Measuring ${sz * sz} points. A message tells when it is done`);
+  pollState();
 }
 

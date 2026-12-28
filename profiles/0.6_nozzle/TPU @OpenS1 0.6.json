@@ -1,0 +1,87 @@
+{
+    "type": "filament",
+    "from": "User",
+    "instantiation": "true",
+    "version": "2.4.0.9",
+    "name": "TPU @OpenS1 0.6",
+    "inherits": "Generic TPU @System",
+    "filament_settings_id": [
+        "TPU @OpenS1 0.6"
+    ],
+    "compatible_printers": [
+        "Kobra S1 0.6 nozzle (OpenS1)",
+        "MyKlipper 0.6 nozzle"
+    ],
+    "nozzle_temperature_initial_layer": [
+        "215"
+    ],
+    "nozzle_temperature": [
+        "215"
+    ],
+    "hot_plate_temp": [
+        "55"
+    ],
+    "hot_plate_temp_initial_layer": [
+        "55"
+    ],
+    "textured_plate_temp": [
+        "55"
+    ],
+    "textured_plate_temp_initial_layer": [
+        "55"
+    ],
+    "cool_plate_temp": [
+        "55"
+    ],
+    "cool_plate_temp_initial_layer": [
+        "55"
+    ],
+    "eng_plate_temp": [
+        "55"
+    ],
+    "eng_plate_temp_initial_layer": [
+        "55"
+    ],
+    "textured_cool_plate_temp": [
+        "55"
+    ],
+    "textured_cool_plate_temp_initial_layer": [
+        "55"
+    ],
+    "supertack_plate_temp": [
+        "55"
+    ],
+    "supertack_plate_temp_initial_layer": [
+        "55"
+    ],
+    "filament_flow_ratio": [
+        "1.0"
+    ],
+    "filament_max_volumetric_speed": [
+        "4"
+    ],
+    "enable_pressure_advance": [
+        "0"
+    ],
+    "fan_min_speed": [
+        "100"
+    ],
+    "fan_max_speed": [
+        "100"
+    ],
+    "slow_down_layer_time": [
+        "8"
+    ],
+    "fan_cooling_layer_time": [
+        "100"
+    ],
+    "close_fan_the_first_x_layers": [
+        "1"
+    ],
+    "full_fan_speed_layer": [
+        "0"
+    ],
+    "additional_cooling_fan_speed": [
+        "60"
+    ]
+}

@@ -4,14 +4,14 @@
 
 - Use an **Anycubic Kobra S1**. Other models are not supported.
 - Connect the printer to your Wi-Fi with the stock firmware first. Open S1 uses the same settings.
-- Download `OpenS1_v1.0_KS1.swu` **and** `Restore_Stock_KS1.swu` from the release page.
+- Download `OpenS1_v1.1_KS1.swu` **and** `Restore_Stock_KS1.swu` from the release page.
 - Do not install while something is printing.
 
 ## 2. Prepare the USB stick
 
 1. Format it as **FAT32** with an **MBR** partition table (not GPT). This erases the stick.
 2. Create a folder on it named exactly `aGVscF9zb3Nf`.
-3. Copy `OpenS1_v1.0_KS1.swu` into that folder and rename it to `update.swu`.
+3. Copy `OpenS1_v1.1_KS1.swu` into that folder and rename it to `update.swu`.
 
 The result is `aGVscF9zb3Nf/update.swu`.
 
@@ -36,6 +36,13 @@ switch the printer on. Use [opens1_wifi.conf.example](../opens1_wifi.conf.exampl
    - Device UI: `http://<printer address>`
    - API Key: leave it empty
 3. Press **Test**, then print with **Print plate**.
+4. For the 0.6 mm nozzle, import all files from [profiles/0.6_nozzle](../profiles/0.6_nozzle) the same way. You can
+   select them all at once. Then choose for example *0.30mm Standard @OpenS1 0.6* and *PLA @OpenS1 0.6*. For ABS and ASA choose one of the two *with brim*, and keep lid and door closed.
+
+For the 0.4 mm nozzle, OrcaSlicer already has presets under the printer *Anycubic Kobra S1*.
+
+If you use another filament preset, turn **Pressure advance** off in it. A value in the file takes precedence over the
+one the printer has measured.
 
 Files sliced for a *Generic Klipper Printer* also work: Open S1 replaces their `PRINT_START` and `PRINT_END` macros,
 which this printer does not have.
@@ -49,21 +56,60 @@ The slot is chosen by material, then by colour. If a slot has no material set, i
 colour then uses the spool that is already loaded, otherwise the first filled slot. You can choose another slot in the
 print dialog.
 
-## 5. Good to know
+## 5. Calibration
+
+Before each print the printer does what is needed and nothing else:
+
+| Step | When | About |
+| --- | --- | --- |
+| Bed leveling | every print, with a clean nozzle | about 7 min for 7 x 7 points, 2 of them for cleaning |
+| Flow | once for each filament, colour, nozzle and temperature | 4 min |
+| Vibration | the first time, then every 100 print hours or 60 days | 2 min |
+
+- **Skip calibration** appears on both screens while it runs. The step in progress is finished, the rest is left out.
+- In the print dialog, choose **Skip** for one print, or **My choice** to decide yourself what runs before every print.
+- Single steps can be turned off under **Print options**.
+
+Before leveling the printer cleans the nozzle: it wipes it hot over the brush, moves quickly to the back of the plate,
+presses it down lightly and lets it cool there with a few slow strokes. That place is in the middle, between the area for prints and the purge line. Marks
+on it are normal. A bed measurement that cannot be right is repeated once and never used.
+
+**First layer test** (under **Calibrate**) finds the best height for your plate and nozzle. It prints seven pads, one
+layer each. The marks in front of a pad are its number. Rough or see-through means too close to the plate, gaps between
+the lines mean too far away. Choose the best pad, and every later print starts at that height.
+
+**Ghosting test** (under **Calibrate**) shows how hard the printer may accelerate before waves appear behind the
+corners. It prints a hollow tower with seven sections, separated by a fine groove; count them from the bottom. The front
+wall is printed from left to right, so look right of its left corner, with light from the side. Choose the highest section
+without waves and enter its value in OrcaSlicer: **Process, Speed, Acceleration, Outer wall**.
+
+**Flow calibration** (under **Calibrate**) measures one filament whenever you like. Choose a slot or the external spool;
+the printer loads it, heats up and measures by itself in about 8 minutes. The build plate must be empty. For the external
+spool it asks you to push the filament in.
+
+**Flow test print** (under **Calibrate**) finds the exact amount of plastic for a filament. It prints seven pads. The
+marks in front of a pad are its number. Gaps between the lines mean too little plastic, ridges mean too much. Choose the
+smoothest pad, then repeat with fine steps if you want it exact. The filament list shows all saved values. There you can
+change them or have a filament measured again.
+
+## 6. Good to know
 
 - **First layer:** if there are gaps between the lines, go lower. If it is rough or see-through, go higher. **Keep for
   all prints** saves the value.
+- **Unloading** goes in short pieces, back and a little forward, for about two minutes. That keeps the spool tight, so
+  that no loop catches on the others. A print does it at its very end. It can be turned off under **Filament options**
+  or **ACE Pro**.
 - **3D previews** are prepared for the newest 40 files, and for any other when you open it, but never while a print is
   running.
 - **After a power cut** both screens offer to continue. Check first that the part is still stuck to the plate.
 - **Boot logo:** tap the screen to skip it.
 
-## 6. Updates
+## 7. Updates
 
-On the web page, open **System** and upload `opens1_wifi_ota_v1.0.tar.gz` of the new version. If a new version crashes
+On the web page, open **System** and upload `opens1_wifi_ota_v1.1.13.tar.gz` of the new version. If a new version crashes
 three times in a row, the printer goes back to the previous one by itself.
 
-## 7. Back to the stock interface
+## 8. Back to the stock interface
 
 - On the web page: **System**, **Restore Stock Firmware**.
 - With a USB stick: copy `Restore_Stock_KS1.swu` to `aGVscF9zb3Nf/update.swu` as in step 2 and plug it in. After three

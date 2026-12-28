@@ -210,6 +210,11 @@ func TestHistoryRecordsHowPrintsEnd(t *testing.T) {
 	state("printing", "part.gcode", 10)
 	waitFor(t, "picture", func() bool { return srv.history.list()[0].Picture })
 	state("printing", "part.gcode", 900)
+	state("standby", "", 0) // for a moment, before it says how it ended
+	state("standby", "", 0)
+	if l := srv.history.list(); l[0].Status != jobRunning {
+		t.Fatalf("decided too early: %+v", l[0])
+	}
 	state("complete", "part.gcode", 0) // the engine has cleared its counters
 	state("printing", "gone.gcode", 50)
 	state("cancelled", "", 0)

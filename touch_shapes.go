@@ -4,6 +4,7 @@ import (
 	"image"
 	"math"
 	"strings"
+	"sync"
 )
 
 // Shapes and pictures for the touchscreen pages.
@@ -70,20 +71,65 @@ func (c *Canvas) DrawLine(x0, y0, x1, y1, width float64, col Color, alpha byte) 
 }
 
 func (c *Canvas) FillEllipse(cx, cy, rx, ry float64, col Color) {
-	for y := int(cy - ry - 1); y <= int(cy+ry+1); y++ {
-		for x := int(cx - rx - 1); x <= int(cx+rx+1); x++ {
-			dx, dy := (float64(x)+0.5-cx)/rx, (float64(y)+0.5-cy)/ry
-			d := math.Hypot(dx, dy)
-			g := math.Hypot(dx/rx, dy/ry) // gradient, turns the distance into pixels
-			if d < 1e-6 {
-				c.BlendPixel(x, y, col, 255)
-				continue
-			}
-			if cov := (1-d)*d/math.Max(g, 1e-9) + 0.5; cov > 0 {
-				c.BlendPixel(x, y, col, byte(math.Min(1, cov)*255))
+	bx, by := math.Floor(cx), math.Floor(cy)
+	m := ellipseShape(ellipseKey{rx, ry, cx - bx, cy - by})
+	x0, y0 := int(bx)+m.x, int(by)+m.y
+	for j := 0; j < m.h; j++ {
+		for i, a := range m.pix[j*m.w : (j+1)*m.w] {
+			if a > 0 {
+				c.BlendPixel(x0+i, y0+j, col, a)
 			}
 		}
 	}
+}
+
+// An ellipse is worked out once for its size and its place within a pixel. The spools on the
+// filament page are made of 130 of them, and working those out for every picture took ten times
+// as long as drawing any other page.
+type ellipseKey struct{ rx, ry, fx, fy float64 }
+
+type ellipseMask struct {
+	x, y, w, h int // from the pixel that holds the centre
+	pix        []byte
+}
+
+var ellipses = struct {
+	sync.Mutex
+	m map[ellipseKey]*ellipseMask
+}{m: map[ellipseKey]*ellipseMask{}}
+
+func ellipseShape(k ellipseKey) *ellipseMask {
+	ellipses.Lock()
+	defer ellipses.Unlock()
+	if m := ellipses.m[k]; m != nil {
+		return m
+	}
+	x0, x1 := int(math.Floor(k.fx-k.rx-1)), int(math.Floor(k.fx+k.rx+1))
+	y0, y1 := int(math.Floor(k.fy-k.ry-1)), int(math.Floor(k.fy+k.ry+1))
+	m := &ellipseMask{x: x0, y: y0, w: maxInt(0, x1-x0+1), h: maxInt(0, y1-y0+1)}
+	if m.w > 2000 || m.h > 2000 { // nothing on this screen is that large
+		m.w, m.h = 0, 0
+	}
+	m.pix = make([]byte, m.w*m.h)
+	for j := 0; j < m.h; j++ {
+		for i := 0; i < m.w; i++ {
+			dx, dy := (float64(x0+i)+0.5-k.fx)/k.rx, (float64(y0+j)+0.5-k.fy)/k.ry
+			d := math.Hypot(dx, dy)
+			g := math.Hypot(dx/k.rx, dy/k.ry) // gradient, turns the distance into pixels
+			if d < 1e-6 {
+				m.pix[j*m.w+i] = 255
+				continue
+			}
+			if cov := (1-d)*d/math.Max(g, 1e-9) + 0.5; cov > 0 {
+				m.pix[j*m.w+i] = byte(math.Min(1, cov) * 255)
+			}
+		}
+	}
+	if len(ellipses.m) > 512 {
+		ellipses.m = map[ellipseKey]*ellipseMask{}
+	}
+	ellipses.m[k] = m
+	return m
 }
 
 func mix(a, b Color, t float64) Color {

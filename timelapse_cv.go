@@ -35,8 +35,15 @@ type aviFrameIndex struct {
 	size   uint32
 }
 
+// aviFile is the part of a file the video is written through.
+type aviFile interface {
+	io.Writer
+	io.Seeker
+	io.Closer
+}
+
 type mjpegAVIWriter struct {
-	f         *os.File
+	f         aviFile
 	path      string
 	width     uint32
 	height    uint32
@@ -385,8 +392,10 @@ type VisionService struct {
 	srv *OpenS1Server
 	dir string
 
+	recMu          sync.Mutex // one at a time writes to the video; taken before mu, never under it
 	mu             sync.RWMutex
 	writer         *mjpegAVIWriter
+	lastFrame      []byte // newest picture of the video, for its small picture
 	recordingFile  string
 	noSpaceFor     string // print that is not recorded because the storage is nearly full
 	framesRecorded int
@@ -439,6 +448,9 @@ func (v *VisionService) step() {
 	ps, _ := st["print_stats"].(map[string]any)
 	state := strings.ToLower(toString(ps["state"]))
 	fn := toString(ps["filename"])
+	if ownJob(fn) {
+		return
+	}
 
 	// 0. A new job gets a fresh CV baseline and a re-armed alert, with or without timelapse.
 	// (This used to happen only when a timelapse started, so with timelapse off the first
@@ -475,6 +487,14 @@ func (v *VisionService) step() {
 			if canSnap {
 				if jpg, err := v.srv.camera.CaptureSnapshot(3 * time.Second); err == nil {
 					v.appendTimelapseFrame(jpg)
+				} else {
+					// The camera did not answer in time. The step is asked for again, or this
+					// layer would be missing from the video for good.
+					v.mu.Lock()
+					if v.lastStep == step {
+						v.lastStep = 0
+					}
+					v.mu.Unlock()
 				}
 			}
 		}
@@ -495,9 +515,14 @@ func (v *VisionService) step() {
 }
 
 func (v *VisionService) ensureRecording(printFilename string, fps int) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.writer != nil {
+	// The video file is made without the lock the screen takes for every picture it draws. On a
+	// busy flash that takes a moment, and the screen stood still for it at the first layer.
+	v.recMu.Lock()
+	defer v.recMu.Unlock()
+	v.mu.RLock()
+	recording := v.writer != nil
+	v.mu.RUnlock()
+	if recording {
 		return
 	}
 	base := strings.TrimSuffix(filepath.Base(printFilename), filepath.Ext(printFilename))
@@ -514,10 +539,12 @@ func (v *VisionService) ensureRecording(printFilename string, fps int) {
 		safe = safe[:32]
 	}
 	if !enoughSpace(v.dir, reserveTimelapse+20*mb) {
+		v.mu.Lock()
 		if v.noSpaceFor != printFilename {
 			v.noSpaceFor = printFilename
 			log.Printf("[timelapse] not recording: the storage is nearly full")
 		}
+		v.mu.Unlock()
 		return
 	}
 	name := fmt.Sprintf("tl_%s_%s.avi", time.Now().Format("20060102_150405"), safe)
@@ -527,10 +554,12 @@ func (v *VisionService) ensureRecording(printFilename string, fps int) {
 		log.Printf("[timelapse] create failed: %v", err)
 		return
 	}
+	v.mu.Lock()
 	v.writer = w
 	v.recordingFile = name
 	v.framesRecorded = 0
 	v.lastStep = 0
+	v.mu.Unlock()
 	log.Printf("[timelapse] started recording %s (%d fps)", name, fps)
 }
 
@@ -561,32 +590,49 @@ func (v *VisionService) appendTimelapseFrame(jpg []byte) {
 		v.finishRecording()
 		return
 	}
+	// The file is written without the lock under which the pages read how the recording is
+	// going: with the flash busy a picture takes seconds, and every page waited that long.
+	v.recMu.Lock()
+	defer v.recMu.Unlock()
+	v.mu.RLock()
+	w := v.writer
+	v.mu.RUnlock()
+	if w == nil {
+		return
+	}
+	if err := w.WriteFrame(jpg); err != nil {
+		return
+	}
 	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.writer == nil {
-		return
-	}
-	if err := v.writer.WriteFrame(jpg); err != nil {
-		return
-	}
 	v.framesRecorded++
-	// Save latest thumbnail alongside AVI
-	thumbPath := strings.TrimSuffix(v.writer.path, ".avi") + ".jpg"
-	_ = os.WriteFile(thumbPath, jpg, 0644)
+	n := v.framesRecorded
+	v.lastFrame = jpg
+	v.mu.Unlock()
+	// The small picture next to the video shows its newest frame. Writing it with every frame
+	// doubled what a recording wears off the flash; the last one is written when it ends.
+	if n == 1 || n%thumbEvery == 0 {
+		_ = os.WriteFile(thumbOf(w.path), jpg, 0644)
+	}
 }
 
+const thumbEvery = 25
+
+func thumbOf(video string) string { return strings.TrimSuffix(video, ".avi") + ".jpg" }
+
 func (v *VisionService) finishRecording() {
+	v.recMu.Lock()
+	defer v.recMu.Unlock()
 	v.mu.Lock()
-	w := v.writer
-	name := v.recordingFile
-	v.writer = nil
-	v.recordingFile = ""
+	w, name, last := v.writer, v.recordingFile, v.lastFrame
+	v.writer, v.recordingFile, v.lastFrame = nil, "", nil
 	v.mu.Unlock()
 	if w != nil {
 		n, _ := w.Close()
 		log.Printf("[timelapse] finished %s (%d frames)", name, n)
 		if n == 0 {
 			_ = os.Remove(w.path)
+		} else if len(last) > 0 {
+			_ = os.WriteFile(thumbOf(w.path), last, 0644)
 		}
 		v.pruneOldTimelapses(20)
 	}

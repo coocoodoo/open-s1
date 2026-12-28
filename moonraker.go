@@ -213,7 +213,7 @@ func (s *OpenS1Server) listGcodeFiles() []GcodeFileInfo {
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(d.Name()))
-		if ext != ".gcode" && ext != ".gco" && ext != ".g" {
+		if ext != ".gcode" && ext != ".gco" && ext != ".g" || ownJob(d.Name()) {
 			return nil
 		}
 		rel, err := filepath.Rel(s.gcodeDir, path)
@@ -374,11 +374,24 @@ func enrichGcodeMetadata(fullPath string, out *GcodeFileInfo, includeThumb bool)
 	}
 }
 
+const maxUpload = 2 << 30 // no print file comes near this
+
+// printableName says whether a file is one the printer lists and prints.
+func printableName(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".gcode", ".gco", ".g":
+		return true
+	}
+	return false
+}
+
 func (s *OpenS1Server) handleUpload(w http.ResponseWriter, r *http.Request, octoMode bool) {
 	if r.Method != http.MethodPost {
 		s.writeError(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
+	s.ioBusy.Add(1)
+	defer s.ioBusy.Add(-1)
 	// The engine writes its own files here too; a full disk would hurt more than a refused upload.
 	if n := r.ContentLength; n > 0 && !enoughSpace(s.gcodeDir, uint64(n)+reserveUpload) {
 		_, free, _ := diskUsage(s.gcodeDir)
@@ -423,17 +436,41 @@ func (s *OpenS1Server) handleUpload(w http.ResponseWriter, r *http.Request, octo
 			if origName == "" || origName == "." {
 				origName = fmt.Sprintf("orca_%d.gcode", time.Now().Unix())
 			}
+			// Only what the printer can print is kept. Anything else would sit on the flash
+			// where no page shows it and nothing ever deletes it.
+			if !printableName(origName) {
+				s.writeError(w, http.StatusUnsupportedMediaType, fmt.Sprintf("%s is not stored: the printer keeps G-code files only (.gcode, .gco, .g)", origName))
+				return
+			}
+			// A sender that does not say how large its file is was let through above. No file
+			// may take the room the engine needs for its own.
+			room := int64(maxUpload)
+			if _, free, ok := diskUsage(s.gcodeDir); ok {
+				room = min(room, int64(free)-reserveUpload)
+			}
+			if room <= 0 {
+				s.writeError(w, http.StatusInsufficientStorage, "not enough space on the printer. Delete old files first")
+				return
+			}
 			_ = os.MkdirAll(s.gcodeDir, 0755)
+			if tempPath != "" { // a second file in one upload: the first would stay behind for ever
+				_ = os.Remove(tempPath)
+				tempPath = ""
+			}
 			tmp, err := os.CreateTemp(s.gcodeDir, ".upload_*.tmp")
 			if err != nil {
 				s.writeError(w, http.StatusInternalServerError, "create temp failed: "+err.Error())
 				return
 			}
 			tempPath = tmp.Name()
-			n, copyErr := io.Copy(tmp, part)
+			n, copyErr := io.Copy(tmp, io.LimitReader(part, room+1))
 			tmp.Close()
 			if copyErr != nil {
 				s.writeError(w, http.StatusInternalServerError, "write failed: "+copyErr.Error())
+				return
+			}
+			if n > room {
+				s.writeError(w, http.StatusInsufficientStorage, fmt.Sprintf("not enough space on the printer: the file is larger than the %s that are free for it. Delete old files first", sizeText(uint64(room))))
 				return
 			}
 			savedSize = n
@@ -460,9 +497,13 @@ func (s *OpenS1Server) handleUpload(w http.ResponseWriter, r *http.Request, octo
 	if subPath != "" && subPath != "." && subPath != "/" {
 		relTarget = filepath.ToSlash(filepath.Join(subPath, origName))
 	}
-	full, cleanRel, err := s.safeGcodePath(relTarget)
+	full, cleanRel, err := s.safeGcodePath(engineSafeName(relTarget))
 	if err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if why := s.fileInUse(cleanRel); why != "" {
+		s.writeError(w, http.StatusConflict, fmt.Sprintf("%s is not replaced: %s. Stop the print first, or send the file under another name.", cleanRel, why))
 		return
 	}
 	_ = os.MkdirAll(filepath.Dir(full), 0755)
@@ -482,6 +523,12 @@ func (s *OpenS1Server) handleUpload(w http.ResponseWriter, r *http.Request, octo
 		if err := s.startPrintFile(savedRel); err != nil {
 			log.Printf("[upload] auto-print failed: %v", err)
 			printError = err.Error()
+			// The slicer says "sent" whatever comes back here. A print that was turned away
+			// before it began, because a job is running for example, left nothing on the
+			// printer's screens either: the file was there and nothing happened.
+			if s.prep.lastError() != printError {
+				s.notices.add(Notice{Title: "The print did not start", Text: "The file is stored on the printer. " + sentence(printError)})
+			}
 		} else {
 			printStarted = true
 		}
@@ -594,6 +641,10 @@ func (s *OpenS1Server) registerMoonrakerRoutes(mux *http.ServeMux) {
 		}
 		switch r.Method {
 		case http.MethodDelete:
+			if why := s.fileInUse(clean); why != "" {
+				s.writeError(w, http.StatusConflict, fmt.Sprintf("%s is not deleted: %s.", clean, why))
+				return
+			}
 			if err := os.Remove(full); err != nil {
 				s.writeError(w, http.StatusNotFound, err.Error())
 				return
@@ -664,12 +715,13 @@ func (s *OpenS1Server) registerMoonrakerRoutes(mux *http.ServeMux) {
 		var opt PrintOptions
 		if fn == "" && r.Body != nil {
 			var body struct {
-				Filename string      `json:"filename"`
-				Slots    map[int]int `json:"slots"` // optional: tool index -> ACE slot (0-based)
+				Filename    string      `json:"filename"`
+				Slots       map[int]int `json:"slots"`       // optional: tool index -> ACE slot (0-based)
+				Calibration string      `json:"calibration"` // optional: auto, skip or manual
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			fn = body.Filename
-			opt.Slots = body.Slots
+			opt.Slots, opt.Calibration = body.Slots, body.Calibration
 		}
 		if err := s.startPrintFile(fn, opt); err != nil {
 			s.writeError(w, http.StatusBadRequest, err.Error())
@@ -699,21 +751,24 @@ func (s *OpenS1Server) registerMoonrakerRoutes(mux *http.ServeMux) {
 		s.writeMoonraker(w, "ok")
 	})
 	mux.HandleFunc("/printer/emergency_stop", func(w http.ResponseWriter, r *http.Request) {
-		_ = s.klipper.EmergencyStop()
+		if err := s.emergencyStop(); err != nil {
+			s.writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 		s.writeMoonraker(w, "ok")
 	})
 	mux.HandleFunc("/printer/restart", func(w http.ResponseWriter, r *http.Request) {
 		if s.refuseDuringPrint(w, r) {
 			return
 		}
-		_, _ = s.klipper.Call("gcode/restart", nil, 5*time.Second)
+		s.restartMotion()
 		s.writeMoonraker(w, "ok")
 	})
 	mux.HandleFunc("/printer/firmware_restart", func(w http.ResponseWriter, r *http.Request) {
 		if s.refuseDuringPrint(w, r) {
 			return
 		}
-		_, _ = s.klipper.Call("gcode/firmware_restart", nil, 5*time.Second)
+		s.restartMotion()
 		s.writeMoonraker(w, "ok")
 	})
 
@@ -784,9 +839,19 @@ func (s *OpenS1Server) registerMoonrakerRoutes(mux *http.ServeMux) {
 
 // removeStaleUploads deletes what an upload left behind when the printer was switched off in
 // the middle of it.
+// removeStaleUploads clears away what a power cut left half done: an upload, or the copy of a
+// print file that was being prepared. Each can be as big as the print file, and no page shows them.
 func removeStaleUploads(dir string) {
-	left, _ := filepath.Glob(filepath.Join(dir, ".upload_*.tmp"))
-	for _, f := range left {
-		_ = os.Remove(f)
-	}
+	_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		name := d.Name()
+		half := strings.HasSuffix(name, ".tmp") && (strings.HasPrefix(name, ".upload_") || strings.HasPrefix(name, ".prepare_") || strings.HasSuffix(name, ".gcode.tmp"))
+		if half {
+			log.Printf("[files] %s was left half done and is removed", path)
+			_ = os.Remove(path)
+		}
+		return nil
+	})
 }

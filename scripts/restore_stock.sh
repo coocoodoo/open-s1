@@ -17,6 +17,14 @@ if [ -f "${BACKUP_DIR}/restart_k3c.sh" ]; then
     chmod +x "${GK_DIR}/restart_k3c.sh"
 fi
 
+# Open S1 turns this engine setting off to read flow measurements: put it back as it was.
+CAL="/userdata/opens1/calibration.json"
+CFG="${GK_DIR}/printer.cfg"
+if grep -q '"dynamic_off": *true' "${CAL}" 2>/dev/null; then
+    sed 's/^\([[:space:]]*enable_dyna_PA[[:space:]]*[:=][[:space:]]*\)false/\1true/' "${CFG}" > "${CFG}.new"
+    if [ -s "${CFG}.new" ]; then mv -f "${CFG}.new" "${CFG}"; else rm -f "${CFG}.new"; fi
+fi
+
 umount /etc/hosts 2>/dev/null
 sync
 

@@ -7,15 +7,19 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -31,7 +35,20 @@ type OTAManager struct {
 	lastStatus  string
 	lastSHA256  string
 	restartFunc func()
+	// working: an update or a way back is being installed. They share the files they prepare
+	// in, so two at once could leave a previous program with a hole in it, which nobody notices
+	// until it is needed.
+	working atomic.Bool
+	// busy says that a print or an upload is going on. A fresh program is not ended then.
+	busy func() bool
 }
+
+var errUpdateRunning = errors.New("an update is already being installed. Wait for the printer to restart")
+
+// begin lets one update in at a time. It stays taken after an update that went well: the program
+// ends a moment later, and until then no other one may begin.
+func (om *OTAManager) begin() bool { return om.working.CompareAndSwap(false, true) }
+func (om *OTAManager) end()        { om.working.Store(false) }
 
 func NewOTAManager(baseDir string) *OTAManager {
 	if baseDir == "" {
@@ -47,12 +64,14 @@ func NewOTAManager(baseDir string) *OTAManager {
 	om.lastSHA256 = fileSHA256(binPath)
 	om.restartFunc = func() {
 		if runtime.GOOS != "linux" {
+			om.end() // nothing restarts here
 			return
 		}
 		// Exit cleanly so OpenS1 watchdog immediately launches the new binary
 		go func() {
 			time.Sleep(600 * time.Millisecond)
 			log.Printf("[ota] restarting opens1-daemon for Wi-Fi update...")
+			flushSaves(3 * time.Second)
 			os.Exit(0)
 		}()
 	}
@@ -106,6 +125,49 @@ func isValidARMELF(data []byte) error {
 	return nil
 }
 
+// writeSynced writes a file and waits until it is on the flash. A program or a start script that
+// is only half there after a power cut keeps the printer from starting.
+func writeSynced(path string, data []byte, mode os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(data)
+	serr := f.Sync()
+	cerr := f.Close()
+	for _, e := range []error{werr, serr, cerr} {
+		if e != nil {
+			_ = os.Remove(path)
+			return e
+		}
+	}
+	return os.Chmod(path, mode)
+}
+
+// copySynced copies a file piece by piece: the program is some 15 MB, and the printer has little
+// memory to hold it twice.
+func copySynced(src, dst string, mode os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	_, werr := io.Copy(out, in)
+	serr := out.Sync()
+	cerr := out.Close()
+	for _, e := range []error{werr, serr, cerr} {
+		if e != nil {
+			_ = os.Remove(dst)
+			return e
+		}
+	}
+	return os.Chmod(dst, mode)
+}
+
 func (om *OTAManager) applyBinary(data []byte, expectedSHA string, skipELFCheck bool) (string, error) {
 	sum := sha256.Sum256(data)
 	gotSHA := hex.EncodeToString(sum[:])
@@ -117,36 +179,87 @@ func (om *OTAManager) applyBinary(data []byte, expectedSHA string, skipELFCheck 
 			return "", err
 		}
 	}
-
-	if err := os.MkdirAll(om.baseDir, 0755); err != nil {
+	if err := om.stageBinary(data); err != nil {
 		return "", err
 	}
+	if err := om.commitBinary(gotSHA); err != nil {
+		return "", err
+	}
+	return gotSHA, nil
+}
 
+// stageBinary puts the new program next to the running one and keeps the running one for the way
+// back. Nothing the printer starts from is touched yet, so a failure here changes nothing.
+func (om *OTAManager) stageBinary(data []byte) error {
+	if len(data) == 0 {
+		return fmt.Errorf("the new program is empty")
+	}
+	if err := os.MkdirAll(om.baseDir, 0755); err != nil {
+		return err
+	}
 	newPath := om.binPath + ".new"
-	if err := os.WriteFile(newPath, data, 0755); err != nil {
-		return "", fmt.Errorf("write staging binary: %w", err)
+	if err := writeSynced(newPath, data, 0755); err != nil {
+		return fmt.Errorf("write staging binary: %w", err)
 	}
-	_ = os.Chmod(newPath, 0755)
-
-	// Backup current running binary for automatic/manual rollback
-	if cur, err := os.ReadFile(om.binPath); err == nil && len(cur) > 0 {
-		_ = os.WriteFile(om.prevBinPath, cur, 0755)
+	// Without the previous program a bad update cannot be undone, so the update does not go on
+	// without it. It is replaced in one step: a copy that fails leaves the older one in place.
+	if st, err := os.Stat(om.binPath); err == nil && st.Size() > 0 {
+		tmp := om.prevBinPath + ".tmp"
+		err := copySynced(om.binPath, tmp, 0755)
+		if err == nil {
+			err = os.Rename(tmp, om.prevBinPath)
+		}
+		if err != nil {
+			_ = os.Remove(tmp)
+			_ = os.Remove(newPath)
+			return fmt.Errorf("cannot keep the previous program for the way back: %w", err)
+		}
 	}
+	return nil
+}
 
-	// Mark pending boot flag so watchdog auto-rolls back if new binary crashes rapidly
-	_ = os.WriteFile(filepath.Join(om.baseDir, ".ota_pending"), []byte(gotSHA+"\n"), 0644)
-
+// commitBinary makes the staged program the one that starts next.
+func (om *OTAManager) commitBinary(sha string) error {
+	newPath := om.binPath + ".new"
+	// The mark lets the watchdog script put the previous program back if this one keeps ending.
+	if err := writeSynced(filepath.Join(om.baseDir, ".ota_pending"), []byte(sha+"\n"), 0644); err != nil {
+		_ = os.Remove(newPath)
+		return fmt.Errorf("cannot mark the update: %w", err)
+	}
 	if err := os.Rename(newPath, om.binPath); err != nil {
 		_ = os.Remove(newPath)
-		return "", fmt.Errorf("atomic swap failed: %w", err)
+		_ = os.Remove(filepath.Join(om.baseDir, ".ota_pending"))
+		return fmt.Errorf("atomic swap failed: %w", err)
 	}
-
 	om.mu.Lock()
-	om.lastSHA256 = gotSHA
+	om.lastSHA256 = sha
 	om.lastUpdate = time.Now().Format(time.RFC3339)
 	om.lastStatus = "updated_binary"
 	om.mu.Unlock()
-	return gotSHA, nil
+	return nil
+}
+
+// checkBundleFile refuses a start script that cannot be one. The printer starts through these
+// scripts, and one that is empty or cut off leaves it dark until it is flashed from a USB stick.
+func checkBundleFile(name string, content []byte) error {
+	switch name {
+	case "start_opens1.sh", "watchdog.sh", "restore_stock.sh":
+		if !bytes.HasPrefix(content, []byte("#!/bin/sh\n")) {
+			return fmt.Errorf("%s is not a shell script", name)
+		}
+		if !bytes.HasSuffix(content, []byte("\n")) {
+			return fmt.Errorf("%s is cut off", name)
+		}
+		must := map[string]string{"start_opens1.sh": "watchdog.sh", "watchdog.sh": "opens1-daemon", "restore_stock.sh": "stock_backup"}[name]
+		if !bytes.Contains(content, []byte(must)) {
+			return fmt.Errorf("%s does not do its work: it never names %s", name, must)
+		}
+	case "version":
+		if v := strings.TrimSpace(string(content)); v == "" || len(v) > 64 || strings.ContainsAny(v, "\n\x00") {
+			return fmt.Errorf("the version in the bundle is not a version")
+		}
+	}
+	return nil
 }
 
 // applyBundle extracts a .tar.gz OTA bundle updating binary & scripts atomically
@@ -198,9 +311,17 @@ func (om *OTAManager) applyBundle(data []byte, expectedSHA string, skipELFCheck 
 		if err != nil {
 			return nil, "", fmt.Errorf("read %s failed: %w", base, err)
 		}
-		if allowedFiles[base].isBin && !skipELFCheck {
-			if err := isValidARMELF(content); err != nil {
-				return nil, "", fmt.Errorf("opens1-daemon validation failed: %w", err)
+		if allowedFiles[base].isBin {
+			if !skipELFCheck {
+				if err := isValidARMELF(content); err != nil {
+					return nil, "", fmt.Errorf("opens1-daemon validation failed: %w", err)
+				}
+			}
+		} else {
+			// Normalize CRLF -> LF on shell/text files for safety
+			content = bytes.ReplaceAll(content, []byte("\r\n"), []byte("\n"))
+			if err := checkBundleFile(base, content); err != nil {
+				return nil, "", err
 			}
 		}
 		staged[base] = content
@@ -210,37 +331,73 @@ func (om *OTAManager) applyBundle(data []byte, expectedSHA string, skipELFCheck 
 		return nil, "", fmt.Errorf("bundle contained no recognized OpenS1 update files")
 	}
 
+	// Everything is written next to its place first. Only when all of it is on the flash do the
+	// files change places, the program last: a bundle that fails half way leaves the printer as
+	// it was.
+	type swap struct{ tmp, dest string }
+	var swaps []swap
+	undo := func() {
+		for _, sw := range swaps {
+			_ = os.Remove(sw.tmp)
+		}
+		_ = os.Remove(om.binPath + ".new")
+	}
+	names := make([]string, 0, len(staged))
+	for name := range staged {
+		names = append(names, name)
+	}
+	sort.Strings(names)
 	updated := []string{}
-	for name, content := range staged {
-		spec := allowedFiles[name]
+	for _, name := range names {
+		spec, content := allowedFiles[name], staged[name]
+		updated = append(updated, name)
 		if spec.isBin {
-			if _, err := om.applyBinary(content, "", skipELFCheck); err != nil {
-				return nil, "", err
-			}
-			updated = append(updated, name)
 			continue
 		}
-		dest := spec.dest
-		// When running tests outside Linux, keep scripts inside baseDir
-		if runtime.GOOS != "linux" && strings.HasPrefix(dest, "/userdata/") {
-			dest = filepath.Join(om.baseDir, name)
-		}
-		_ = os.MkdirAll(filepath.Dir(dest), 0755)
-		// Normalize CRLF -> LF on shell/text files for safety
-		content = bytes.ReplaceAll(content, []byte("\r\n"), []byte("\n"))
-		tmp := dest + ".tmp"
-		if err := os.WriteFile(tmp, content, spec.mode); err != nil {
-			return nil, "", fmt.Errorf("write %s failed: %w", dest, err)
-		}
-		_ = os.Chmod(tmp, spec.mode)
-		if err := os.Rename(tmp, dest); err != nil {
-			return nil, "", fmt.Errorf("swap %s failed: %w", dest, err)
-		}
+		dests := []string{spec.dest}
 		// Keep appCheck.sh synced if watchdog.sh updated
 		if name == "watchdog.sh" && runtime.GOOS == "linux" {
-			_ = os.WriteFile("/userdata/app/gk/appCheck.sh", content, 0755)
+			dests = append(dests, "/userdata/app/gk/appCheck.sh")
 		}
-		updated = append(updated, name)
+		for _, dest := range dests {
+			// When running tests outside Linux, keep scripts inside baseDir
+			if runtime.GOOS != "linux" && strings.HasPrefix(dest, "/userdata/") {
+				dest = filepath.Join(om.baseDir, name)
+			}
+			// A script that is already there as it should be is left alone.
+			if cur, err := os.ReadFile(dest); err == nil && bytes.Equal(cur, content) {
+				continue
+			}
+			_ = os.MkdirAll(filepath.Dir(dest), 0755)
+			tmp := dest + ".tmp"
+			if err := writeSynced(tmp, content, spec.mode); err != nil {
+				undo()
+				return nil, "", fmt.Errorf("write %s failed: %w", dest, err)
+			}
+			swaps = append(swaps, swap{tmp, dest})
+		}
+	}
+	bin, hasBin := staged["opens1-daemon"]
+	binSHA := ""
+	if hasBin {
+		if err := om.stageBinary(bin); err != nil {
+			undo()
+			return nil, "", err
+		}
+		binSum := sha256.Sum256(bin)
+		binSHA = hex.EncodeToString(binSum[:])
+	}
+	for i, sw := range swaps {
+		if err := os.Rename(sw.tmp, sw.dest); err != nil {
+			swaps = swaps[i:]
+			undo()
+			return nil, "", fmt.Errorf("swap %s failed: %w", sw.dest, err)
+		}
+	}
+	if hasBin {
+		if err := om.commitBinary(binSHA); err != nil {
+			return nil, "", err
+		}
 	}
 
 	om.mu.Lock()
@@ -255,12 +412,15 @@ func (om *OTAManager) RollbackBinary() error {
 	if err != nil || len(prev) == 0 {
 		return fmt.Errorf("no previous OpenS1 binary available for rollback")
 	}
+	if err := isValidARMELF(prev); err != nil {
+		return fmt.Errorf("the previous program is damaged and was not put back: %w", err)
+	}
 	tmp := om.binPath + ".rollback"
-	if err := os.WriteFile(tmp, prev, 0755); err != nil {
+	if err := writeSynced(tmp, prev, 0755); err != nil {
 		return err
 	}
-	_ = os.Chmod(tmp, 0755)
 	if err := os.Rename(tmp, om.binPath); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	_ = os.Remove(filepath.Join(om.baseDir, ".ota_pending"))
@@ -271,13 +431,184 @@ func (om *OTAManager) RollbackBinary() error {
 	return nil
 }
 
-func (om *OTAManager) MarkBootHealthy() {
-	// Once daemon runs stably for 15s, clear .ota_pending so watchdog knows update succeeded
+// How a program that was just installed is judged.
+var (
+	bootCheckAfter = 15 * time.Second
+	bootCheckGap   = 5 * time.Second
+	bootCheckTries = 12
+)
+
+// MarkBootHealthy decides whether a program that was just installed stays. Before 1.1.13 the mark
+// of a fresh update was taken away after 15 seconds whatever the program did. One that ran but did
+// not answer on the network stayed for good, and with it went the only way to install another
+// one without a USB stick. Now it has to pass healthy. If it does not within a good minute it
+// ends itself; the watchdog script counts that, and puts the previous program back when the
+// count is three. The restart that installed the update is the first of the three, so the new
+// program gets two tries.
+func (om *OTAManager) MarkBootHealthy(healthy func() error) {
+	go om.confirmBoot(healthy, bootCheckAfter, bootCheckGap, bootCheckTries, func() {
+		flushSaves(time.Second)
+		os.Exit(4)
+	})
+}
+
+func (om *OTAManager) confirmBoot(healthy func() error, first, gap time.Duration, tries int, giveUp func()) {
+	time.Sleep(first)
+	pending := filepath.Join(om.baseDir, ".ota_pending")
+	crashes := filepath.Join(om.baseDir, ".crash_count")
+	if !fileExists(pending) {
+		_ = os.Remove(crashes)
+		return
+	}
+	var err error
+	for i := 0; i < tries; i++ {
+		if i > 0 {
+			time.Sleep(gap)
+		}
+		if err = nil; healthy != nil {
+			err = healthy()
+		}
+		if err == nil {
+			_ = os.Remove(pending)
+			_ = os.Remove(crashes)
+			log.Printf("[ota] the update runs well")
+			return
+		}
+	}
+	if !fileExists(om.prevBinPath) {
+		log.Printf("[ota] the new program does not run well (%v), and there is no previous one to go back to", err)
+		_ = os.Remove(pending)
+		_ = os.Remove(crashes)
+		return
+	}
+	// Ending in the middle of a print that was started in this first minute, or of an upload,
+	// would break that off. The verdict waits for it, and a program that recovers stays.
+	for om.busy != nil && om.busy() {
+		time.Sleep(gap)
+		if healthy == nil || healthy() == nil {
+			_ = os.Remove(pending)
+			_ = os.Remove(crashes)
+			log.Printf("[ota] the update runs well after all")
+			return
+		}
+	}
+	log.Printf("[ota] the new program does not run well (%v). It ends; if the next start fails too the previous one comes back", err)
+	giveUp()
+}
+
+// listenPatiently opens a web address. Right after a restart the address can still be held for a
+// moment; giving up at once left the program running with no web page until the next restart.
+func listenPatiently(addr string, tries int, gap time.Duration) (net.Listener, error) {
+	var ln net.Listener
+	var err error
+	for i := 0; i < tries; i++ {
+		if i > 0 {
+			time.Sleep(gap)
+		}
+		if ln, err = net.Listen("tcp", addr); err == nil {
+			return ln, nil
+		}
+		log.Printf("[opens1] cannot listen on %s yet: %v", addr, err)
+	}
+	return nil, err
+}
+
+// loopbackURL is the printer's own way to a web address it listens on.
+func loopbackURL(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return ""
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port)
+}
+
+// webFront is the web page as the program itself sees it.
+type webFront struct {
+	open    atomic.Bool // the web address is open
+	mu      sync.Mutex
+	handler http.Handler
+}
+
+func (f *webFront) setHandler(h http.Handler) {
+	f.mu.Lock()
+	f.handler = h
+	f.mu.Unlock()
+}
+
+// answers asks the page behind the web address directly, without the network.
+func (f *webFront) answers(path string, timeout time.Duration) error {
+	f.mu.Lock()
+	h := f.handler
+	f.mu.Unlock()
+	if !f.open.Load() || h == nil {
+		return fmt.Errorf("the web address is not open")
+	}
+	done := make(chan int, 1)
 	go func() {
-		time.Sleep(15 * time.Second)
-		_ = os.Remove(filepath.Join(om.baseDir, ".ota_pending"))
-		_ = os.Remove(filepath.Join(om.baseDir, ".crash_count"))
+		rec := &statusOnly{code: http.StatusOK}
+		req, err := http.NewRequest(http.MethodGet, path, nil)
+		if err != nil {
+			done <- 0
+			return
+		}
+		h.ServeHTTP(rec, req)
+		done <- rec.code
 	}()
+	select {
+	case code := <-done:
+		if code != http.StatusOK {
+			return fmt.Errorf("the web page answers with %d", code)
+		}
+		return nil
+	case <-time.After(timeout):
+		return fmt.Errorf("the web page does not answer")
+	}
+}
+
+// statusOnly takes an answer and keeps what kind it was.
+type statusOnly struct {
+	code   int
+	header http.Header
+}
+
+func (r *statusOnly) Header() http.Header {
+	if r.header == nil {
+		r.header = http.Header{}
+	}
+	return r.header
+}
+func (r *statusOnly) Write(b []byte) (int, error) { return len(b), nil }
+func (r *statusOnly) WriteHeader(code int)        { r.code = code }
+
+var selfCheckTimeout = 5 * time.Second
+
+// selfCheck is what a freshly installed program has to pass: it answers on its own web address,
+// which is the way the next update comes in, and the screen is not stuck.
+func (s *OpenS1Server) selfCheck(httpAddr string) error {
+	if base := loopbackURL(httpAddr); base != "" {
+		c := http.Client{Timeout: selfCheckTimeout, Transport: &http.Transport{DisableKeepAlives: true}}
+		resp, err := c.Get(base + "/opens1/ota/status")
+		if err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return fmt.Errorf("the web page answers with %d", resp.StatusCode)
+			}
+		} else if ferr := s.web.answers("/opens1/ota/status", selfCheckTimeout); ferr != nil {
+			// A printer without a network way to itself is no reason to take a good update back:
+			// then it counts that the address is open and the page behind it answers.
+			return fmt.Errorf("%v (%v)", ferr, err)
+		}
+	}
+	if a := s.touch.Load(); a != nil {
+		if h := a.health.snapshot(); h.BusyMs >= ms(stallAfter) {
+			return fmt.Errorf("the screen is stuck in %s", h.Doing)
+		}
+	}
+	return nil
 }
 
 func readUploadPayload(r *http.Request) ([]byte, string, error) {
@@ -322,6 +653,8 @@ func (s *OpenS1Server) registerOTARoutes(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("/opens1/ota/binary", func(w http.ResponseWriter, r *http.Request) {
+		s.ioBusy.Add(1)
+		defer s.ioBusy.Add(-1)
 		if r.Method != http.MethodPost {
 			s.writeError(w, http.StatusMethodNotAllowed, "POST required")
 			return
@@ -338,8 +671,13 @@ func (s *OpenS1Server) registerOTARoutes(mux *http.ServeMux) {
 			s.writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if !s.ota.begin() {
+			s.writeError(w, http.StatusConflict, errUpdateRunning.Error())
+			return
+		}
 		sha, err := s.ota.applyBinary(data, expectedSHA, false)
 		if err != nil {
+			s.ota.end()
 			s.writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -354,6 +692,8 @@ func (s *OpenS1Server) registerOTARoutes(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("/opens1/ota/bundle", func(w http.ResponseWriter, r *http.Request) {
+		s.ioBusy.Add(1)
+		defer s.ioBusy.Add(-1)
 		if r.Method != http.MethodPost {
 			s.writeError(w, http.StatusMethodNotAllowed, "POST required")
 			return
@@ -370,8 +710,13 @@ func (s *OpenS1Server) registerOTARoutes(mux *http.ServeMux) {
 			s.writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if !s.ota.begin() {
+			s.writeError(w, http.StatusConflict, errUpdateRunning.Error())
+			return
+		}
 		files, sha, err := s.ota.applyBundle(data, expectedSHA, false)
 		if err != nil {
+			s.ota.end()
 			s.writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -397,7 +742,12 @@ func (s *OpenS1Server) registerOTARoutes(mux *http.ServeMux) {
 			s.writeError(w, http.StatusUnauthorized, "invalid X-OpenS1-Token")
 			return
 		}
+		if !s.ota.begin() {
+			s.writeError(w, http.StatusConflict, errUpdateRunning.Error())
+			return
+		}
 		if err := s.ota.RollbackBinary(); err != nil {
+			s.ota.end()
 			s.writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -419,15 +769,13 @@ func (s *OpenS1Server) registerOTARoutes(mux *http.ServeMux) {
 			logPath = "/tmp/wpa.log"
 		case "usb":
 			logPath = "/tmp/usb_init.log"
+		case "faults": // stuck screens and faults in jobs; this one survives a power cut
+			logPath = filepath.Join(s.dataDir, freezeFile)
 		}
-		b, err := os.ReadFile(logPath)
+		b, err := readTail(logPath, 32768) // the last part only: the whole log can be megabytes
 		if err != nil {
 			s.writeJSON(w, http.StatusOK, map[string]any{"name": which, "path": logPath, "content": "(log not available yet)"})
 			return
-		}
-		// Return last 32KB
-		if len(b) > 32768 {
-			b = b[len(b)-32768:]
 		}
 		s.writeJSON(w, http.StatusOK, map[string]any{"name": which, "path": logPath, "content": string(b)})
 	})

@@ -17,8 +17,12 @@ import (
 
 func (a *TouchApp) pageHome(f *touchFrame) {
 	j := f.job
-	jobID := fmt.Sprintf("%s|%d", j.File, j.Elapsed)
+	jobID := fmt.Sprintf("%s|%d", j.File, j.Run)
 	finished := !j.Active && j.File != "" && (j.State == "complete" || j.State == "cancelled" || j.State == "error") && a.dismissed != jobID
+	if j.Task {
+		a.renderTask(f)
+		return
+	}
 	if j.Active || finished {
 		a.renderJob(f, jobID)
 		return
@@ -95,6 +99,29 @@ func (a *TouchApp) pageHome(f *touchFrame) {
 	} else {
 		cell(2, "check", "OK", "Health", th.Ok, "health", "")
 	}
+}
+
+// renderTask shows what the printer is doing when it is not a print.
+func (a *TouchApp) renderTask(f *touchFrame) {
+	c, th, j := a.canvas, f.th, f.job
+	a.card(Rect{pageX, 16, pageW, 352}, "")
+	a.drawPrinter(pageX+40, 40, 300)
+	x, w := pageX+350, pageR-pageX-350-24
+	c.FillCircle(x+6, 71, 5, th.Accent)
+	c.DrawTTF(x+18, 61, FontMDBold, "Working", th.Accent)
+	c.DrawTTF(x, 92, FontXL, c.Fit(FontXL, j.File, w), th.Text)
+	for i, l := range c.Wrap(FontMD, j.Stage, w, 4) {
+		c.DrawTTF(x, 136+i*24, FontMD, l, th.Text)
+	}
+	if j.CanStop {
+		a.btn(Rect{x, 284, w, 60}, "j_stop", "stop", "Stop", btnDanger, func() {
+			a.ask("Stop", "Stop "+strings.ToLower(j.File[:1])+j.File[1:]+"?", "The step that is running may still finish first.", "Stop", true, func() { a.run("Stopping", a.srv.cancelPrint) })
+		})
+	} else {
+		c.DrawTTF(x, 300, FontSM, "This cannot be stopped halfway.", th.Muted)
+		c.DrawTTF(x, 320, FontSM, "A message tells you when it is done.", th.Muted)
+	}
+	a.statusStrip(f, 384)
 }
 
 // renderJob is the page shown while printing and until a finished print is put away.
@@ -181,8 +208,33 @@ func (a *TouchApp) renderJob(f *touchFrame, jobID string) {
 	case !j.Active:
 		half := (w - 10) / 2
 		a.tallBtn(Rect{x, 290, half, 78}, "j_again", "refresh", "Print again", btnPlain, func() { a.confirmPrint(j.File, "") })
-		a.tallBtn(Rect{x + half + 10, 290, half, 78}, "j_done", "check", "Done", btnPrimary, func() { a.dismissed = jobID })
+		if t := a.srv.flowTest(); t != nil && t.File == j.File {
+			a.tallBtn(Rect{x + half + 10, 290, half, 78}, "j_done", "check", "Choose the best pad", btnPrimary, func() { a.dismissed = jobID; a.open("settings", "flowtest") })
+			break
+		}
+		if t := a.srv.layerTest(); t != nil && t.File == j.File {
+			a.tallBtn(Rect{x + half + 10, 290, half, 78}, "j_done", "check", "Choose the best pad", btnPrimary, func() { a.dismissed = jobID; a.open("settings", "layertest") })
+			break
+		}
+		if t := a.srv.ghostTest(); t != nil && t.File == j.File {
+			a.tallBtn(Rect{x + half + 10, 290, half, 78}, "j_done", "check", "Choose the section", btnPrimary, func() { a.dismissed = jobID; a.open("settings", "ghosttest") })
+			break
+		}
+		a.tallBtn(Rect{x + half + 10, 290, half, 78}, "j_done", "check", "Done", btnPrimary, func() {
+			a.dismissed = jobID
+			a.srv.notices.remove(func(n Notice) bool { return n.Print }) // the browser need not ask again
+		})
 	case j.State == "preparing":
+		if j.CanSkip {
+			half := (w - 10) / 2
+			a.tallBtn(Rect{x, 290, half, 78}, "j_skip", "play", "Skip calibration", btnPlain, func() {
+				if a.srv.prep.requestSkip() {
+					a.toast("The print starts after this step")
+				}
+			})
+			a.tallBtn(Rect{x + half + 10, 290, half, 78}, "j_stop", "stop", "Cancel", btnDanger, stop)
+			break
+		}
 		a.tallBtn(Rect{x, 290, w, 78}, "j_stop", "stop", "Cancel", btnDanger, stop)
 	default:
 		if j.Paused {
@@ -259,10 +311,7 @@ func (a *TouchApp) pageFiles(f *touchFrame) {
 	pick := func(src string) func() {
 		return func() {
 			a.fileSource, a.filePage = src, 0
-			a.cacheMu.Lock()
-			a.cachedFiles = nil
-			a.cacheMu.Unlock()
-			a.refreshFiles()
+			a.refreshFiles() // it also puts the list of the other source away
 		}
 	}
 	kInt, kUSB := btnOn, btnPlain
@@ -347,21 +396,46 @@ func (a *TouchApp) pageFile(f *touchFrame) {
 	c.DrawTTF(x, 130, FontMD, c.Fit(FontMD, strings.Join(facts, "  ·  "), w), th.Muted)
 
 	st := a.srv.settings.Get()
+	if a.calFile != file.Path { // skipping counts for one print only
+		a.calFile, a.skipCal = file.Path, false
+	}
+	mode := 2
+	switch {
+	case a.skipCal:
+		mode = 1
+	case st.AutoCalibrate:
+		mode = 0
+	}
+	a.segments(Rect{x, 158, w, 44}, "p_c", []string{"Automatic", "Skip", "My choice"}, mode, func(i int) {
+		a.skipCal = i == 1
+		if i != 1 {
+			a.srv.settings.Update(func(s *OpenS1Settings) { s.AutoCalibrate = i == 0 })
+		}
+	})
 	opt := func(i int, label string, on bool, set func(*OpenS1Settings)) {
-		y := 160 + i*47
+		y := 210 + i*47
 		c.FillRoundRect(x, y, w, 42, 10, th.Surface)
-		c.DrawTTF(x+14, y+12, FontMD, label, th.Text)
+		c.DrawTTF(x+14, y+12, FontMD, c.Fit(FontMD, label, w-90), th.Text)
 		a.toggle(x+w-68, y+5, fmt.Sprintf("p_%d", i), on, func() { a.srv.settings.Update(set) })
 	}
-	opt(0, "Bed leveling", st.PrintAutoLevel, func(s *OpenS1Settings) { s.PrintAutoLevel = !s.PrintAutoLevel })
-	opt(1, "Flow calibration", st.PrintFlowCal, func(s *OpenS1Settings) { s.PrintFlowCal = !s.PrintFlowCal })
-	opt(2, "Vibration calibration", st.PrintVibrationCal, func(s *OpenS1Settings) { s.PrintVibrationCal = !s.PrintVibrationCal })
+	if a.skipCal {
+		for i, l := range c.Wrap(FontMD, "This print starts without calibration and uses the last measurements.", w-28, 4) {
+			c.DrawTTF(x+14, 224+i*24, FontMD, l, th.Muted)
+		}
+	} else {
+		for i, o := range calSwitches(st) {
+			opt(i, o.title, o.on, o.flip)
+		}
+	}
 	opt(3, "Timelapse", st.TimelapseEnabled, func(s *OpenS1Settings) { s.TimelapseEnabled = !s.TimelapseEnabled })
 
 	if a.fileSource == "internal" {
 		a.btn(Rect{x, 404, 60, 60}, "p_del", "trash", "", btnDanger, func() {
 			a.ask("Delete file", plainName(file.Path), "This removes it from the printer for good.", "Delete", true, func() {
-				full, _, err := a.srv.safeGcodePath(file.Path)
+				full, clean, err := a.srv.safeGcodePath(file.Path)
+				if why := a.srv.fileInUse(clean); err == nil && why != "" {
+					err = fmt.Errorf("Not deleted: %s", why)
+				}
 				if err == nil {
 					err = os.Remove(full)
 				}
@@ -385,6 +459,11 @@ func (a *TouchApp) pageFile(f *touchFrame) {
 
 // confirmPrint asks about the plate, then starts. usb is the path on the USB drive, if any.
 func (a *TouchApp) confirmPrint(path, usb string) {
+	var opt PrintOptions
+	if a.skipCal && a.calFile == path {
+		opt.Calibration = calSkip
+	}
+	a.calFile = "" // the next print decides anew
 	a.ask("Start print", plainName(path), "Check that the build plate is empty and seated.", "Start", false, func() {
 		a.dismissed = ""
 		a.open("home", "")
@@ -396,25 +475,66 @@ func (a *TouchApp) confirmPrint(path, usb string) {
 				}
 				path = clean
 			}
-			return a.srv.startPrintFile(path)
+			return a.srv.startPrintFile(path, opt)
 		})
 	})
 }
 
 func (a *TouchApp) copyFromUSB(rel string) (string, error) {
-	dst, clean, err := a.srv.safeGcodePath(filepath.Base(filepath.FromSlash(rel)))
+	return a.srv.importFile(filepath.Join(usbRoot, filepath.FromSlash(rel)))
+}
+
+// importFile copies a file from the USB drive to the printer's own files, with the care an
+// upload gets. While it is copied the home page still says "Ready to print", so the same file
+// could be started a second time: the two copies then wrote through one temporary file, and the
+// first print began from a file with a hole in it.
+func (s *OpenS1Server) importFile(src string) (string, error) {
+	if !s.importing.CompareAndSwap(false, true) {
+		return "", fmt.Errorf("a file from the USB drive is still being copied. Wait for it")
+	}
+	defer s.importing.Store(false)
+	s.ioBusy.Add(1)
+	defer s.ioBusy.Add(-1)
+	dst, clean, err := s.safeGcodePath(engineSafeName(filepath.Base(src)))
 	if err != nil {
 		return "", err
 	}
-	in, err := os.Open(filepath.Join(usbRoot, filepath.FromSlash(rel)))
+	if why := s.fileInUse(clean); why != "" {
+		return "", fmt.Errorf("%s on the printer is not replaced: %s", clean, why)
+	}
+	in, err := os.Open(src)
 	if err != nil {
 		return "", fmt.Errorf("cannot read the USB drive: %w", err)
 	}
 	defer in.Close()
-	if err := writeWith(dst, func(w io.Writer) error { _, err := io.Copy(w, in); return err }); err != nil {
+	// The engine writes its own files here too; a full disk would hurt more than a refused copy.
+	room := int64(maxUpload)
+	if _, free, ok := diskUsage(s.gcodeDir); ok {
+		room = min(room, int64(free)-reserveUpload)
+	}
+	if st, err := in.Stat(); err == nil && st.Size() > room {
+		return "", fmt.Errorf("not enough space on the printer for %s (%s). Delete old files first", clean, sizeText(uint64(st.Size())))
+	}
+	_ = os.MkdirAll(filepath.Dir(dst), 0755)
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".upload_*.tmp")
+	if err != nil {
 		return "", fmt.Errorf("copy failed: %w", err)
 	}
-	a.srv.preview.Notify()
+	n, err := io.Copy(tmp, io.LimitReader(in, max(room, 0)+1))
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil && n > room {
+		err = fmt.Errorf("not enough space on the printer. Delete old files first")
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), dst)
+	}
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+		return "", fmt.Errorf("copy failed: %w", err)
+	}
+	s.preview.Notify()
 	return clean, nil
 }
 
@@ -427,11 +547,15 @@ func (a *TouchApp) pageParts(f *touchFrame) {
 			if full, clean, err := a.srv.safeGcodePath(f.job.File); f.job.File != "" && err == nil {
 				fp = ParseGcodeFootprintCached(full, clean)
 			}
-			cmd, _ := BuildAdaptiveMeshPlan(fp, 8.0)
+			cmd, _ := BuildAdaptiveMeshPlan(fp, a.srv.settings.Get().MeshGridSize)
 			return a.srv.RunUserGcode("G28\n" + cmd)
 		})
 	})
-	objs, _ := a.srv.GetLiveObjectsSnapshot("")["objects"].([]PrintObject)
+	var objs []PrintObject
+	read := a.partsRead(f.job.File)
+	if read {
+		objs, _ = a.srv.GetLiveObjectsSnapshot("")["objects"].([]PrintObject)
+	}
 	const px, py, ps = pageX, 72, 392
 	a.card(Rect{px, py, ps, ps}, "")
 	for g := 1; g < 5; g++ {
@@ -468,6 +592,10 @@ func (a *TouchApp) pageParts(f *touchFrame) {
 		a.hit(r, fmt.Sprintf("o_m%d", i), skip(o))
 	}
 	x, w := px+ps+16, pageR-(px+ps+16)
+	if !read {
+		c.DrawTTF(x, 80, FontMD, "Reading the parts of this print", th.Muted)
+		return
+	}
 	if len(objs) == 0 {
 		for i, l := range c.Wrap(FontMD, "This print has no separate parts. Turn on Label objects in OrcaSlicer to be able to skip one.", w, 5) {
 			c.DrawTTF(x, 80+i*22, FontMD, l, th.Muted)
@@ -493,6 +621,24 @@ func (a *TouchApp) pageParts(f *touchFrame) {
 		c.DrawTTFCentered(Rect{x + 60, 418, w - 120, 46}, FontMD, fmt.Sprintf("%d / %d", a.objPage+1, pages), th.Muted)
 		a.btn(Rect{x + w - 60, 418, 60, 46}, "o_next", "right", "", btnPlain, func() { a.objPage++ })
 	}
+}
+
+// partsRead tells whether the parts of the file that is printing are known. They are read next to
+// the screen: after Open S1 has started anew during a print, the first look at this page went
+// through the whole file and the screen stood still for as long as that took.
+func (a *TouchApp) partsRead(file string) bool {
+	full, clean, err := a.srv.safeGcodePath(file)
+	if file == "" || err != nil || footprintKnown(full) {
+		return true
+	}
+	if a.partsBusy.CompareAndSwap(false, true) {
+		inBackground(func() {
+			ParseGcodeFootprintCached(full, clean)
+			a.partsBusy.Store(false)
+			a.requestRedraw()
+		})
+	}
+	return footprintKnown(full) // tests read at once
 }
 
 // =============================================================================
@@ -747,7 +893,7 @@ func (a *TouchApp) pageNozzle(f *touchFrame) {
 	}
 	a.segments(Rect{r.X + 18, r.Y + 72, r.W - 36, 122}, "n_sz", []string{"0.2", "0.4", "0.6", "0.8"}, sel, func(i int) {
 		a.ask("Change nozzle size", fmt.Sprintf("Tell the printer it has a %.1f mm nozzle?", sizes[i]), "Choose the size that is really fitted.", "Change", false, func() {
-			a.run(fmt.Sprintf("Nozzle size %.1f mm", sizes[i]), func() error { return a.srv.SetNozzle(sizes[i]) })
+			a.startTask(func() error { return a.srv.changeNozzle(sizes[i]) })
 		})
 	})
 }
@@ -776,10 +922,32 @@ func (a *TouchApp) pagePreheat(f *touchFrame) {
 		c.DrawTTFCentered(Rect{r.X, r.Y + 150, r.W, 24}, FontMD, fmt.Sprintf("Nozzle %d°C", m.nozzle), th.Muted)
 		c.DrawTTFCentered(Rect{r.X, r.Y + 174, r.W, 24}, FontMD, fmt.Sprintf("Bed %d°C", m.bed), th.Muted)
 		a.hit(r, id, func() {
-			a.gcode(fmt.Sprintf("M104 S%d\nM140 S%d", m.nozzle, m.bed), "Heating for "+m.name)
+			a.run("Heating for "+m.name, func() error { return a.srv.preheat(m.name, float64(m.nozzle), float64(m.bed)) })
 		})
 	}
-	a.btn(Rect{pageX, 308, pageW, 64}, "ph_off", "", "Turn all heaters off", btnPlain, func() { a.gcode("TURN_OFF_HEATERS", "Heaters off") })
+	half := pageW/2 - 8
+	a.btn(Rect{pageX, 308, half, 64}, "ph_off", "", "Turn all heaters off", btnPlain, func() { a.gcode("TURN_OFF_HEATERS", "Heaters off") })
+	// Heaters that were forgotten: the engine never switches them off by itself.
+	idle, at := a.srv.settings.Get().IdleHeatMinutes, 0
+	for i, m := range idleHeatSteps {
+		if m <= idle {
+			at = i
+		}
+	}
+	set := func(d int) func() {
+		return func() {
+			next := idleHeatSteps[min(max(at+d, 0), len(idleHeatSteps)-1)]
+			a.srv.settings.Update(func(s *OpenS1Settings) { s.IdleHeatMinutes = next })
+		}
+	}
+	text := "never"
+	if idle > 0 {
+		text = fmt.Sprintf("%d min", idleHeatSteps[at])
+	}
+	rx := pageX + pageW/2 + 12
+	c.DrawTTF(rx, 314, FontMD, "Off by itself", th.Text)
+	c.DrawTTF(rx, 340, FontMD, "when forgotten", th.Muted)
+	a.stepper(pageX+pageW-212, 318, 212, "ph_idle", text, set(-1), set(1))
 	a.statusStrip(f, 384)
 }
 
@@ -944,10 +1112,10 @@ func (a *TouchApp) pageFilament(f *touchFrame) {
 	c.DrawTTF(pageX, 438, FontSM, state, th.Muted)
 	bx := pageX + 128
 	a.btn(Rect{bx, 408, 122, 56}, "a_load", "down", "Load", btnPrimary, func() {
-		a.gcode(fmt.Sprintf("FEED_FILAMENT ID=%d INDEX=%d", s.Index/4, s.Index%4), fmt.Sprintf("Loading slot %d", a.slot+1))
+		a.moveSpool("load", s.Index, fmt.Sprintf("Loading slot %d", a.slot+1))
 	})
 	a.btn(Rect{bx + 132, 408, 122, 56}, "a_unload", "up", "Unload", btnPlain, func() {
-		a.gcode(fmt.Sprintf("UNWIND_FILAMENT ID=%d INDEX=%d", s.Index/4, s.Index%4), fmt.Sprintf("Unloading slot %d", a.slot+1))
+		a.moveSpool("unload", s.Index, fmt.Sprintf("Unloading slot %d", a.slot+1))
 	})
 	lbl := "Dryer"
 	if drying {
@@ -1020,7 +1188,25 @@ func (a *TouchApp) pageFilamentOptions(f *touchFrame) {
 	}
 	a.stepper(pageR-218, 194, 204, "o_pg", fmt.Sprintf("%.1fx", st.AceFlushMultiplier), purge(-0.1), purge(0.1))
 	a.row(272, 88, "Unload all slots", "Pulls every filament back onto its spool")
-	a.btn(Rect{pageR - 152, 292, 138, 48}, "o_all", "", "Unload all", btnPlain, func() { a.gcode("UNWIND_ALL_FILAMENT", "Unloading all slots") })
+	a.btn(Rect{pageR - 152, 292, 138, 48}, "o_all", "", "Unload all", btnPlain, func() { a.moveSpool("unload_all", 0, "Unloading all slots") })
+	a.row(372, 88, "Keep the spools tight", "Unloads in short pieces, so that no loop catches on other spools")
+	a.toggle(pageR-76, 400, "o_ti", st.TightenSpool, func() {
+		a.srv.settings.Update(func(s *OpenS1Settings) { s.TightenSpool = !s.TightenSpool })
+	})
+}
+
+// moveSpool loads or unloads. The printer heats up for it by itself.
+func (a *TouchApp) moveSpool(action string, slot int, label string) {
+	if a.srv.activePrintState() != "paused" {
+		label = ""
+	}
+	a.run(label, func() error {
+		started, err := a.srv.filamentCommand(action, slot)
+		if err == nil && started {
+			a.startTask(func() error { return nil })
+		}
+		return err
+	})
 }
 
 // =============================================================================
@@ -1040,7 +1226,7 @@ func (a *TouchApp) pageSettings(f *touchFrame) {
 		icon, name, detail string
 		act                func()
 	}{
-		{"nav_control", "Calibration", "Vibration, flow, PID", func() { a.open("settings", "calibration") }},
+		{"nav_control", "Calibration", "Flow, vibration, test", func() { a.open("settings", "calibration") }},
 		{"grid", "Leveling", meshText(f.st), func() { a.open("settings", "level") }},
 		{"play", "Print options", "Before every print", func() { a.open("settings", "print") }},
 		{"wifi", "Network", nonEmpty(a.ip(), "Not connected"), func() { a.open("settings", "network") }},
@@ -1062,22 +1248,6 @@ func (a *TouchApp) pageSettings(f *touchFrame) {
 		c.DrawTTFCentered(Rect{r.X, r.Y + 134, gw, 26}, FontMDBold, t.name, th.Text)
 		c.DrawTTFCentered(Rect{r.X, r.Y + 160, gw, 22}, FontSM, c.Fit(FontSM, t.detail, gw-16), th.Muted)
 		a.hit(r, id, t.act)
-	}
-}
-
-func (a *TouchApp) pageCalibration(f *touchFrame) {
-	a.header("Calibration", a.toSettings)
-	for i, it := range []struct{ title, detail, cmd, toast string }{
-		{"Vibration", "Shakes the toolhead to measure and cancel ringing", "G28\nSHAPER_CALIBRATE\nSAVE_CONFIG", "Measuring vibration"},
-		{"Flow", "Tunes how pressure builds up in the nozzle", "G28\nPA_AUTO_CALIBRATE", "Calibrating flow"},
-		{"Nozzle heater", "PID tuning at 220°C", "PID_CALIBRATE HEATER=extruder TARGET=220\nSAVE_CONFIG", "Tuning the nozzle heater"},
-		{"Bed heater", "PID tuning at 65°C", "PID_CALIBRATE HEATER=heater_bed TARGET=65\nSAVE_CONFIG", "Tuning the bed heater"},
-	} {
-		y := 72 + i*98
-		a.row(y, 88, it.title, it.detail)
-		a.btn(Rect{pageR - 132, y + 20, 118, 48}, fmt.Sprintf("cal_%d", i), "", "Start", btnPrimary, func() {
-			a.ask(it.title+" calibration", "Start now?", "The plate must be empty. The printer moves or heats by itself.", "Start", false, func() { a.gcode(it.cmd, it.toast) })
-		})
 	}
 }
 
@@ -1157,9 +1327,9 @@ func (a *TouchApp) pageLevel(f *touchFrame) {
 	x, w := l.X+l.W+16, pageR-(l.X+l.W+16)
 	st := a.srv.settings.Get()
 	line := func(y int, title, detail string) {
-		c.FillRoundRect(x, y, w, 84, 10, th.Surface)
-		c.DrawTTF(x+16, y+22, FontMDBold, title, th.Text)
-		c.DrawTTF(x+16, y+45, FontSM, detail, th.Muted)
+		c.FillRoundRect(x, y, w, 60, 10, th.Surface)
+		c.DrawTTF(x+16, y+10, FontMDBold, title, th.Text)
+		c.DrawTTF(x+16, y+33, FontSM, detail, th.Muted)
 	}
 	line(72, "Points", "More is slower, finer")
 	size := func(d int) func() {
@@ -1168,20 +1338,27 @@ func (a *TouchApp) pageLevel(f *touchFrame) {
 			a.run("", func() error { return ApplyMeshGridToConfig(a.srv.printerCfg, ns.MeshGridSize) })
 		}
 	}
-	a.stepper(x+w-196, 92, 182, "l_n", fmt.Sprintf("%d x %d", st.MeshGridSize, st.MeshGridSize), size(-1), size(1))
-	line(168, "Only under the part", "Quick check before each print")
-	a.toggle(x+w-76, 194, "l_ad", st.AdaptiveMeshEnabled, func() {
+	a.stepper(x+w-196, 80, 182, "l_n", fmt.Sprintf("%d x %d", st.MeshGridSize, st.MeshGridSize), size(-1), size(1))
+	line(138, "Only under the part", "Before each print, in manual mode")
+	a.toggle(x+w-76, 152, "l_ad", st.AdaptiveMeshEnabled, func() {
 		a.srv.settings.Update(func(s *OpenS1Settings) { s.AdaptiveMeshEnabled = !s.AdaptiveMeshEnabled })
 	})
-	line(264, "First layer height", "Added to every print")
+	line(204, "Quick bed check", "A few touches if the map still fits")
+	a.toggle(x+w-76, 218, "l_qc", st.QuickBedCheck, func() {
+		a.srv.settings.Update(func(s *OpenS1Settings) { s.QuickBedCheck = !s.QuickBedCheck })
+	})
+	line(270, "Clean the nozzle first", "Wipe and press it, 2 minutes")
+	a.toggle(x+w-76, 284, "l_cl", st.CleanNozzle, func() {
+		a.srv.settings.Update(func(s *OpenS1Settings) { s.CleanNozzle = !s.CleanNozzle })
+	})
+	line(336, "First layer height", "Added to every print")
 	trim := func(d float64) func() {
 		return func() { a.srv.SetZTrim(a.srv.settings.Get().FirstLayerTrim + d) }
 	}
-	a.stepper(x+w-196, 284, 182, "l_z", fmt.Sprintf("%+.2f", st.FirstLayerTrim), trim(-0.01), trim(0.01))
+	a.stepper(x+w-196, 344, 182, "l_z", fmt.Sprintf("%+.2f", st.FirstLayerTrim), trim(-0.01), trim(0.01))
 	a.btn(Rect{x, 404, w, 60}, "l_go", "grid", "Level the bed now", btnPrimary, func() {
 		a.ask("Level the bed", fmt.Sprintf("Measure %d points?", st.MeshGridSize*st.MeshGridSize), "The plate must be empty and clean.", "Start", false, func() {
-			cmd, _, _ := BuildGridMeshGcode(st.MeshGridSize)
-			a.gcode("G28\n"+cmd+"\nSAVE_CONFIG", "Leveling the bed")
+			a.startTask(func() error { return a.srv.startLeveling(st.MeshGridSize) })
 		})
 	})
 }
@@ -1189,21 +1366,18 @@ func (a *TouchApp) pageLevel(f *touchFrame) {
 func (a *TouchApp) pagePrintOptions(f *touchFrame) {
 	a.header("Print options", a.toSettings)
 	st := a.srv.settings.Get()
-	for i, o := range []struct {
-		title, detail string
-		on            bool
-		flip          func(*OpenS1Settings)
-	}{
-		{"Bed leveling", "Measure the whole bed before every print", st.PrintAutoLevel, func(s *OpenS1Settings) { s.PrintAutoLevel = !s.PrintAutoLevel }},
-		{"Flow calibration", "Tune nozzle pressure for the loaded filament", st.PrintFlowCal, func(s *OpenS1Settings) { s.PrintFlowCal = !s.PrintFlowCal }},
-		{"Vibration calibration", "Measure ringing before every print", st.PrintVibrationCal, func(s *OpenS1Settings) { s.PrintVibrationCal = !s.PrintVibrationCal }},
-		{"Timelapse", "Save a video of each print on the printer", st.TimelapseEnabled, func(s *OpenS1Settings) { s.TimelapseEnabled = !s.TimelapseEnabled }},
-		{"Pause when the print fails", "Needs Failure watch to be on", st.SpaghettiAutoPause, func(s *OpenS1Settings) { s.SpaghettiAutoPause = !s.SpaghettiAutoPause }},
-	} {
-		y := 72 + i*79
-		a.row(y, 72, o.title, o.detail)
-		a.toggle(pageR-76, y+20, fmt.Sprintf("po_%d", i), o.on, func() { a.srv.settings.Update(o.flip) })
+	y := 72
+	line := func(id, title, detail string, on bool, flip func(*OpenS1Settings)) {
+		a.row(y, 61, title, detail)
+		a.toggle(pageR-76, y+15, id, on, func() { a.srv.settings.Update(flip) })
+		y += 67
 	}
+	line("po_a", "Automatic calibration", "Before each print, only what is needed. You can skip it", st.AutoCalibrate, func(s *OpenS1Settings) { s.AutoCalibrate = !s.AutoCalibrate })
+	for i, o := range calSwitches(st) {
+		line(fmt.Sprintf("po_%d", i), o.title, o.detail, o.on, o.flip)
+	}
+	line("po_3", "Timelapse", "Save a video of each print on the printer", st.TimelapseEnabled, func(s *OpenS1Settings) { s.TimelapseEnabled = !s.TimelapseEnabled })
+	line("po_4", "Pause when the print fails", "Needs Failure watch to be on", st.SpaghettiAutoPause, func(s *OpenS1Settings) { s.SpaghettiAutoPause = !s.SpaghettiAutoPause })
 }
 
 func (a *TouchApp) pageNetwork(f *touchFrame) {
@@ -1251,10 +1425,7 @@ func (a *TouchApp) pageDevice(f *touchFrame) {
 	})
 	line(2, "Restart the motion system", "Needed after an emergency stop", "dv_fw", "Restart", btnPlain, func() {
 		a.ask("Restart the motion system", "Restart it now?", "A running print would be lost.", "Restart", true, func() {
-			a.run("Restarting", func() error {
-				_, err := a.srv.klipper.Call("gcode/firmware_restart", nil, 5*time.Second)
-				return err
-			})
+			a.run("Restarting", func() error { a.srv.restartMotion(); return nil })
 		})
 	})
 	line(3, "Restart the printer", "Takes about a minute", "dv_re", "Restart", btnPlain, func() {
@@ -1317,6 +1488,8 @@ func (a *TouchApp) fixAction(al HMSAlert) func() {
 		return func() { a.gcode("PAUSE", "Pausing") }
 	case act == "firmware_restart":
 		return func() { a.open("settings", "device") }
+	case act == "accept_bed":
+		return a.srv.hms.AcceptBed
 	case act == "level_7x7":
 		return func() { a.open("settings", "level") }
 	case act == "input_shaper":

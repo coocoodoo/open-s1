@@ -67,6 +67,7 @@ type PreviewService struct {
 	wanted   []string                // files someone is looking at, most recent first
 	baking   string                  // file being baked, for the UI
 	retries  map[string]int
+	cleared  int // counts Clear, so a preview that was being made meanwhile is not taken
 	imageKey string
 	image    *previewImage
 }
@@ -156,6 +157,7 @@ func (p *PreviewService) Clear() {
 	}
 	p.mu.Lock()
 	p.wanted, p.retries = nil, map[string]int{}
+	p.cleared++
 	p.mu.Unlock()
 	p.cleanUp(nil)
 	p.Notify()
@@ -172,10 +174,13 @@ func (p *PreviewService) Image(key string) *previewImage {
 		return nil
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.imageKey == key {
+		defer p.mu.Unlock()
 		return p.image
 	}
+	p.mu.Unlock()
+	// Reading and unpacking takes a while, and the job status of every picture and every page
+	// request needs the same lock. It is taken again only to keep the result.
 	f, err := os.Open(p.base(key) + ".osg")
 	if err != nil {
 		return nil
@@ -193,7 +198,9 @@ func (p *PreviewService) Image(key string) *previewImage {
 	if err != nil {
 		return nil
 	}
+	p.mu.Lock()
 	p.imageKey, p.image = key, img
+	p.mu.Unlock()
 	return img
 }
 
@@ -298,6 +305,7 @@ func (p *PreviewService) bakeNext(ctx context.Context) bool {
 
 	p.mu.Lock()
 	p.baking = clean
+	cleared := p.cleared
 	p.mu.Unlock()
 	defer func() {
 		p.mu.Lock()
@@ -340,6 +348,20 @@ func (p *PreviewService) bakeNext(ctx context.Context) bool {
 		p.retries[key]++
 		p.mu.Unlock()
 		log.Printf("[preview] %s: %v", clean, err)
+		return true
+	}
+	p.mu.Lock()
+	whole := cleared == p.cleared
+	p.mu.Unlock()
+	if !whole {
+		// "Clear previews" came while this one was made. The files written before it are gone
+		// and the ones after it are there: a preview marked ready whose 3D view is missing.
+		for _, ext := range []string{".osm", ".osg", ".png", ".json"} {
+			_ = os.Remove(p.base(key) + ext)
+		}
+		p.mu.Lock()
+		delete(p.infos, key)
+		p.mu.Unlock()
 		return true
 	}
 	log.Printf("[preview] %s ready in %.1fs", clean, time.Since(begin).Seconds())

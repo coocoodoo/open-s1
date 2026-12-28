@@ -6,7 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -23,12 +25,52 @@ import (
 
 // fakeEngine enforces the same rules as gklib's FilamentHub.check_ready and SD worker.
 type fakeEngine struct {
+	hubError string // what TEST_HUB answers
+	hangs    int    // how many more restarts end with an engine that only answers questions
+	hung     bool
+	silent   bool // it does not even answer questions then
+	gone     bool // nobody listens until it is started anew
+	kills    int
+	shutdown bool // the boards want a reset after the program was ended
+	conns    []net.Conn
+	cut      bool // CUT_FILAMENT came before
 	mu       sync.Mutex
 	status   map[string]any
 	gcodeDir string
 	scripts  []string
 	calls    []KlipperRequest
 	record   map[string]any // what the engine saved before a power cut
+	cfg      string         // printer.cfg, read when the engine starts
+
+	// flow measurement, as in the engine: after a success M900 sets the measured value
+	flowRuns []float64 // results of the next runs; 0 = failed
+	dynamic  bool      // enable_dyna_PA: a success is not reported
+	measured float64
+	refuse   string              // a command that fails
+	onScript func(script string) // called when a script comes in, with the engine locked
+	shaper   string              // what SHAPER_CALIBRATE recommends, in Hz
+	stuck    bool                // the ACE cannot move the filament
+	assisted []bool              // for each flow measurement: did the ACE push the filament along?
+	jobSlots []int               // slots loaded by calibration jobs
+	mute     bool                // does not report the flow factor
+
+	maps           []float64 // height at the homing point in the next bed maps
+	homed          string
+	touches        int
+	pressed        bool // below the plate
+	presses        int
+	deaf           bool // touches, but does not say where
+	offset         float64
+	coolStep       float64 // degrees per look at the status; 0 = at once
+	cooledInTheAir bool
+
+	// The plate as the real printer has it, see bedLocked. nil: no map is kept and a touch tells nothing.
+	bed     func(x, y float64) float64 // its height, 0 at the homing point
+	x, y, z float64                    // where the engine thinks the head is
+	blob    float64                    // mm of plastic under the nozzle: homing sets zero that much too high
+	shift   float64                    // the engine's height minus the real one
+
+	restarts int
 }
 
 var reToolLine = regexp.MustCompile(`(?m)^T\d+`)
@@ -50,6 +92,13 @@ func (e *fakeEngine) startPrint(script string) string {
 
 func (e *fakeEngine) serve(c net.Conn) {
 	defer c.Close()
+	e.mu.Lock()
+	e.conns = append(e.conns, c)
+	gone := e.gone
+	e.mu.Unlock()
+	if gone {
+		return
+	}
 	r := bufio.NewReader(c)
 	for {
 		line, err := r.ReadBytes(klipperETX)
@@ -66,22 +115,63 @@ func (e *fakeEngine) serve(c net.Conn) {
 		failure := ""
 		switch req.Method {
 		case "info":
+			if e.hung && e.silent {
+				e.mu.Unlock()
+				continue
+			}
 			result = map[string]any{"state": "ready"}
+			if e.shutdown && e.kills > 0 {
+				result = map[string]any{"state": "shutdown"}
+			}
 		case "objects/query":
+			if ext, _ := e.status["extruder"].(map[string]any); e.coolStep > 0 && toFloat(ext["temperature"]) > toFloat(ext["target"]) {
+				e.setLocked("extruder", "temperature", math.Max(toFloat(ext["temperature"])-e.coolStep, toFloat(ext["target"])))
+				if !e.pressed && toFloat(ext["temperature"]) < 150 {
+					e.cooledInTheAir = true
+				}
+			}
 			result = map[string]any{"eventtime": 1.0, "status": e.status}
+		case "gcode/firmware_restart":
+			b, _ := os.ReadFile(e.cfg)
+			e.dynamic = strings.Contains(strings.ToLower(string(b)), "enable_dyna_pa: true")
+			e.measured = 0
+			e.restarts++
+			if e.kills > 0 {
+				e.shutdown = false
+			}
+			e.restartLocked()
 		case "print/query_resume_print":
+			if e.hung {
+				e.mu.Unlock()
+				continue
+			}
 			if e.record == nil {
 				failure = "Print record does not exist"
 			} else {
 				result = e.record
 			}
 		case "gcode/script":
+			if e.hung {
+				e.mu.Unlock()
+				continue
+			}
 			script := req.Params["script"].(string)
 			e.scripts = append(e.scripts, script)
+			if e.onScript != nil {
+				e.onScript(script)
+			}
 			for _, l := range strings.Split(script, "\n") {
 				if strings.HasSuffix(l, "_STEALTHCHOP") {
 					failure = "Error on '" + l + "': missing STEPPER" // as in the user's printer log
 				}
+				if e.refuse != "" && l == e.refuse {
+					failure = "filament is stuck"
+					break
+				}
+				if failure = e.filamentLocked(l); failure != "" {
+					break
+				}
+				e.flowLocked(l)
 				if pct, ok := strings.CutPrefix(l, "M220 S"); ok {
 					v, _ := strconv.ParseFloat(pct, 64)
 					e.setLocked("gcode_move", "speed_factor", v/100)
@@ -91,7 +181,9 @@ func (e *fakeEngine) serve(c net.Conn) {
 				e.record = nil
 			}
 			if strings.HasPrefix(script, "SDCARD_PRINT_FILE") {
-				failure = e.startPrint(script)
+				if failure = e.startPrint(script); failure == "" {
+					e.runOwnJobLocked(script)
+				}
 			}
 		}
 		resp := map[string]any{"id": req.ID, "result": result}
@@ -102,6 +194,293 @@ func (e *fakeEngine) serve(c net.Conn) {
 		e.mu.Unlock()
 		_, _ = c.Write(append(b, klipperETX))
 	}
+}
+
+func (e *fakeEngine) flowLocked(line string) {
+	if v, ok := strings.CutPrefix(line, "M900 K"); ok {
+		k, _ := strconv.ParseFloat(v, 64)
+		if e.measured > 0 {
+			k = e.measured
+		}
+		e.setLocked("extruder", "pressure_advance", k)
+	}
+	if v, ok := strings.CutPrefix(line, "M221 S"); ok && !e.mute {
+		f, _ := strconv.ParseFloat(v, 64)
+		e.setLocked("gcode_move", "extrude_factor", f/100)
+	}
+	if strings.HasPrefix(line, "PA_AUTO_CALIBRATE") {
+		ps, _ := e.status["print_stats"].(map[string]any)
+		e.assisted = append(e.assisted, ps["state"] == "printing")
+		e.measured = 0
+		k := 0.0
+		if len(e.flowRuns) > 0 {
+			k, e.flowRuns = e.flowRuns[0], e.flowRuns[1:]
+		}
+		if k > 0 && !e.dynamic {
+			e.measured = k
+			e.setLocked("extruder", "pressure_advance", k)
+		}
+	}
+}
+
+// filamentLocked follows the rules of the real engine, read from its program: T works only inside a
+// print, loading needs a hot nozzle and an empty toolhead, and ending a job with a heater target
+// pulls the filament back.
+func (e *fakeEngine) filamentLocked(line string) (failure string) {
+	if e.bed != nil {
+		if failure = e.bedLocked(line); failure != "" {
+			return failure
+		}
+	}
+	hub, _ := e.status["filament_hub"].(map[string]any)
+	ext, _ := e.status["extruder"].(map[string]any)
+	ps, _ := e.status["print_stats"].(map[string]any)
+	set := func(current string, present int) {
+		e.setLocked("filament_hub", "current_filament", current)
+		e.setLocked("filament_hub", "filament_present", present)
+	}
+	var id, index int
+	switch {
+	case strings.HasPrefix(line, "M104 S"), strings.HasPrefix(line, "M109 S"):
+		v, _ := strconv.ParseFloat(line[6:], 64)
+		e.setLocked("extruder", "target", v)
+		if now := toFloat(ext["temperature"]); e.coolStep > 0 && v < now {
+			break // cools down with each look at it
+		}
+		e.setLocked("extruder", "temperature", math.Max(v, 25))
+	case strings.HasPrefix(line, "M140 S"):
+		v, _ := strconv.ParseFloat(line[6:], 64)
+		e.setLocked("heater_bed", "target", v)
+	case strings.HasPrefix(line, "FEED_FILAMENT"):
+		_, _ = fmt.Sscanf(line, "FEED_FILAMENT ID=%d INDEX=%d", &id, &index)
+		want := fmt.Sprintf("%d-%d", id, index)
+		if toFloat(ext["temperature"]) <= 170 {
+			return "extruder temperature is too low"
+		}
+		if truthy(hub["filament_present"]) && hub["current_filament"] != want {
+			return "there is other filament in the toolhead"
+		}
+		if e.stuck {
+			return "feed filament failed"
+		}
+		set(want, 1)
+	case strings.HasPrefix(line, "UNWIND_"):
+		if truthy(hub["filament_present"]) && toFloat(ext["temperature"]) <= 170 {
+			return "extruder temperature is too low"
+		}
+		if e.stuck {
+			e.setLocked("filament_hub", "current_filament", "")
+			return ""
+		}
+		set("", 0)
+	case strings.HasPrefix(line, "TEST_HUB"):
+		_, _ = fmt.Sscanf(line[strings.Index(line, "ID="):], "ID=%d INDEX=%d", &id, &index)
+		if e.hubError != "" {
+			return e.hubError
+		}
+		if hub["current_filament"] != fmt.Sprintf("%d-%d", id, index) || !truthy(hub["filament_present"]) {
+			return ""
+		}
+		if !e.cut || !strings.HasPrefix(line, "TEST_HUB ACTION=15") || toFloat(ext["temperature"]) <= 170 {
+			return "the filament is held in the toolhead"
+		}
+		e.cut = false
+		if !e.stuck {
+			e.setLocked("filament_hub", "filament_present", 0)
+		}
+	case line == "CUT_FILAMENT":
+		e.cut = true
+	case line == "G9112": // wipes and cools down
+		e.setLocked("extruder", "target", 140.0)
+		e.setLocked("extruder", "temperature", 140.0)
+	case strings.HasPrefix(line, "PROBE") && !strings.Contains(e.homed, "Z"):
+		return "Must home before probe"
+	case strings.HasPrefix(line, "SET_GCODE_OFFSET Z_ADJUST=-") && e.touches > 0:
+		e.offset, _ = strconv.ParseFloat(strings.Fields(line[len("SET_GCODE_OFFSET Z_ADJUST="):])[0], 64)
+		e.pressed = e.offset <= -0.15 // a touch alone cleans nothing, seen on 2026-12-27
+		e.presses++
+	case strings.HasPrefix(line, "SET_GCODE_OFFSET Z=") && e.touches > 0:
+		e.offset, _ = strconv.ParseFloat(line[len("SET_GCODE_OFFSET Z="):], 64)
+	case line == "WIPE_NOZZLE":
+		e.cooledInTheAir, e.touches, e.pressed = false, 0, false // counts from here
+	case strings.HasPrefix(line, "PROBE"):
+		e.touches++ // stays where the sensor felt the plate, with hardly any force
+	case line == "G28":
+		e.homed = "XYZ"
+	case strings.HasPrefix(line, "G1 ") && strings.Contains(line, "Z"):
+		e.pressed = false
+	case strings.HasPrefix(line, "BED_MESH_CALIBRATE") && len(e.maps) > 0 && e.bed == nil:
+		e.setLocked("bed_mesh", "probed_matrix", []any{[]any{0.0, 0.0, 0.0}, []any{0.0, e.maps[0], 0.0}, []any{0.0, 0.0, 0.0}})
+		e.setLocked("bed_mesh", "mesh_min", []any{5.0, 5.0})
+		e.setLocked("bed_mesh", "mesh_max", []any{245.0, 245.0})
+		e.maps = e.maps[1:]
+	case line == "CANCEL_PRINT":
+		if ps["state"] == "printing" || ps["state"] == "paused" {
+			if toFloat(ext["target"]) > 0 {
+				set("", 0)
+			}
+			e.setLocked("print_stats", "state", "cancelled")
+		}
+	}
+	return ""
+}
+
+// bedLocked is the plate as the real printer has it, tried there on 2026-12-27: a touch stops where
+// the plate really is and tells the height of the head, but it cannot go deeper than 4 mm below
+// what the engine takes for zero. SET_KINEMATIC_POSITION only claims a height. The engine keeps
+// the map it measured and loads it again when asked.
+func (e *fakeEngine) bedLocked(line string) (failure string) {
+	head := func(z float64) {
+		e.z = z
+		e.setLocked("toolhead", "position", []any{e.x, e.y, z, 0.0})
+	}
+	grid := func(k int) float64 { return 5 + 40*float64(k) }
+	switch {
+	case strings.HasPrefix(line, "G1 "):
+		for _, f := range strings.Fields(line)[1:] {
+			v, _ := strconv.ParseFloat(f[1:], 64)
+			switch f[0] {
+			case 'X':
+				e.x = v
+			case 'Y':
+				e.y = v
+			case 'Z':
+				e.z = v
+			}
+		}
+		head(e.z)
+	case line == "G28", line == "G28 Z":
+		e.shift = -e.blob // zero is where the plastic under the nozzle touched the plate
+		e.x, e.y = 125, 125
+		head(10)
+		e.setLocked("toolhead", "homed_axes", "xyz")
+	case line == "WIPE_NOZZLE":
+		e.blob = 0
+	case strings.HasPrefix(line, "SET_KINEMATIC_POSITION Z="):
+		v, _ := strconv.ParseFloat(line[len("SET_KINEMATIC_POSITION Z="):], 64)
+		e.shift += v - e.z
+		head(v)
+	case strings.HasPrefix(line, "PROBE") && strings.Contains(e.homed, "Z"):
+		plate := e.bed(e.x, e.y) + e.shift
+		if plate < -4 {
+			head(-4)
+			return "No trigger on probe after full movement"
+		}
+		if e.deaf {
+			e.z = plate
+			return ""
+		}
+		head(plate)
+	case strings.HasPrefix(line, "BED_MESH_CALIBRATE"):
+		off := 0.0 // plastic on the nozzle while it measured
+		if len(e.maps) > 0 {
+			off, e.maps = e.maps[0], e.maps[1:]
+		}
+		var rows []any
+		for j := 0; j < 7; j++ {
+			var row []any
+			for i := 0; i < 7; i++ {
+				row = append(row, math.Round((e.bed(grid(i), grid(j))+off)*1e6)/1e6)
+			}
+			rows = append(rows, row)
+		}
+		e.setLocked("bed_mesh", "probed_matrix", rows)
+		e.setLocked("bed_mesh", "mesh_min", []any{5.0, 5.0})
+		e.setLocked("bed_mesh", "mesh_max", []any{245.0, 245.0})
+		e.setLocked("bed_mesh", "profile_name", "default")
+		e.setLocked("bed_mesh", "profiles", map[string]any{"default": map[string]any{"points": rows,
+			"mesh_params": map[string]any{"min_x": 5.0, "max_x": 245.0, "min_y": 5.0, "max_y": 245.0, "x_count": 7.0, "y_count": 7.0}}})
+	case line == "BED_MESH_CLEAR":
+		e.setLocked("bed_mesh", "probed_matrix", []any{})
+		e.setLocked("bed_mesh", "profile_name", "")
+	case line == "BED_MESH_PROFILE LOAD=default":
+		bm, _ := e.status["bed_mesh"].(map[string]any)
+		profs, _ := bm["profiles"].(map[string]any)
+		def, _ := profs["default"].(map[string]any)
+		if def == nil {
+			return "Unknown profile [default]"
+		}
+		e.setLocked("bed_mesh", "probed_matrix", def["points"])
+		e.setLocked("bed_mesh", "profile_name", "default")
+	}
+	return ""
+}
+
+// runOwnJobLocked plays the small calibration file up to where it waits. Other files stay on
+// standby, as the tests for prints expect.
+func (e *fakeEngine) runOwnJobLocked(script string) {
+	if !strings.Contains(script, ownJobFile) {
+		return
+	}
+	b, _ := os.ReadFile(filepath.Join(e.gcodeDir, ownJobFile))
+	acm, _ := os.ReadFile(acmPath(filepath.Join(e.gcodeDir, ownJobFile)))
+	var doc acmFile
+	_ = json.Unmarshal(acm, &doc)
+	e.setLocked("print_stats", "filename", ownJobFile)
+	if e.stuck || len(doc.Mapping) != 1 {
+		e.setLocked("print_stats", "state", "paused")
+		return
+	}
+	e.setLocked("print_stats", "state", "printing")
+	ext, _ := e.status["extruder"].(map[string]any)
+	hot := toFloat(ext["temperature"]) > 170
+	for _, l := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(l, "M109 S") { // M104 only starts heating
+			hot = true
+		}
+		if l == "T0" && !hot { // seen on the printer on 2026-12-27
+			e.setLocked("print_stats", "state", "paused")
+			return
+		}
+		if l == "T0" {
+			slot := doc.Mapping[0].AmsIndex
+			e.jobSlots = append(e.jobSlots, slot)
+			e.setLocked("filament_hub", "current_filament", fmt.Sprintf("%d-%d", slot/4, slot%4))
+			e.setLocked("filament_hub", "filament_present", 1)
+		}
+		if strings.HasPrefix(l, "G4 ") {
+			return
+		}
+		e.filamentLocked(l)
+		e.flowLocked(l)
+	}
+}
+
+func (e *fakeEngine) restartLocked() {
+	if e.hung = e.hangs > 0; e.hung {
+		e.hangs--
+	}
+}
+
+// kill is what ending the program does: the watchdog starts it anew.
+func (e *fakeEngine) kill() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.kills++
+	e.gone = false
+	e.restartLocked()
+	for _, c := range e.conns {
+		c.Close()
+	}
+	e.conns = nil
+	return nil
+}
+
+// setSlotLocked changes what a slot of the ACE does; the caller holds the lock.
+func (e *fakeEngine) setSlotLocked(slot int, status string) {
+	hub := e.status["filament_hub"].(map[string]any)["filament_hubs"].([]any)[0].(map[string]any)
+	var list []any
+	for i, raw := range hub["slots"].([]any) {
+		m := map[string]any{}
+		for k, v := range raw.(map[string]any) {
+			m[k] = v
+		}
+		if i == slot {
+			m["status"] = status
+		}
+		list = append(list, m)
+	}
+	e.setLocked("filament_hub", "filament_hubs", []any{map[string]any{"id": 0, "slots": list}})
 }
 
 // setLocked changes one status value; the caller holds the lock.
@@ -173,6 +552,7 @@ func newTestServer(t *testing.T, status map[string]any) (*OpenS1Server, *fakeEng
 	}()
 	cfg := filepath.Join(dir, "printer.cfg")
 	_ = os.WriteFile(cfg, []byte("[virtual_sdcard]\nwhite_lists:\n    SET_VELOCITY_LIMIT\n    EXCLUDE_OBJECT\n\n[flow_calibration]\npa_min_nozzled_comp:0.01  #note\n"), 0644)
+	eng.cfg = cfg
 	srv := &OpenS1Server{
 		klipper: NewKlipperClient("tcp://" + ln.Addr().String()), camera: NewCameraService(), ota: NewOTAManager(dir),
 		settings: NewSettingsStore(dir), metaCache: NewGcodeMetaCache(), gcodeDir: eng.gcodeDir, printerCfg: cfg, startedAt: time.Now(),
@@ -180,6 +560,10 @@ func newTestServer(t *testing.T, status map[string]any) (*OpenS1Server, *fakeEng
 	srv.ws = NewWSHub(srv)
 	srv.vision = NewVisionService(srv, dir)
 	srv.hms = NewHMSService(srv, dir)
+	srv.cal = NewCalMemory(dir)
+	srv.klipper.onScriptDone = srv.noteMesh
+	srv.klipper.reconnect = 20 * time.Millisecond
+	srv.settings.Update(func(c *OpenS1Settings) { c.AutoCalibrate = false }) // see calibrate_test.go
 	ctx, cancel := context.WithCancel(context.Background())
 	srv.klipper.Start(ctx)
 	mux := http.NewServeMux()
@@ -188,6 +572,16 @@ func newTestServer(t *testing.T, status map[string]any) (*OpenS1Server, *fakeEng
 	t.Cleanup(func() { ts.Close(); cancel(); ln.Close() })
 	waitFor(t, "engine status", func() bool { return len(srv.klipper.GetStatusSnapshot()) > 0 })
 	return srv, eng, ts
+}
+
+// waitTask waits until nothing runs in the background and returns the message about it.
+func waitTask(t *testing.T, srv *OpenS1Server) Notice {
+	t.Helper()
+	waitFor(t, "the task to end", func() bool { return srv.prep.snapshot()["active"] != true })
+	var n *Notice
+	waitFor(t, "the message", func() bool { n = srv.notices.next(false); return n != nil })
+	srv.notices.confirm(n.ID)
+	return *n
 }
 
 func waitFor(t *testing.T, what string, ok func() bool) {
@@ -376,6 +770,7 @@ func TestNozzleMismatchAndNozzleSetting(t *testing.T) {
 	if code, m := post(t, ts.URL+"/opens1/nozzle", `{"diameter":0.6}`); code != 200 {
 		t.Fatalf("%d %v", code, m)
 	}
+	waitTask(t, srv)
 	if p := eng.lastParams("print/set_extru_diameter"); p["S"] != 0.6 || p["M"] != "standard" {
 		t.Errorf("wrong engine parameters: %v", p)
 	}
@@ -403,6 +798,7 @@ func TestEngineCallsUseTheParametersGklibReads(t *testing.T) {
 	if err := srv.startPrintFile("f.gcode"); err != nil {
 		t.Fatal(err)
 	}
+	waitFor(t, "print start", func() bool { return srv.busyReason() == "" })
 	for method, want := range map[string]float64{"level/auto_level": 1, "flow/flow_cali": 1, "reson/resonance_detect": 0} {
 		if p := eng.lastParams(method); p["S"] != want {
 			t.Errorf("%s = %v, want %v", method, p, want)
@@ -412,9 +808,11 @@ func TestEngineCallsUseTheParametersGklibReads(t *testing.T) {
 	if code, m := post(t, ts.URL+"/opens1/mesh/adaptive", `{"high_res":true,"home_first":true}`); code != 200 {
 		t.Fatal(m)
 	}
+	waitFor(t, "the mesh command", func() bool { return strings.Contains(eng.sent(), "BED_MESH_CALIBRATE") })
 	if !strings.Contains(eng.sent(), "G28\nBED_MESH_CALIBRATE ROUND_PROBE_COUNT=7") {
 		t.Errorf("high-res mesh command missing:\n%s", eng.sent())
 	}
+	waitTask(t, srv)
 }
 
 func TestNothingDangerousRunsDuringAPrint(t *testing.T) {
@@ -495,6 +893,7 @@ func TestAdaptiveMeshHeatsFirstRunsInBackgroundAndCancels(t *testing.T) {
 	if strings.Index(s, "BED_MESH_CALIBRATE") > strings.Index(s, "SDCARD_PRINT_FILE") {
 		t.Error("mesh must finish before the print starts")
 	}
+	waitFor(t, "idle", func() bool { return srv.busyReason() == "" }) // before the test's folder goes away
 }
 
 func TestWebsitesCannotControlThePrinter(t *testing.T) {

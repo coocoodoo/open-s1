@@ -1,5 +1,289 @@
 # Changelog
 
+## 1.1.13 (2026-12-28)
+
+- **An update is all or nothing.** The files of an update were put in place one after the other, so an update that
+  failed half way could leave a new start script next to the old program. Now every file is checked and written to the
+  side first, and only then are they swapped, the program last. A start or watchdog script that is empty, cut off or
+  not a script is refused. The running program is kept as the way back before anything changes; when that is not
+  possible, nothing is installed. All of it is written through to the flash memory, so a power cut during an update
+  leaves either the old version or the new one.
+- **A fresh update has to prove itself.** After an update the new program used to count as good as soon as it had run
+  for a while, also when its web page never came up. Now it asks its own web page and looks at the screen, for about a
+  minute. When they do not answer it ends itself, and when that happens twice in a row the watchdog goes back to the
+  previous version. It does not end itself in the middle of a print or an upload. A web address that is still taken
+  at the start is waited for instead of given up at once.
+- **One update at a time.** Two updates sent at the same moment, a second click on the page or a script that tries
+  again, were prepared in the same files. That could leave the previous version, the way back from a bad update, with
+  a hole in it, and nobody would have noticed until it was needed. A second one is now turned away until the first is
+  done, and *Go back to the previous version* checks that version before it puts it in place.
+- **Each filament of a multi-colour print is looked up with its own temperature.** The saved flow and pressure values
+  of a filament belong to a material, colour, nozzle and temperature. A print with several filaments looked all of them
+  up with the temperature of the first, so a PLA and a PETG in one print could miss their saved values or measure anew.
+  A file that prints with the second filament from the spool holder is now also taken as that filament.
+- **Only print files are stored, and only when they fit.** An upload of any kind of file was accepted, and one larger
+  than the free space filled the memory before it failed. Now only G-code is taken, at most 2 GB, and a file that does
+  not fit is refused with a message that says how much room there is.
+- **A timelapse no longer holds up the pages.** While a picture of the timelapse was written to the flash memory, the
+  camera page and the list of videos waited for it. The small preview picture is written every 25 pictures instead of
+  with every one, and a finished video shows its last picture.
+- **A camera that stops sending pictures is noticed.** Reading from the camera could wait for ever. Now a camera that
+  sends nothing for 5 seconds is opened again. A viewer who closes the page no longer leaves a waiting request behind,
+  and the camera stays on for 4 seconds between two viewers instead of being started anew for each picture.
+- **A Wi-Fi change survives a power cut.** While a new network is tried, the one from before is kept on the flash
+  memory. A printer that is switched off in that moment takes it back at the next start, instead of staying on a
+  network it could not join.
+- **The pads of a test can be chosen as soon as the test is printed.** Any job counted as "the test is being printed":
+  another print, or the spool being rolled up after the test. Both screens now wait for the test itself only.
+- **The first layer test asks for another test only when one can reach further.** At the lowest height the printer
+  allows, choosing the first pad asked for one more test every time.
+- **No print on a bed measurement that went wrong.** A measurement that comes out more than 2.5 mm off, with a plate
+  that is not seated for example, was turned down with "it was not used". The motion software kept it all the same,
+  and a print that skipped the calibration followed a map that was millimetres wrong. Such a print is now refused
+  with a message, until the bed is measured again. A leveling from the menu that fails or is stopped puts the map
+  from before back instead of leaving the printer with none.
+- **A stop in the very last moment is carried out.** A stop that came in the second after the motion software took the
+  file was confirmed, and the print ran.
+- **The offer to continue after a power cut stays.** Loading a spool, leveling the bed or a flow calibration before
+  answering took the offer away until the printer was switched off and on. And a print that cannot go on after all,
+  when the nozzle is hot, now says so instead of leaving the printer standing there.
+- **Half a vibration measurement does not stay in use.** The first axis is put to use as soon as it is measured. A
+  skip or a stop before the second left it so, unchecked.
+- **More commands are held back during a print.** From the console or a slicer, while printing: `TO_THROW_POSITION`,
+  whose way leads through the part, and `G91`, `G92`, `M82`, `M83`, which make a print count its moves differently.
+  During the whole job: `BED_MESH_PROFILE`, `SET_STEPPER_ENABLE`, `M26` and `SDCARD_RESET_FILE`.
+- **A print from the USB stick is copied with care.** While the file was copied the home page still said "Ready to
+  print", so the same file could be started a second time. The two copies then wrote into each other, and the first
+  print began from a file with a hole in it. Now there is one copy at a time, a file that is being printed is not
+  replaced, and a file that does not fit is refused, as with files from the slicer.
+- **A slow USB stick no longer holds up the printer's own files.** On the file page, *Printer* showed "Looking for
+  files" until a slow or stuck stick was done. A list that is asked for again while it is read, after deleting a file
+  for example, is read once more instead of showing the older one.
+- **"Print is done" only when it is.** After a print, a file of the same name that was sliced again and is longer
+  showed "Print is done, rolling up the spool" with 100 % from the place where the older file had ended.
+- **Two test prints cannot be started at the same moment.** The one that lost replaced the file the other one was
+  printing from and took away the note its pads are judged by.
+- **"Print" from the slicer while the printer is busy says so.** OrcaSlicer reports "sent" whatever happens next. When
+  the printer could not start the print, because a job was running for example, the file was stored and nothing on
+  either screen said why nothing happened. Now a message does.
+- **A web page that stands still is noticed.** A printer that was switched off or left the network never answered,
+  and the page waited for minutes with "Connected" and the last temperatures. Every question now has a time limit.
+  The picture of the screen goes on after an answer that was lost, and a message whose confirmation did not arrive
+  comes up again instead of staying hidden and holding back every message after it.
+- **Wi-Fi: one change at a time.** A double click on *Save & Connect* with a wrong password could leave the printer on
+  a network it had never reached, with nothing to go back to.
+- **Emergency stop on the web page tells the truth.** It said "sent" also when the printer did not get it.
+- **Filament is counted once.** A print that passed through a state between printing and paused added everything it
+  had used so far to the lifetime total a second time.
+- **Small things.** The same file can be uploaded again after slicing it anew, which did nothing before. Text in the
+  printer.cfg editor that is not saved yet stays when the tab is opened again. A request to the printer may be 4 MB at
+  most, apart from print files and updates, so that a broken program on the network cannot use up the memory.
+  The file that tells the motion software which spool a print uses is written in one step.
+  *Clear previews* while a preview is being made no longer leaves one whose 3D view is missing. The part of a log
+  that is kept when it is shortened is not overwritten after a quiet minute. The video file of a timelapse is made
+  without holding up the screen at the first layer, and a picture the camera did not deliver in time is asked for
+  again. Switching between dark and light does not wait for the flash memory.
+  Rolling up a spool no longer wipes the message that says why a print did not start. The file list
+  of the touchscreen cannot show the files of the USB stick under "Printer" any more after switching quickly. A file
+  without a picture is not looked for again with every drawing. The printer's own address is asked for every 3 seconds
+  instead of with every request. The picture of the screen on the web page is packed only when the screen changed, and
+  a page that has it already is told so.
+
+## 1.1.12 (2026-12-27)
+
+- **The touchscreen does not freeze any more.** Four causes were found and removed. When the motion software stopped
+  reading, every picture of the screen waited for it, for as long as it took. The logs of the motion software are kept
+  in memory, and nothing shortened them or took the old copies away, so they grew for as long as the printer was on;
+  Open S1 now keeps each one under 2 MB and only the newest copy. A touch panel that failed was read again at once and
+  for ever, which took the whole processor. And every change that is saved waited for the flash memory, for seconds
+  while a big file was being stored; saving now happens in the background.
+- **A screen that is stuck gets going again by itself.** When one step of the screen takes more than 5 seconds, a
+  report is saved. After 20 seconds, and only when nothing is printing, being prepared, uploaded or updated, Open S1
+  starts anew, which takes about 3 seconds, and says so. `/opens1/screen` shows how long a picture takes and how often
+  the screen was stuck; `/opens1/logs?name=faults` shows the reports, which survive switching off.
+- **A faster screen.** Small files are read when they change instead of for every picture, letters and round shapes
+  are drawn once and kept, only the rows that changed go to the display, the pictures of the part and of the files
+  and the list of parts are made next to the screen instead of in it, and taps that piled up while the screen was
+  busy no longer all fire at once. On the printer a page is drawn in 25 to 50 ms.
+- **The printer's screen on the web page.** *System* shows what the touchscreen shows, and a click is a tap.
+- **Forgotten heaters go off.** Heaters that are on for an hour with no print and no job are switched off, with a
+  message. The time is set on the touchscreen under *Control, Preheat* and on the web page (30 minutes to 4 hours, or
+  never). Never during a print or a pause.
+- **Stop means stop.** A stop in the last moment before a print began was confirmed, and the print ran anyway. An
+  emergency stop that did not reach the motion software was reported as done; now the motion software is ended, and
+  if that fails too the screen says to switch the printer off.
+- **A motion system that does not answer is said to be so.** After 20 seconds of silence both screens show it and
+  offer the restart, instead of a "Ready" and temperatures from memory. *Restart* tapped twice no longer ends a
+  motion system that had just come back.
+- **Test prints leave the printer as it was.** The flow, first layer and ghosting tests set their own acceleration,
+  and the printer kept it until it was switched off, so every print after a test ran with the limits of the test.
+  They are put back when the test ends, however it ends.
+- Moves typed without a space (`G1X10`) and probing are refused while a print runs, like the same commands with a
+  space were. At the end of a print the heaters are switched off before the head moves away, so a move that the
+  printer refuses on a very tall part cannot leave them on.
+- After Open S1 has started anew, a print that had finished showed the time since it began instead of the time it
+  took.
+- A file that is being prepared or printed cannot be replaced or deleted, also not by the slicer sending a file of
+  the same name. File names with a quote or a semicolon are changed when they come in.
+- The saved bed map is in use again after a calibration that was skipped or cancelled. The flow percentage is back
+  at 100 before a calibration print. A test print that does not start leaves no half test behind. The temperature
+  for cleaning the nozzle is no longer taken from a comment in the file.
+- Two saves at the same moment could leave half a settings file, and a settings file that could not be read was
+  replaced by the defaults without a word. Now saves take turns, and a damaged file is kept as `.bad` and reported.
+- A fault inside a job (leveling, calibration, starting a print) no longer ends Open S1 or leaves the printer "busy":
+  the heaters go off, a message says what happened, and a report is saved.
+- A move from the web page that the printer refuses no longer leaves it in relative mode. Half-finished files of an
+  upload or a preparation that was cut off are cleared away at the start.
+- Web page: names of Wi-Fi networks and of parts are shown as text and cannot become part of the page. The page asks
+  one thing at a time, so a slow printer is not asked again before it has answered, and a printer that does not
+  answer gives an error instead of a button that stays switched off.
+
+## 1.1.11 (2026-12-27)
+
+- **A print starts about five minutes sooner.** Every print measured all points of the bed, which took nearly six
+  minutes. Now the nozzle is cleaned on the plate as before, and then the printer touches only the points around the
+  part and under the purge line and compares them with the bed map it saved. If they agree to 0.03 mm, that map is
+  used again. The whole bed is measured as before when one point has changed, when the bed is more than 7 °C warmer
+  or colder than it was for the saved map, or when something else measured that map. On the real printer one touch
+  takes 2.5 seconds and repeats to 0.005 mm. **Quick bed check** can be switched off on both screens, and *Level the
+  bed now* always measures everything.
+- **The nozzle finds the plate after homing on plastic.** When a thread of plastic hung under the nozzle while the
+  printer homed, the plate lay deeper than the printer may go. The nozzle was then not pressed clean, the bed came out
+  wrong and was measured a second time, seven minutes later. Now the nozzle goes on down until it finds the plate.
+- **"Print is done" as soon as it is.** While the filament was pulled back and the spool rolled up, both screens
+  showed "Printing" for two to three more minutes. They now say *Print is done, rolling up the spool*.
+- The numbers of finished and cancelled prints on the health page were wrong: every finished print counted as
+  cancelled. They are counted right now, and the old numbers are set right once from the list of prints.
+- The switch *Clean the nozzle before leveling* on the web page was not saved. It is now. The web page also showed the
+  switches for calibrating by hand next to the automatic ones; now only the group that applies is shown.
+
+## 1.1.10 (2026-12-27)
+
+- **The right slot by itself.** A file for ABS is printed from the slot with ABS, even if another slot holds ABS-GF in a
+  color closer to the one in the file, or is loaded. Filaments with glass or carbon
+  fiber, wood or metal in them are only used for a plain material when there is no other.
+- **The brim holds the part.** The two presets with brim left a gap of 0.1 mm between brim and part, so an ABS cube came
+  out of its brim. Now they are joined, and the first layer is printed at half the speed. ABS and ASA start on 105 °C,
+  without fan for 15 layers, and with 20 % at most from layer 60.
+
+## 1.1.9 (2026-12-27)
+
+- **ABS and ASA stick to the plate.** The presets heat the bed for ABS to 100 °C instead of 90 °C, leave the fan off for
+  the first five layers and run it at 25 % at most, instead of 80 %. Two new print presets, **Fine with brim** and
+  **Standard with brim**, add an 8 mm brim. Test prints and the flow calibration with ABS use 100 °C as well.
+- The message that a print is finished disappears when the next print starts.
+
+## 1.1.8 (2026-12-27)
+
+- **Ghosting test.** Prints a hollow tower with seven sections, each with more acceleration on the outer wall than the
+  one below, from 1000 to 8000 mm/s². Choose the highest section without waves behind the corners. Both screens then say
+  where to enter its value in OrcaSlicer, and remember it. The test is under **Calibration** on the touchscreen and under
+  **Calibrate** on the web page. It takes about 15 minutes after leveling and 11 g.
+- **OrcaSlicer presets:** the outer wall accelerates with 2000 instead of 3000 mm/s², the highest section without clear
+  waves in the first ghosting test. The first solid layer above the infill is no longer printed with lines as thick as
+  the nozzle: that put too much plastic below the top, which came out rough.
+
+## 1.1.7 (2026-12-27)
+
+- **A motion system that hangs during its restart is started anew.** The printer's own motion software sometimes stops
+  working when it restarts, for example after a change of the nozzle or of some settings. It still says "ready" then, but
+  carries out nothing, and only turning the printer off and on helped. Now it has to prove after every restart that it
+  works. If it does not, Open S1 ends it, and a new one is running a few seconds later. Whatever was waiting for the
+  restart goes on. This covers the buttons, the web page, other programs and typed commands.
+- Commands that were sent to a hanging motion system no longer wait for ever.
+
+## 1.1.6 (2026-12-27)
+
+- **No more loose turns on the spools of the ACE Pro.** When the ACE pulls filament back it turns the spool too little:
+  watched with a camera, about a fifth to a quarter of the length stays loose, at any speed. Those turns slip off the
+  spool and get caught on the others. Open S1 now unloads in short pieces and pulls the spool tight after each one, so
+  no more than a single small loop ever forms. That takes about two minutes, as before. It works for all slots: when you
+  unload, when another slot is loaded, and at the end of a print, which waits for it. It can be turned off under
+  **Filament options**. Colour changes during a print are still done by the printer itself.
+
+## 1.1.5 (2026-12-27)
+
+- **The nozzle is really pressed on the plate.** In 1.1.4 it stopped as soon as the force sensor felt the plate, which
+  is far too light to clean anything. Now it goes 0.2 mm further. Tried on a real printer: a drop of plastic under the
+  nozzle was gone, and three measurements after that were equal to 0.001 mm.
+- It presses and strokes at the back in the middle of the plate, X105 to X145 at Y252: between the area for prints and
+  the purge line.
+- A test print that was cancelled no longer asks for the best pad.
+
+## 1.1.4 (2026-12-27)
+
+- **Every print takes out what the bed measurement is off.** The measurement has to be zero where the printer homes, and
+  the rest is wrong by the same amount. After cleaning it was still 0.06 mm too low on the real printer.
+- **Cleaning the nozzle in the way a Bambu Lab X1 does it.** The bed is heated and the printer homed first. Then the hot
+  nozzle is wiped over the brush, moves fast to the back of the plate and is pressed down at once, so that nothing can
+  hang from the tip. It cools down there, with a few slow strokes left and right every 10 seconds, and is lifted when
+  the plastic is solid. Marks there are normal.
+- **The nozzle stays clean until the print has set its height.** The printer used to heat it to 205 C again before that
+  and only brushed it. The flow of a new filament is now measured before the cleaning, not after it.
+- In 1.1.3 the nozzle moved up again after touching the plate, because the printer does not allow moves below zero.
+
+## 1.1.3 (2026-12-27)
+
+- **The nozzle is cleaned before every bed leveling:** wiped hot over the brush at the back, pressed lightly on the edge
+  of the plate and cooled down there. The nozzle is also the probe, so plastic on it makes the measurement wrong. The
+  force sensor finds the plate, and the nozzle goes only 0.05 mm further. Can be turned off under **Bed leveling**.
+- **A wrong bed measurement is no longer used.** It has to be zero where the printer homes. If it is more than 0.08 mm
+  off, the printer cleans the nozzle and measures again. If that does not help, the print does not start and the
+  message says why. Before, one print was squeezed because the measurement was 0.19 mm too low.
+- **First layer test:** prints seven pads at different heights. Choose the best one, and every later print uses its height.
+- The time shown for leveling was wrong. The printer measures the whole grid, about 6 seconds for each point.
+
+Tested with a simulated printer. Not yet run on a real one: cleaning the nozzle and the first layer test.
+
+## 1.1.2 (2026-12-27)
+
+- The flow calibration heats the nozzle completely before it loads a slot. The first run on a real printer stopped with
+  "Extruder must heat up first", and the print went on without a measured value.
+- A finished print is recorded as finished, with its message. The engine shows "standby" for a moment first, which was
+  taken for a cancelled print.
+- When a slot cannot be loaded, the message includes the reason the printer gives.
+- The 3D view on the web page turns with the mouse when you drag left or right. It used to turn the other way.
+
+## 1.1.1 (2026-12-27)
+
+- **Flow calibration for the filament you choose:** one of the ACE slots or the external spool, on the touchscreen and
+  the web page. The printer loads it, heats the nozzle to suit the material, measures, saves the value and switches
+  the heaters off. It used to stop with "load a filament first".
+- With the external spool the printer asks for the filament and notices by itself when it arrives.
+- **A message at the end of everything that takes a while**, on both screens, until you press OK: bed leveling, flow,
+  vibration, heater tuning, loading and unloading, preheating, drying, nozzle change, restart of the motion system,
+  Wi-Fi, updates, the flow test and prints. It also says when something did not work, and why.
+- While one of these runs, the home page shows what the printer is doing.
+- **Loading and unloading heat the nozzle by themselves** and first take out whatever is in the toolhead. The load
+  button on the web page did nothing outside a print but reported success.
+- A new filament is now also measured before a print when it is not in the nozzle yet. 1.1 left that out.
+- Slots are measured inside a small job, because only then does the ACE push the filament along.
+- Values for the external spool are kept per material and found again whatever colour the slicer is set to.
+- The flow calibration and the flow test use the same temperatures as the OrcaSlicer presets.
+
+Tested with a simulated printer. Not yet run on a real one: the flow calibration and loading with automatic heating.
+
+## 1.1 (2026-12-26)
+
+- **Automatic calibration before each print**, only what is needed: leveling of the area under the print every time,
+  flow for a new filament or nozzle, vibration the first time and then every 100 print hours or 60 days. It can be
+  skipped while it runs, left out for one print, limited to single steps or turned off.
+- **Memory for each filament.** Flow is measured until two results agree, then saved and used for every later print.
+  Impossible or contradicting results are never used.
+- **Flow test print:** seven small pads with different amounts of plastic. You choose the smoothest one.
+- **OrcaSlicer presets for the 0.6 mm nozzle:** four qualities and seven filaments.
+- The measured area now includes the purge line and the whole first layer, also for files with a very detailed one.
+- The message about an uneven bed says which side is higher and can be confirmed. It used to suggest measuring again,
+  which cannot make a bed level.
+- **Done** on the touchscreen puts a finished print away for good, and its print time no longer keeps running.
+- Manual flow calibration heats the nozzle for the loaded filament and saves its result.
+
+The first print after the update changes `enable_dyna_PA` in `printer.cfg` to `false` and restarts the motion software
+once. In the other mode the printer does not report what it measured. A copy is kept in `printer.cfg.bak`, and choosing
+**My choice** with **Calibrate flow** brings the original setting back.
+
+Not yet run on a printer.
+
 ## 1.0 (2026-12-26)
 
 First public version.

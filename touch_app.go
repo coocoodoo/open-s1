@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -60,28 +61,58 @@ type TouchApp struct {
 	slot       int
 	dryHours   int
 	dismissed  string // finished job the user has put away
+	skipCal    bool   // leave out calibration for calFile
+	calFile    string
+	calPage    int
+	testPick   int
+	flowPick   int     // chosen filament on the flow calibration page; -1: not chosen yet
+	flowKind   int     // material on the external spool
+	flowTemp   float64 // 0: the usual one
+	fineTest   bool
 
 	cacheMu      sync.RWMutex // guards everything below; goroutines write to it
 	toastMsg     string
 	toastUntil   time.Time
+	goHome       bool // a task has started
 	cachedIP     string
 	cachedLED    bool
 	cachedFiles  []GcodeFileInfo
 	filesLoading bool
+	filesWanted  string                  // the source the list is asked for; the one being read may be an older wish
+	filesReading map[string]bool         // the sources that are being read now
+	filesAgain   map[string]bool         // asked for once more while it was being read
 	slicerThumbs map[string]*image.NRGBA // nil value: looked up, none found
 
-	sprites  map[string]*image.NRGBA
-	modelKey string
-	model    *image.NRGBA
+	sprites map[string]*image.NRGBA
+	// Pictures of files are read next to the screen. Reading one took a few hundredths of a
+	// second, and a page of files stood still for all of them together.
+	spriteAt   map[string]uint64 // the picture of the screen in which a sprite was last used
+	spriteBusy map[string]bool   // being read
+	spriteDone chan spriteJob
+	spriteLoad sync.Mutex  // one at a time: the printer has one processor
+	partsBusy  atomic.Bool // the parts of the print are being read
+	frames     uint64
+	modelKey   string
+	model      *image.NRGBA
+	modelFor   string        // the file and size that model shows
+	modelBusy  bool          // a new picture is being painted
+	modelAt    time.Time     // when the last one was started
+	modelDone  chan modelJob // the painter hands it over here
 
 	redraw chan struct{}
+
+	health  uiHealth
+	shown   []byte // the picture that is on the display
+	shownAt time.Time
+	snaps   chan chan []byte // somebody wants a copy of the picture
+	taps    chan TouchEvent  // touches that come from the web page
 }
 
 func NewTouchApp(s *OpenS1Server, w, h int) *TouchApp {
 	return &TouchApp{
-		srv: s, canvas: NewCanvas(w, h), tab: "home", jogStep: 10, pushLen: 25, fileSource: "internal", dryHours: 4,
+		srv: s, canvas: NewCanvas(w, h), tab: "home", jogStep: 10, pushLen: 25, fileSource: "internal", dryHours: 4, flowPick: -1,
 		cachedIP: getLocalIP(), cachedLED: GetChamberLED(),
-		slicerThumbs: map[string]*image.NRGBA{}, sprites: map[string]*image.NRGBA{}, redraw: make(chan struct{}, 1),
+		slicerThumbs: map[string]*image.NRGBA{}, sprites: map[string]*image.NRGBA{}, spriteAt: map[string]uint64{}, spriteBusy: map[string]bool{}, spriteDone: make(chan spriteJob, 8), redraw: make(chan struct{}, 1), snaps: make(chan chan []byte), taps: make(chan TouchEvent), modelDone: make(chan modelJob, 1),
 	}
 }
 
@@ -135,32 +166,79 @@ func (a *TouchApp) gcode(script, label string) {
 	a.run(label, func() error { return a.srv.RunUserGcode(script) })
 }
 
+// startTask begins something that takes a while and shows it on the home page. A message tells when
+// it is done.
+func (a *TouchApp) startTask(start func() error) {
+	a.run("", func() error {
+		err := start()
+		if err == nil {
+			a.cacheMu.Lock()
+			a.goHome = true
+			a.cacheMu.Unlock()
+		}
+		return err
+	})
+}
+
 func (a *TouchApp) open(tab, sub string) {
 	a.tab, a.sub = tab, sub
+	if sub == "flowcal" {
+		a.flowPick = -1
+	}
 	if sub == "files" {
 		a.refreshFiles()
 	}
 }
 
+// listFilesOf reads the files of a source. Replaced in tests.
+var listFilesOf = func(a *TouchApp, src string) []GcodeFileInfo {
+	if src == "usb" {
+		return listUSBFiles()
+	}
+	return a.srv.listGcodeFiles()
+}
+
+// refreshFiles reads the list of the source that is shown, off the screen's own thread.
+//
+// Each source has its own reader. With one for both, a slow or stuck USB drive held up the
+// printer's own list: "Printer" showed "Looking for files" until the drive was done.
 func (a *TouchApp) refreshFiles() {
 	src := a.fileSource
 	a.cacheMu.Lock()
-	if a.filesLoading {
+	if a.filesWanted != src {
+		a.cachedFiles = nil // what is there belongs to the source that was left
+	}
+	a.filesWanted, a.filesLoading = src, true
+	if a.filesReading[src] {
+		// Asked for again while it is read, after a file was deleted for example: what is on its
+		// way may be older than the wish, so it is read once more.
+		a.filesAgain[src] = true
 		a.cacheMu.Unlock()
 		return
 	}
-	a.filesLoading = true
+	if a.filesReading == nil {
+		a.filesReading, a.filesAgain = map[string]bool{}, map[string]bool{}
+	}
+	a.filesReading[src] = true
 	a.cacheMu.Unlock()
 	go func() {
-		var list []GcodeFileInfo
-		if src == "usb" {
-			list = listUSBFiles()
-		} else {
-			list = a.srv.listGcodeFiles()
+		for {
+			list := listFilesOf(a, src)
+			a.cacheMu.Lock()
+			if a.filesAgain[src] {
+				a.filesAgain[src] = false
+				a.cacheMu.Unlock()
+				continue
+			}
+			delete(a.filesReading, src)
+			// Printer and USB tapped one after the other: a list that was on its way belongs to
+			// the source that was left, and used to be shown under the other one.
+			if a.filesWanted == src {
+				a.cachedFiles, a.filesLoading = list, false
+			}
+			a.cacheMu.Unlock()
+			break
 		}
-		a.cacheMu.Lock()
-		a.cachedFiles, a.filesLoading = list, false
-		a.cacheMu.Unlock()
 		a.requestRedraw()
 	}()
 }
@@ -196,16 +274,17 @@ func listUSBFiles() []GcodeFileInfo {
 	return files
 }
 
-func (a *TouchApp) handleTouch(ev TouchEvent) {
+// handleTouch says whether a button did its work.
+func (a *TouchApp) handleTouch(ev TouchEvent) (acted bool) {
 	if ev.Down {
 		a.pressedID = ""
 		for i := len(a.buttons) - 1; i >= 0; i-- {
 			if a.buttons[i].Rect.Contains(ev.X, ev.Y) {
 				a.pressedID = a.buttons[i].ID
-				return
+				return false
 			}
 		}
-		return
+		return false
 	}
 	pid := a.pressedID
 	a.pressedID = ""
@@ -216,10 +295,12 @@ func (a *TouchApp) handleTouch(ev TouchEvent) {
 			// or that skipped the boot logo, must not set anything off.
 			if b.Action != nil && pid == b.ID {
 				b.Action()
+				return true
 			}
-			return
+			return false
 		}
 	}
+	return false
 }
 
 // =============================================================================
@@ -389,16 +470,46 @@ func (a *TouchApp) drawJobModel(x, y, size int, j JobStatus) {
 	if !j.Active {
 		layer = -1
 	}
-	key := fmt.Sprintf("%s|%d|%d|%v", j.Preview, size, layer, j.Colors)
-	if a.modelKey != key {
-		img := a.srv.preview.Image(j.Preview)
-		if img == nil {
-			a.drawFilePicture(x, y, size, j.File, "")
-			return
+	key, shows := fmt.Sprintf("%s|%d|%d|%v", j.Preview, size, layer, j.Colors), fmt.Sprintf("%s|%d", j.Preview, size)
+	// Painting the part up to a layer took a few tenths of a second on the printer, at every
+	// layer, and the screen answered nothing meanwhile. It is done next to the screen now; the
+	// picture of the layer before stays until the new one is there.
+	take := func() {
+		select {
+		case d := <-a.modelDone:
+			a.modelBusy, a.modelKey, a.model, a.modelFor = false, d.key, d.img, d.shows
+		default:
 		}
-		a.modelKey, a.model = key, scaleImage(img.Paint(j.Colors, layer), size, size)
+	}
+	take()
+	fresh := a.modelFor != shows // another file: there is nothing to keep showing
+	if a.modelKey != key && !a.modelBusy && (fresh || time.Since(a.modelAt) >= modelEvery) {
+		a.modelBusy, a.modelAt = true, time.Now()
+		preview, colors := j.Preview, append([][3]int(nil), j.Colors...)
+		inBackground(func() {
+			var out *image.NRGBA
+			if img := a.srv.preview.Image(preview); img != nil {
+				out = scaleImage(img.Paint(colors, layer), size, size)
+			}
+			a.modelDone <- modelJob{key, shows, out} // room for one, and one painter at a time
+			a.requestRedraw()
+		})
+		take() // tests paint at once
+	}
+	if a.model == nil || a.modelFor != shows {
+		a.drawFilePicture(x, y, size, j.File, "")
+		return
 	}
 	a.canvas.DrawImage(x, y, a.model)
+}
+
+// modelEvery is the shortest time between two pictures of a part that grows: thin layers follow
+// each other within seconds, and painting takes the processor that the print needs as well.
+var modelEvery = 3 * time.Second
+
+type modelJob struct {
+	key, shows string
+	img        *image.NRGBA
 }
 
 // drawFilePicture shows the rendered part, else the slicer's own thumbnail, else an icon.
@@ -406,13 +517,26 @@ func (a *TouchApp) drawFilePicture(x, y, size int, file, key string) {
 	c, th := a.canvas, CurrentTheme()
 	if key != "" {
 		id := fmt.Sprintf("%s@%d", key, size)
+		a.takeSprites()
 		img, ok := a.sprites[id]
-		if !ok {
-			if len(a.sprites) > 24 {
-				a.sprites = map[string]*image.NRGBA{}
-			}
-			img = loadPNG(a.srv.preview.base(key)+".png", size)
-			a.sprites[id] = img
+		if !ok && !a.spriteBusy[id] {
+			a.trimSprites()
+			a.spriteBusy[id] = true
+			path := a.srv.preview.base(key) + ".png"
+			inBackground(func() {
+				a.spriteLoad.Lock()
+				img := loadPNG(path, size)
+				a.spriteLoad.Unlock()
+				a.spriteDone <- spriteJob{id, img}
+				a.requestRedraw()
+			})
+			a.takeSprites() // tests read at once
+			img, ok = a.sprites[id]
+		}
+		if ok {
+			// Also when there is no such picture: that is known now, and would be asked again
+			// after every tidying up.
+			a.spriteAt[id] = a.frames
 		}
 		if img != nil {
 			c.DrawImage(x, y, img)
@@ -422,13 +546,49 @@ func (a *TouchApp) drawFilePicture(x, y, size int, file, key string) {
 	if img := a.slicerThumb(file); img != nil {
 		id := fmt.Sprintf("t|%s@%d", file, size)
 		if a.sprites[id] == nil {
+			a.trimSprites()
 			a.sprites[id] = scaleImage(img, size, size)
 		}
+		a.spriteAt[id] = a.frames
 		c.DrawImage(x, y, a.sprites[id])
 		return
 	}
 	s := maxInt(24, size*2/5)
 	c.DrawSVG(x+(size-s)/2, y+(size-s)/2, s, "cube", th.SurfaceHover)
+}
+
+type spriteJob struct {
+	id  string
+	img *image.NRGBA // nil: there is no such picture
+}
+
+// takeSprites puts the pictures that have been read where the screen finds them.
+func (a *TouchApp) takeSprites() {
+	for {
+		select {
+		case d := <-a.spriteDone:
+			delete(a.spriteBusy, d.id)
+			a.sprites[d.id] = d.img
+		default:
+			return
+		}
+	}
+}
+
+const spriteKeep = 24
+
+// trimSprites makes room for another picture. Before 1.1.12 all of them were thrown away at
+// once, the drawing of the printer included, which then had to be made again.
+func (a *TouchApp) trimSprites() {
+	if len(a.sprites) < spriteKeep {
+		return
+	}
+	for id := range a.sprites {
+		if !strings.HasPrefix(id, "art|") && a.spriteAt[id]+1 < a.frames {
+			delete(a.sprites, id)
+			delete(a.spriteAt, id)
+		}
+	}
 }
 
 // drawPrinter shows the printer with its real chamber light state.
@@ -536,12 +696,20 @@ func (f *touchFrame) urgent() (n int) {
 
 func (a *TouchApp) render() {
 	c, th := a.canvas, CurrentTheme()
+	a.frames++
+	a.takeSprites()
 	a.buttons = a.buttons[:0]
 	c.Clear(th.Bg)
 
 	f := &touchFrame{th: th, st: a.srv.klipper.GetStatusSnapshot(), job: a.srv.jobStatus(), prep: a.srv.prep.snapshot()}
 	f.ext, _ = f.st["extruder"].(map[string]any)
 	f.bed, _ = f.st["heater_bed"].(map[string]any)
+	a.cacheMu.Lock()
+	if a.goHome {
+		a.goHome = false
+		a.tab, a.sub = "home", ""
+	}
+	a.cacheMu.Unlock()
 	if a.srv.hms != nil {
 		f.alerts, _ = a.srv.hms.Evaluate()["alerts"].([]HMSAlert)
 	}
@@ -552,7 +720,7 @@ func (a *TouchApp) render() {
 		"control": a.pageControl, "control/fans": a.pageFans, "control/speed": a.pageSpeed, "control/motion": a.pageMotion,
 		"control/nozzle": a.pageNozzle, "control/bed": a.pageBed, "control/preheat": a.pagePreheat, "control/height": a.pageHeight,
 		"filament": a.pageFilament, "filament/dryer": a.pageDryer, "filament/options": a.pageFilamentOptions,
-		"settings": a.pageSettings, "settings/calibration": a.pageCalibration, "settings/level": a.pageLevel,
+		"settings": a.pageSettings, "settings/calibration": a.pageCalibration, "settings/flowcal": a.pageFlowCal, "settings/flowtest": a.pageFlowTest, "settings/layertest": a.pageLayerTest, "settings/ghosttest": a.pageGhostTest, "settings/filaments": a.pageFilaments, "settings/level": a.pageLevel,
 		"settings/print": a.pagePrintOptions, "settings/network": a.pageNetwork, "settings/device": a.pageDevice,
 		"health": a.pageHealth,
 	}
@@ -579,7 +747,42 @@ func (a *TouchApp) render() {
 	}
 	if a.modal != nil {
 		a.renderModal(th)
+	} else if n := a.srv.notices.next(true); n != nil {
+		a.renderNotice(th, *n)
 	}
+}
+
+// renderNotice shows how something ended. It stays until it is confirmed.
+func (a *TouchApp) renderNotice(th Theme, n Notice) {
+	c := a.canvas
+	a.buttons = a.buttons[:0]
+	c.FillRectAlpha(0, 0, c.W, c.H, Color{0, 0, 0}, 170)
+	const mw = 560
+	lines := c.Wrap(FontMD, n.Text, mw-56, 6)
+	mh := 164 + len(lines)*24
+	mx, my := (c.W-mw)/2, (c.H-mh)/2
+	c.FillRoundRect(mx, my, mw, mh, 14, th.Surface)
+	a.emergencyButton(th)
+	icon, col := "check", th.Ok
+	if !n.OK {
+		icon, col = "alert", th.Amber
+	}
+	c.DrawSVG(mx+26, my+22, 34, icon, col)
+	c.DrawTTF(mx+74, my+27, FontLG, c.Fit(FontLG, n.Title, mw-100), th.Text)
+	for i, l := range lines {
+		c.DrawTTF(mx+28, my+74+i*24, FontMD, l, th.Text)
+	}
+	ok := Rect{mx + 28, my + mh - 74, mw - 56, 52}
+	if n.Page != "" {
+		half := (mw - 56 - 12) / 2
+		a.btn(Rect{ok.X, ok.Y, half, ok.H}, "n_ok", "", "Later", btnPlain, func() { a.srv.notices.confirm(n.ID) })
+		a.btn(Rect{ok.X + half + 12, ok.Y, half, ok.H}, "n_go", "", "Choose now", btnPrimary, func() {
+			a.srv.notices.confirm(n.ID)
+			a.open("settings", n.Page)
+		})
+		return
+	}
+	a.btn(ok, "n_ok", "", "OK", btnPrimary, func() { a.srv.notices.confirm(n.ID) })
 }
 
 func (a *TouchApp) renderSidebar(f *touchFrame) {
@@ -601,7 +804,12 @@ func (a *TouchApp) renderSidebar(f *touchFrame) {
 		}
 		a.hit(Rect{0, y, sideW, 80}, "nav_"+id, func() { a.open(id, "") })
 	}
-	// Emergency stop stays reachable from every page.
+	a.emergencyButton(th)
+}
+
+// emergencyButton stays reachable from every page, also under a message.
+func (a *TouchApp) emergencyButton(th Theme) {
+	c := a.canvas
 	c.FillRoundRect(14, 412, 52, 52, 26, th.DangerBg)
 	c.DrawSVG(28, 426, 24, "power", th.Danger)
 	a.hit(Rect{0, 402, sideW, 78}, "estop", func() {

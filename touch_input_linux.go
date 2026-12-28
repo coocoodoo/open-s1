@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -17,18 +18,6 @@ import (
 // Applies exact 180-degree rotation matching stock /etc/profile.
 
 const (
-	evSyn = 0x00
-	evKey = 0x01
-	evAbs = 0x03
-
-	btnTouch = 0x14a
-
-	absX         = 0x00
-	absY         = 0x01
-	absMtPosX    = 0x35
-	absMtPosY    = 0x36
-	absMtTrackID = 0x39
-
 	// EVIOCGABS(abs) = _IOR('E', 0x40 + abs, struct input_absinfo[24 bytes])
 	eviocGAbsBase = 0x80184540
 )
@@ -40,15 +29,6 @@ type inputAbsInfo struct {
 	Fuzz       int32
 	Flat       int32
 	Resolution int32
-}
-
-// 32-bit ARM Linux struct input_event (16 bytes: tv_sec u32, tv_usec u32, type u16, code u16, value i32)
-type inputEvent32 struct {
-	Sec   uint32
-	Usec  uint32
-	Type  uint16
-	Code  uint16
-	Value int32
 }
 
 func openTouchDevice(screenW, screenH int) (*os.File, string, int32, int32, int32, int32) {
@@ -84,87 +64,86 @@ func openTouchDevice(screenW, screenH int) (*os.File, string, int32, int32, int3
 	return nil, "", 0, int32(screenW - 1), 0, int32(screenH - 1)
 }
 
+// startTouchReader reads the touch panel for as long as the program runs. When the panel stops
+// answering it is opened again: before 1.1.12 a failing read was repeated at once and for ever,
+// which took the whole of the printer's one processor and left the screen standing.
 func startTouchReader(ctx context.Context, screenW, screenH int, rotate180 bool, out chan<- TouchEvent) {
 	go func() {
-		f, dev, minX, maxX, minY, maxY := openTouchDevice(screenW, screenH)
-		if f == nil {
-			log.Printf("[touch] no /dev/input/event* touchscreen found")
-			return
-		}
-		defer f.Close()
-		log.Printf("[touch] active on %s (raw X:%d..%d Y:%d..%d -> %dx%d rot180=%v)",
-			dev, minX, maxX, minY, maxY, screenW, screenH, rotate180)
-
-		go func() {
-			<-ctx.Done()
-			f.Close()
-		}()
-
-		mapCoord := func(raw, lo, hi, limit int32) int {
-			if hi <= lo {
-				return int(raw)
-			}
-			v := (int64(raw-lo) * int64(limit-1)) / int64(hi-lo)
-			if v < 0 {
-				v = 0
-			}
-			if v >= int64(limit) {
-				v = int64(limit - 1)
-			}
-			return int(v)
-		}
-
-		var rawX, rawY int32
-		var touching, prevTouching bool
-		var buf [16]byte
-
-		for {
-			n, err := syscall.Read(int(f.Fd()), buf[:])
-			if err != nil || n < 16 {
-				if ctx.Err() != nil {
+		missing := false
+		for ctx.Err() == nil {
+			f, dev, minX, maxX, minY, maxY := openTouchDevice(screenW, screenH)
+			if f == nil {
+				if !missing {
+					log.Printf("[touch] no /dev/input/event* touchscreen found")
+					missing = true
+				}
+				if !sleepOrDone(ctx, 5*time.Second) {
 					return
 				}
 				continue
 			}
-			ev := inputEvent32{
-				Sec:   binary.LittleEndian.Uint32(buf[0:4]),
-				Usec:  binary.LittleEndian.Uint32(buf[4:8]),
-				Type:  binary.LittleEndian.Uint16(buf[8:10]),
-				Code:  binary.LittleEndian.Uint16(buf[10:12]),
-				Value: int32(binary.LittleEndian.Uint32(buf[12:16])),
+			missing = false
+			log.Printf("[touch] active on %s (raw X:%d..%d Y:%d..%d -> %dx%d rot180=%v)",
+				dev, minX, maxX, minY, maxY, screenW, screenH, rotate180)
+			readTouches(ctx, f, &touchDecoder{w: screenW, h: screenH, minX: minX, maxX: maxX, minY: minY, maxY: maxY, rotate180: rotate180}, out)
+			if ctx.Err() != nil {
+				return
 			}
-
-			switch ev.Type {
-			case evAbs:
-				switch ev.Code {
-				case absX, absMtPosX:
-					rawX = ev.Value
-				case absY, absMtPosY:
-					rawY = ev.Value
-				case absMtTrackID:
-					touching = ev.Value >= 0
-				}
-			case evKey:
-				if ev.Code == btnTouch {
-					touching = ev.Value != 0
-				}
-			case evSyn:
-				if touching != prevTouching {
-					sx := mapCoord(rawX, minX, maxX, int32(screenW))
-					sy := mapCoord(rawY, minY, maxY, int32(screenH))
-					if rotate180 {
-						sx = screenW - 1 - sx
-						sy = screenH - 1 - sy
-					}
-					select {
-					case out <- TouchEvent{X: sx, Y: sy, Down: touching}:
-					default:
-					}
-					prevTouching = touching
-				}
+			log.Printf("[touch] %s stopped answering, it is opened again", dev)
+			if !sleepOrDone(ctx, time.Second) {
+				return
 			}
 		}
 	}()
+}
+
+func sleepOrDone(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// readTouches returns when the panel has failed for a second, or when the program ends.
+func readTouches(ctx context.Context, f *os.File, dec *touchDecoder, out chan<- TouchEvent) {
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() { // a read that waits for a finger is only ended by closing the panel
+		select {
+		case <-ctx.Done():
+		case <-stop:
+		}
+		f.Close()
+	}()
+	var buf [16]byte // struct input_event on 32-bit ARM: sec, usec, type, code, value
+	for fails := 0; fails < 10; {
+		n, err := syscall.Read(int(f.Fd()), buf[:])
+		if ctx.Err() != nil {
+			return
+		}
+		if err == syscall.EINTR { // a signal came in between; nothing is wrong with the panel
+			time.Sleep(time.Millisecond)
+			continue
+		}
+		if err != nil || n < len(buf) {
+			fails++
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		fails = 0
+		ev, ok := dec.feed(binary.LittleEndian.Uint16(buf[8:10]), binary.LittleEndian.Uint16(buf[10:12]), int32(binary.LittleEndian.Uint32(buf[12:16])))
+		if !ok {
+			continue
+		}
+		select {
+		case out <- ev:
+		default: // the screen is behind; it must not hold up the panel
+		}
+	}
 }
 
 // Helper for USB diagnostics

@@ -65,6 +65,19 @@ var (
 	reMoveE       = regexp.MustCompile(`\bE([-+]?\d*\.?\d+)`)
 )
 
+// footprintKnown tells whether the parts of a file have been read already, or need not be:
+// reading them goes through the whole file, which takes seconds for a big one.
+func footprintKnown(fullPath string) bool {
+	st, err := os.Stat(fullPath)
+	if err != nil {
+		return true // no file, nothing to read
+	}
+	footprintMu.RLock()
+	defer footprintMu.RUnlock()
+	c, ok := footprintCache[fullPath]
+	return ok && c.size == st.Size() && c.mod == st.ModTime().Unix()
+}
+
 func ParseGcodeFootprintCached(fullPath, relName string) PrintFootprint {
 	st, err := os.Stat(fullPath)
 	if err != nil {
@@ -124,6 +137,7 @@ func ParseGcodeFootprint(fullPath, relName string) PrintFootprint {
 	sc.Buffer(make([]byte, 64*1024), 512*1024)
 	lines := 0
 	moveSamples := 0
+	layers := 0
 	var curX, curY float64
 	haveXY := false
 
@@ -143,6 +157,12 @@ func ParseGcodeFootprint(fullPath, relName string) PrintFootprint {
 			continue
 		}
 		if strings.HasPrefix(line, ";") {
+			// The first two layers are all that touches the bed.
+			if strings.HasPrefix(line, ";LAYER_CHANGE") || strings.HasPrefix(line, ";LAYER:") {
+				if layers++; layers > 2 && fp.HasBounds {
+					break
+				}
+			}
 			continue
 		}
 		// If we already found EXCLUDE_OBJECT_DEFINEs and moved well into the print, stop early
@@ -170,7 +190,7 @@ func ParseGcodeFootprint(fullPath, relName string) PrintFootprint {
 					}
 				}
 			}
-			if moveSamples > 4000 || lines > 25000 {
+			if layers == 0 && (moveSamples > 4000 || lines > 25000) {
 				break
 			}
 		}
@@ -243,54 +263,23 @@ func clampF(v, lo, hi float64) float64 {
 	return v
 }
 
-// BuildAdaptiveMeshPlan computes a KAMP-style adaptive BED_MESH_CALIBRATE command
-// probing only the print's padded bounding box with safe interpolation grid counts.
-func BuildAdaptiveMeshPlan(fp PrintFootprint, marginMM float64) (string, map[string]any) {
-	if marginMM <= 0 {
-		marginMM = 8.0
-	}
-	minX, maxX, minY, maxY := probeSafeLo, probeSafeHi, probeSafeLo, probeSafeHi
-	adaptive := false
-	if fp.HasBounds && fp.MaxX > fp.MinX && fp.MaxY > fp.MinY {
-		minX = clampF(fp.MinX-marginMM, probeSafeLo, probeSafeHi-35)
-		maxX = clampF(fp.MaxX+marginMM, minX+35, probeSafeHi)
-		minY = clampF(fp.MinY-marginMM, probeSafeLo, probeSafeHi-35)
-		maxY = clampF(fp.MaxY+marginMM, minY+35, probeSafeHi)
-		adaptive = true
-	}
+var reProbeCount = regexp.MustCompile(`\b\d,\d\b`)
 
-	spanX := maxX - minX
-	spanY := maxY - minY
-	pickCount := func(span float64) int {
-		switch {
-		case span < 85:
-			return 3
-		case span < 155:
-			return 4
-		default:
-			return 5
-		}
-	}
-	px := pickCount(spanX)
-	py := pickCount(spanY)
-	alg := "lagrange"
-	if px >= 4 && py >= 4 {
-		alg = "bicubic"
-	}
-
-	cmd := fmt.Sprintf("BED_MESH_CALIBRATE ADAPTIVE=1 ADAPTIVE_MARGIN=%.0f ROUND_PROBE_COUNT=%d MESH_MIN=%.1f,%.1f MESH_MAX=%.1f,%.1f PROBE_COUNT=%d,%d ALGORITHM=%s",
-		marginMM, maxInt(px, py), minX, minY, maxX, maxY, px, py, alg)
-	plan := map[string]any{
-		"adaptive":    adaptive,
-		"mesh_min":    []float64{math.Round(minX*10) / 10, math.Round(minY*10) / 10},
-		"mesh_max":    []float64{math.Round(maxX*10) / 10, math.Round(maxY*10) / 10},
-		"probe_count": []int{px, py},
-		"points":      px * py,
-		"algorithm":   alg,
+// BuildAdaptiveMeshPlan describes the bed measurement for one print, see areaFor.
+func BuildAdaptiveMeshPlan(fp PrintFootprint, grid int) (string, map[string]any) {
+	area := areaFor(fp)
+	cmd, points := meshPlan(area, grid)
+	round := func(v float64) float64 { return math.Round(v*10) / 10 }
+	return cmd, map[string]any{
+		"adaptive":    fp.HasBounds,
+		"mesh_min":    []float64{round(area.MinX), round(area.MinY)},
+		"mesh_max":    []float64{round(area.MaxX), round(area.MaxY)},
+		"points":      points,
+		"probe_count": strings.Split(reProbeCount.FindString(cmd), ","),
+		"algorithm":   cmd[strings.LastIndex(cmd, "=")+1:],
 		"command":     cmd,
 		"filename":    fp.Filename,
 	}
-	return cmd, plan
 }
 
 // BuildGridMeshGcode builds a full-bed BED_MESH_CALIBRATE command for 5x5, 6x6, 7x7, 8x8, or 9x9.
@@ -378,7 +367,9 @@ func (s *OpenS1Server) GetLiveObjectsSnapshot(explicitFile string) map[string]an
 		}
 	}
 
-	// Merge excluded & current flags onto parsed objects
+	// Merge excluded & current flags onto parsed objects. On a copy: the list that was read is
+	// kept for the next caller, and the web page and the touchscreen ask at the same time.
+	fp.Objects = append([]PrintObject(nil), fp.Objects...)
 	seenNames := map[string]bool{}
 	for i := range fp.Objects {
 		name := fp.Objects[i].Name
@@ -393,7 +384,7 @@ func (s *OpenS1Server) GetLiveObjectsSnapshot(explicitFile string) map[string]an
 		}
 	}
 
-	_, adaptivePlan := BuildAdaptiveMeshPlan(fp, 8.0)
+	_, adaptivePlan := BuildAdaptiveMeshPlan(fp, s.settings.Get().MeshGridSize)
 
 	return map[string]any{
 		"filename":         fp.Filename,
@@ -428,6 +419,14 @@ func (s *OpenS1Server) registerObjectsAndMeshRoutes(mux *http.ServeMux) {
 		updated := s.settings.Update(func(cfg *OpenS1Settings) {
 			if v, ok := patch["adaptive_mesh_enabled"].(bool); ok {
 				cfg.AdaptiveMeshEnabled = v
+			}
+			for key, dst := range map[string]*bool{"auto_calibrate": &cfg.AutoCalibrate, "auto_level": &cfg.AutoLevel, "auto_flow": &cfg.AutoFlow, "auto_vibration": &cfg.AutoVibration, "clean_nozzle": &cfg.CleanNozzle, "quick_bed_check": &cfg.QuickBedCheck} {
+				if v, ok := patch[key].(bool); ok {
+					*dst = v
+				}
+			}
+			if v, ok := patch["idle_heat_minutes"].(float64); ok {
+				cfg.IdleHeatMinutes = int(clampF(v, 0, 240))
 			}
 			if v, ok := patch["print_auto_level"].(bool); ok {
 				cfg.PrintAutoLevel = v
@@ -564,22 +563,24 @@ func (s *OpenS1Server) registerObjectsAndMeshRoutes(mux *http.ServeMux) {
 					fp = ParseGcodeFootprintCached(full, clean)
 				}
 			}
-			cmd, plan = BuildAdaptiveMeshPlan(fp, body.MarginMM)
+			cmd, plan = BuildAdaptiveMeshPlan(fp, s.settings.Get().MeshGridSize)
 		}
 
-		script := cmd
-		if body.HomeFirst {
-			script = "G28\n" + script
-		}
-		if body.Save {
-			script += "\nSAVE_CONFIG"
-		}
-		log.Printf("[mesh] executing: %s", strings.ReplaceAll(script, "\n", " ; "))
-		if err := s.klipper.RunGcode(script); err != nil {
-			s.writeError(w, http.StatusInternalServerError, err.Error())
+		log.Printf("[mesh] executing: %s", strings.ReplaceAll(cmd, "\n", " ; "))
+		err := s.runTask("Bed leveling", "Measuring the bed", false, func() (string, error) {
+			if err := s.levelNow(cmd, body.Save); err != nil { // always homes first
+				return "", err
+			}
+			if body.HighRes {
+				return "The whole bed is measured. " + s.bedVerdict(), nil
+			}
+			return "The area of the last file is measured. " + s.bedVerdict(), nil
+		})
+		if err != nil {
+			s.writeError(w, http.StatusConflict, err.Error())
 			return
 		}
-		s.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "plan": plan, "script": script})
+		s.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true, "plan": plan, "script": cmd})
 	})
 
 	// Configure and/or run full-bed Bed Mesh Heightmap grid: 5x5, 6x6, 7x7, 8x8, or 9x9
@@ -617,20 +618,12 @@ func (s *OpenS1Server) registerObjectsAndMeshRoutes(mux *http.ServeMux) {
 		_ = ApplyMeshGridToConfig(s.printerCfg, norm)
 
 		if body.RunNow {
-			script := cmd
-			if body.HomeFirst {
-				script = "G28\n" + script
-			}
-			if body.Save {
-				script += "\nSAVE_CONFIG"
-			}
-			log.Printf("[mesh] running %dx%d (%s): %s", norm, norm, alg, strings.ReplaceAll(script, "\n", " ; "))
-			if err := s.klipper.RunGcode(script); err != nil {
-				s.writeError(w, http.StatusInternalServerError, err.Error())
+			if err := s.startLeveling(norm); err != nil { // always homes first and saves
+				s.writeError(w, http.StatusConflict, err.Error())
 				return
 			}
 			s.writeJSON(w, http.StatusOK, map[string]any{
-				"ok": true, "size": norm, "points": norm * norm, "algorithm": alg, "script": script,
+				"ok": true, "size": norm, "points": norm * norm, "algorithm": alg, "started": true,
 			})
 			return
 		}

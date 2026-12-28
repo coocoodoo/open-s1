@@ -148,6 +148,8 @@ func TestOpenS1MoonrakerAndOrcaSlicerFlow(t *testing.T) {
 		t.Fatal("KlipperClient failed to connect to mock gklib")
 	}
 
+	srv.settings = NewSettingsStore(t.TempDir())
+	srv.settings.Update(func(c *OpenS1Settings) { c.AutoCalibrate = false }) // the print starts at once
 	mux := http.NewServeMux()
 	srv.registerMoonrakerRoutes(mux)
 	srv.registerOpenS1Routes(mux)
@@ -242,7 +244,7 @@ func TestOpenS1WiFiOTAAndRollback(t *testing.T) {
 	otaDir := t.TempDir()
 	ota := NewOTAManager(otaDir)
 	restarted := false
-	ota.restartFunc = func() { restarted = true }
+	ota.restartFunc = func() { restarted = true; ota.end() } // here nothing restarts
 
 	srv := &OpenS1Server{
 		klipper:   NewKlipperClient("tcp://127.0.0.1:1"),
@@ -376,16 +378,9 @@ G1 X60 Y65 E1.0
 	if fp.MinX != 60 || fp.MaxX != 155 || fp.MinY != 65 || fp.MaxY != 135 {
 		t.Fatalf("unexpected bounds: %+v", fp)
 	}
-	cmd, plan := BuildAdaptiveMeshPlan(fp, 8.0)
-	if !strings.Contains(cmd, "MESH_MIN=52.0,57.0") || !strings.Contains(cmd, "MESH_MAX=163.0,143.0") || !strings.Contains(cmd, "PROBE_COUNT=4,4") {
-		t.Fatalf("unexpected adaptive mesh command: %q plan=%+v", cmd, plan)
-	}
-
-	// Small single-object print should choose fast 3x3 lagrange
-	smallFP := PrintFootprint{HasBounds: true, MinX: 110, MaxX: 140, MinY: 110, MaxY: 140}
-	smallCmd, _ := BuildAdaptiveMeshPlan(smallFP, 8.0)
-	if !strings.Contains(smallCmd, "PROBE_COUNT=3,3 ALGORITHM=lagrange") {
-		t.Fatalf("expected 3x3 lagrange for small footprint, got %q", smallCmd)
+	cmd, plan := BuildAdaptiveMeshPlan(fp, 9)
+	if !strings.Contains(cmd, "MESH_MIN=52.0,57.0") || !strings.Contains(cmd, "MESH_MAX=167.0,240.0") || !strings.Contains(cmd, "PROBE_COUNT=5,8") {
+		t.Fatalf("the part and the purge line behind it must be measured: %q plan=%+v", cmd, plan)
 	}
 
 	// Settings store round-trip

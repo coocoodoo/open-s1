@@ -10,33 +10,58 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
-const OpenS1Version = "1.0"
+const OpenS1Version = "1.1.13"
 
 //go:embed web/*
 var webFS embed.FS
 
 type OpenS1Server struct {
-	klipper    *KlipperClient
-	ws         *WSHub
-	camera     *CameraService
-	ota        *OTAManager
-	settings   *SettingsStore
-	vision     *VisionService
-	hms        *HMSService
-	metaCache  *GcodeMetaCache
-	gcodeDir   string
-	printerCfg string
-	startedAt  time.Time
-	prep       printPrep
-	preview    *PreviewService
-	trim       zTrim
-	cpu        cpuMeter
-	resume     resumeOffer
-	history    *HistoryService
+	klipper     *KlipperClient
+	ws          *WSHub
+	camera      *CameraService
+	ota         *OTAManager
+	settings    *SettingsStore
+	vision      *VisionService
+	hms         *HMSService
+	metaCache   *GcodeMetaCache
+	gcodeDir    string
+	printerCfg  string
+	dataDir     string // where Open S1 keeps what must survive a restart
+	startedAt   time.Time
+	prep        printPrep
+	preview     *PreviewService
+	trim        zTrim
+	cpu         cpuMeter
+	resume      resumeOffer
+	history     *HistoryService
+	cal         *CalMemory
+	job         jobCal
+	clock       jobClock
+	notices     noticeBoard
+	watch       watchState
+	slack       slackWatch
+	engineMu    sync.Mutex
+	engineReady time.Time                // when a wait for the engine last ended well; guarded by engineMu
+	touch       atomic.Pointer[TouchApp] // the touchscreen, when there is one
+	ioBusy      atomic.Int32             // files that are on their way in: uploads, copies from the stick, updates
+	idleHeat    idleHeat
+	limits      testLimits
+	web         webFront
+	shot        screenShot
+	// testMu: one test print is started at a time. A test is written and noted before its print
+	// is asked for. Of two starts at the same moment, both found the printer free; the one that
+	// lost replaced the file the other prints from and then took away the note its pads are
+	// judged by.
+	testMu    sync.Mutex
+	importing atomic.Bool // a file is being copied from the USB drive
+	wifiBusy  atomic.Bool // a change of network is being tried
 }
 
 func (s *OpenS1Server) registerAllRoutes(mux *http.ServeMux) {
@@ -53,6 +78,9 @@ func (s *OpenS1Server) registerAllRoutes(mux *http.ServeMux) {
 	s.registerHostRoutes(mux)
 	s.registerResumeRoutes(mux)
 	s.registerHistoryRoutes(mux)
+	s.registerAutoCalibrationRoutes(mux)
+	s.registerNoticeRoutes(mux)
+	s.registerScreenRoutes(mux)
 }
 
 func main() {
@@ -71,7 +99,12 @@ func main() {
 	setAllowedOrigins(*allowOrigins)
 
 	_ = os.MkdirAll(*gcodeDir, 0755)
+	if runtime.GOOS == "linux" && restoreWifi(wpaConfigPath) {
+		log.Printf("[wifi] a change of network was never finished: back on the one from before")
+		go wifiReconnect()
+	}
 	InitTheme(*otaDir)
+	saveInBackground = true
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -93,6 +126,7 @@ func main() {
 		metaCache:  NewGcodeMetaCache(),
 		gcodeDir:   *gcodeDir,
 		printerCfg: *printerCfg,
+		dataDir:    *otaDir,
 		startedAt:  time.Now(),
 	}
 	srv.ws = NewWSHub(srv)
@@ -101,6 +135,9 @@ func main() {
 	srv.preview = NewPreviewService(srv, filepath.Join(filepath.Dir(filepath.Clean(*gcodeDir)), "opens1_preview"))
 
 	srv.history = NewHistoryService(srv, *otaDir)
+	srv.hms.fixCounts(srv.history)
+	srv.cal = NewCalMemory(*otaDir)
+	srv.klipper.onScriptDone = srv.noteMesh
 	srv.vision.repairInterrupted()
 	removeStaleUploads(*gcodeDir)
 
@@ -118,8 +155,12 @@ func main() {
 	srv.preview.Start(ctx)
 	srv.preview.Notify()
 	srv.startJobTicker(ctx.Done())
+	startLogCap(ctx)
 	StartMDNS(ctx)
-	ota.MarkBootHealthy()
+	ota.busy = func() bool { return !srv.idleForSure() }
+	ota.MarkBootHealthy(func() error { return srv.selfCheck(*httpAddr) })
+	srv.noteUpdate(*otaDir)
+	srv.tellScreenRestart()
 	if !*noFB {
 		StartFramebufferUI(ctx, srv, splash)
 	}
@@ -139,6 +180,7 @@ func main() {
 	mux.Handle("/", fileServer)
 
 	handler := corsMiddleware(mux)
+	srv.web.setHandler(handler)
 
 	startHTTP := func(addr string, label string) *http.Server {
 		if addr == "" {
@@ -150,8 +192,16 @@ func main() {
 			ReadHeaderTimeout: 15 * time.Second,
 		}
 		go func() {
+			ln, err := listenPatiently(addr, 15, 2*time.Second)
+			if err != nil {
+				log.Printf("[opens1] %s error on %s: %v", label, addr, err)
+				return
+			}
 			log.Printf("[opens1] %s listening on %s", label, addr)
-			if err := hs.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			if addr == *httpAddr {
+				srv.web.open.Store(true)
+			}
+			if err := hs.Serve(ln); err != nil && err != http.ErrServerClosed {
 				log.Printf("[opens1] %s error on %s: %v", label, addr, err)
 			}
 		}()

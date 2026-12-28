@@ -117,7 +117,7 @@ func NewCameraService() *CameraService {
 }
 
 func (c *CameraService) demand() {
-	c.lastDemand.Store(time.Now().Unix())
+	c.lastDemand.Store(time.Now().UnixNano())
 	select {
 	case c.wakeCh <- struct{}{}:
 	default:
@@ -128,7 +128,7 @@ func (c *CameraService) hasDemand() bool {
 	if c.viewers.Load() > 0 {
 		return true
 	}
-	return time.Now().Unix()-c.lastDemand.Load() < 10
+	return time.Since(time.Unix(0, c.lastDemand.Load())) < cameraLinger
 }
 
 func (c *CameraService) Start(ctx context.Context) {
@@ -218,12 +218,14 @@ func (c *CameraService) runCaptureLoop(ctx context.Context) error {
 			return err
 		}
 	}
-	f, err := os.OpenFile(dev, os.O_RDWR, 0)
+	// Opened so that asking for a picture does not wait: a camera that stops sending would hold
+	// this loop for ever, with the device open and everyone who watches waiting.
+	fdInt, err := syscall.Open(dev, syscall.O_RDWR|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	fd := f.Fd()
+	defer syscall.Close(fdInt)
+	fd := uintptr(fdInt)
 
 	var fmtReq v4l2Format
 	fmtReq.Type = v4l2BufTypeVideoCapture
@@ -284,6 +286,7 @@ func (c *CameraService) runCaptureLoop(ctx context.Context) error {
 	c.mu.Unlock()
 	log.Printf("[camera] streaming started on %s", dev)
 
+	lastFrame := time.Now()
 	for c.hasDemand() {
 		select {
 		case <-ctx.Done():
@@ -293,11 +296,15 @@ func (c *CameraService) runCaptureLoop(ctx context.Context) error {
 		vb := v4l2Buffer32{Type: v4l2BufTypeVideoCapture, Memory: v4l2MemoryMmap}
 		if err := ioctl(fd, vidiocDQBuf, unsafe.Pointer(&vb)); err != nil {
 			if err == syscall.EAGAIN || err == syscall.EINTR {
+				if time.Since(lastFrame) > cameraStall {
+					return fmt.Errorf("the camera stopped sending pictures")
+				}
 				time.Sleep(15 * time.Millisecond)
 				continue
 			}
 			return err
 		}
+		lastFrame = time.Now()
 		if int(vb.Index) < len(buffers) && vb.BytesUsed > 128 && int(vb.BytesUsed) <= len(buffers[vb.Index]) {
 			jpg := make([]byte, vb.BytesUsed)
 			copy(jpg, buffers[vb.Index][:vb.BytesUsed])
@@ -402,15 +409,13 @@ func (c *CameraService) HandleHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		c.demand()
 		c.mu.Lock()
-		for c.frameSeq == lastSeq && c.active {
-			c.cond.Wait()
-		}
+		still := condWait(r.Context(), c.cond, func() bool { return c.frameSeq != lastSeq || !c.active })
 		jpg := c.frame
 		seq := c.frameSeq
 		active := c.active
 		c.mu.Unlock()
 
-		if !active || len(jpg) == 0 {
+		if !still || !active || len(jpg) == 0 {
 			return
 		}
 		lastSeq = seq

@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+import zipfile
 import tempfile
 from datetime import datetime
 
@@ -106,6 +107,11 @@ def main():
     bundle, _ = deploy_wifi.make_ota_bundle(arm_bin, include_scripts=True)
     with open(os.path.join(OUT_DIR, f"opens1_wifi_ota_v{ver}.tar.gz"), "wb") as f:
         f.write(bundle)
+    with zipfile.ZipFile(os.path.join(OUT_DIR, f"OrcaSlicer_presets_v{ver}.zip"), "w", zipfile.ZIP_DEFLATED) as z:
+        for folder, _, names in os.walk(os.path.join(OPENS1_DIR, "profiles")):
+            for name in sorted(names):
+                path = os.path.join(folder, name)
+                z.write(path, os.path.relpath(path, os.path.join(OPENS1_DIR, "profiles")))
     if not swu_password():
         print("No SWU password (see the top of this file): the .swu files were not built.")
         return

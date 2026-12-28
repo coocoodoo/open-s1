@@ -13,14 +13,22 @@ type OpenS1Settings struct {
 	PrintAutoLevel       bool    `json:"print_auto_level"`    // engine levels the full bed before each print
 	PrintFlowCal         bool    `json:"print_flow_cal"`      // engine calibrates pressure advance before each print
 	PrintVibrationCal    bool    `json:"print_vibration_cal"` // engine measures resonance before each print
-	FirstLayerTrim       float64 `json:"first_layer_trim"`    // mm added to the Z offset of every print
-	MeshGridSize         int     `json:"mesh_grid_size"`      // 5, 6, 7, 8, or 9 (NxN)
-	SpeedMode            string  `json:"speed_mode"`          // silent, standard, sport, ludicrous
-	UTCOffsetMin         int     `json:"utc_offset_min"`      // the user's time zone, sent by the web page
+	AutoCalibrate        bool    `json:"auto_calibrate"`      // do what is needed before each print
+	AutoLevel            bool    `json:"auto_level"`          // parts of it that may run
+	AutoFlow             bool    `json:"auto_flow"`
+	AutoVibration        bool    `json:"auto_vibration"`
+	CleanNozzle          bool    `json:"clean_nozzle"`      // wipe and press the nozzle clean before measuring the bed
+	QuickBedCheck        bool    `json:"quick_bed_check"`   // touch only the points around the part when the saved bed map still fits
+	IdleHeatMinutes      int     `json:"idle_heat_minutes"` // heaters left on without a job are switched off after this long; 0 = never
+	FirstLayerTrim       float64 `json:"first_layer_trim"`  // mm added to the Z offset of every print
+	MeshGridSize         int     `json:"mesh_grid_size"`    // 5, 6, 7, 8, or 9 (NxN)
+	SpeedMode            string  `json:"speed_mode"`        // silent, standard, sport, ludicrous
+	UTCOffsetMin         int     `json:"utc_offset_min"`    // the user's time zone, sent by the web page
 	UTCOffsetKnown       bool    `json:"utc_offset_known"`
 	AceAutoRefill        bool    `json:"ace_auto_refill"`       // auto-switch to same color/material slot
 	AceFlushMultiplier   float64 `json:"ace_flush_multiplier"`  // 0.3..2.0 (stock 1.5 wastes filament!)
 	AceClogDetect        bool    `json:"ace_clog_detect"`       // optical filament encoder check
+	TightenSpool         bool    `json:"tighten_spool"`         // unload in short pieces, so that no loose turns form on the spool
 	TimelapseEnabled     bool    `json:"timelapse_enabled"`     // capture frames per layer
 	TimelapseMode        string  `json:"timelapse_mode"`        // smooth or park
 	TimelapseFPS         int     `json:"timelapse_fps"`         // playback FPS (15..30)
@@ -30,19 +38,29 @@ type OpenS1Settings struct {
 }
 
 type SettingsStore struct {
-	mu   sync.RWMutex
-	path string
-	data OpenS1Settings
+	mu     sync.RWMutex
+	saveMu sync.Mutex // one save at a time, each with the newest settings
+	saver  saver
+	path   string
+	data   OpenS1Settings
 }
 
 func defaultSettings() OpenS1Settings {
 	return OpenS1Settings{
+		AutoCalibrate:        true,
+		AutoLevel:            true,
+		AutoFlow:             true,
+		AutoVibration:        true,
+		CleanNozzle:          true,
+		QuickBedCheck:        true,
+		IdleHeatMinutes:      60,
 		AdaptiveMeshEnabled:  false,
 		MeshGridSize:         5,
 		SpeedMode:            "standard",
 		AceAutoRefill:        true,
 		AceFlushMultiplier:   1.0,
 		AceClogDetect:        true,
+		TightenSpool:         true,
 		TimelapseEnabled:     false,
 		TimelapseMode:        "smooth",
 		TimelapseFPS:         24,
@@ -57,9 +75,9 @@ func NewSettingsStore(otaDir string) *SettingsStore {
 		path: filepath.Join(otaDir, "settings.json"),
 		data: defaultSettings(),
 	}
-	if b, err := os.ReadFile(st.path); err == nil {
-		var loaded OpenS1Settings
-		if json.Unmarshal(b, &loaded) == nil {
+	{
+		loaded := defaultSettings() // settings that are new in this version keep their default
+		if loadSaved(st.path, &loaded) {
 			if loaded.MeshGridSize < 5 || loaded.MeshGridSize > 9 {
 				loaded.MeshGridSize = 5
 			}
@@ -129,9 +147,17 @@ func (s *SettingsStore) Update(fn func(*OpenS1Settings)) OpenS1Settings {
 	out := s.data
 	s.mu.Unlock()
 
-	_ = os.MkdirAll(filepath.Dir(s.path), 0755)
-	if b, err := json.MarshalIndent(out, "", "  "); err == nil {
-		_ = writeFileAtomic(s.path, b) // a power cut must not leave half a file: that would reset everything
-	}
+	// Two changes at almost the same time: whichever saves last must save the newer settings.
+	s.saver.save(func() {
+		s.saveMu.Lock()
+		defer s.saveMu.Unlock()
+		s.mu.RLock()
+		newest := s.data
+		s.mu.RUnlock()
+		_ = os.MkdirAll(filepath.Dir(s.path), 0755)
+		if b, err := json.MarshalIndent(newest, "", "  "); err == nil {
+			_ = writeFileAtomic(s.path, b) // a power cut must not leave half a file: that would reset everything
+		}
+	})
 	return out
 }
