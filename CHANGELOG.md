@@ -6,7 +6,7 @@
   to an [ntfy](https://ntfy.sh) server on your own network, all of them or only problems. Three more go only to the
   phone: the first layer begins, after all the heating and calibration, a print paused by itself, and the camera takes a
   print for failed. It is off until you set it up on the web page
-  under System. The printer sends to local addresses only, also when a name leads elsewhere, and a server that does not
+  under System. Messages about a print bring a picture from the camera. The printer sends to local addresses only, also when a name leads elsewhere, and a server that does not
   answer never holds up a print.
 
 ## 1.1.17 (2026-12-28)

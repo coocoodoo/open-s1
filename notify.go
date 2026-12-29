@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -32,6 +33,7 @@ type NotifyConfig struct {
 	Token        string `json:"token,omitempty"`
 	ProblemsOnly bool   `json:"problems_only"`
 	FirstLayer   bool   `json:"first_layer"` // say when the first layer begins, also with ProblemsOnly
+	Picture      bool   `json:"picture"`     // from the camera, with messages about a print
 }
 
 const (
@@ -41,6 +43,7 @@ const (
 
 type Notifier struct {
 	client *http.Client
+	camera func() ([]byte, error) // takes a picture; nil without a camera
 	path   string
 	retry  []time.Duration // waits before another try; shorter in tests
 
@@ -51,12 +54,13 @@ type Notifier struct {
 	queue   []Notice
 	busy    bool
 	lastErr string // why the last message did not arrive; empty when it did
+	note    string // it arrived, but without its picture
 }
 
 func NewNotifier(dir string) *Notifier {
 	n := &Notifier{
 		path:  filepath.Join(dir, "notify.json"),
-		cfg:   NotifyConfig{FirstLayer: true},
+		cfg:   NotifyConfig{FirstLayer: true, Picture: true},
 		retry: []time.Duration{5 * time.Second, 30 * time.Second},
 		client: &http.Client{
 			Timeout: notifyTimeout,
@@ -145,6 +149,7 @@ type notifyPatch struct {
 	Token        *string `json:"token"`
 	ProblemsOnly *bool   `json:"problems_only"`
 	FirstLayer   *bool   `json:"first_layer"`
+	Picture      *bool   `json:"picture"`
 }
 
 func (n *Notifier) update(p notifyPatch) error {
@@ -173,6 +178,9 @@ func (n *Notifier) update(p notifyPatch) error {
 	if p.FirstLayer != nil {
 		c.FirstLayer = *p.FirstLayer
 	}
+	if p.Picture != nil {
+		c.Picture = *p.Picture
+	}
 	if p.Enabled != nil {
 		c.Enabled = *p.Enabled
 	}
@@ -192,7 +200,7 @@ func (n *Notifier) update(p notifyPatch) error {
 		return fmt.Errorf("the settings could not be saved: %w", err)
 	}
 	n.mu.Lock()
-	n.cfg, n.lastErr = c, ""
+	n.cfg, n.lastErr, n.note = c, "", ""
 	n.mu.Unlock()
 	return nil
 }
@@ -240,12 +248,13 @@ func (n *Notifier) work() {
 // deliver tries again when the server cannot be reached: the Wi-Fi may be away for a moment. An
 // answer that says no stays no.
 func (n *Notifier) deliver(m Notice) {
+	picture := n.picture(m)
 	for try := 0; ; try++ {
 		c := n.config() // it may have been changed or switched off in the meantime
 		if !c.Enabled {
 			return
 		}
-		again, err := n.send(c, m)
+		again, err := n.send(c, m, picture)
 		if err == nil {
 			return
 		}
@@ -257,15 +266,30 @@ func (n *Notifier) deliver(m Notice) {
 	}
 }
 
+// picture shows how the print looks now, for a message about one. A camera that does not answer
+// must not keep the message back.
+func (n *Notifier) picture(m Notice) []byte {
+	if c := n.config(); !m.Print || !c.Enabled || !c.Picture || n.camera == nil {
+		return nil
+	}
+	jpg, err := n.camera()
+	if err != nil {
+		log.Printf("[notify] %q goes without a picture: %v", m.Title, err)
+		return nil
+	}
+	return jpg
+}
+
 // send delivers one message. again says whether another try may help.
-func (n *Notifier) send(c NotifyConfig, m Notice) (again bool, err error) {
+func (n *Notifier) send(c NotifyConfig, m Notice, picture []byte) (again bool, err error) {
+	note := ""
 	defer func() {
 		n.mu.Lock()
 		defer n.mu.Unlock()
 		if n.cfg != c { // about settings that are gone
 			return
 		}
-		n.lastErr = ""
+		n.lastErr, n.note = "", note
 		if err != nil {
 			n.lastErr = sentence(err.Error())
 		}
@@ -273,47 +297,64 @@ func (n *Notifier) send(c NotifyConfig, m Notice) (again bool, err error) {
 	if err := c.complete(); err != nil {
 		return false, err
 	}
-	req, err := ntfyRequest(c, m)
+	code, again, err := n.post(c, m, picture)
+	if picture != nil && (code == http.StatusBadRequest || code == http.StatusRequestEntityTooLarge || code == http.StatusTooManyRequests) {
+		// Not every server is set up for pictures, or it has no room left. The words count.
+		log.Printf("[notify] %q goes without its picture: %v", m.Title, err)
+		if _, again, err = n.post(c, m, nil); err == nil {
+			note = "Your ntfy server did not take the picture, only the text. The install guide says how to set it up for pictures."
+		}
+	}
+	return again, err
+}
+
+func (n *Notifier) post(c NotifyConfig, m Notice, picture []byte) (code int, again bool, err error) {
+	req, err := ntfyRequest(c, m, picture)
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
 	resp, err := n.client.Do(req)
 	switch {
 	case errors.Is(err, errNotLocal):
-		return false, errNotLocal
+		return 0, false, errNotLocal
 	case err != nil:
 		var ue *url.Error
 		if errors.As(err, &ue) {
 			err = ue.Err // without the address in front, which the user knows
 		}
-		return true, fmt.Errorf("the server cannot be reached: %w", err)
+		return 0, true, fmt.Errorf("the server cannot be reached: %w", err)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
-	return resp.StatusCode >= 500, ntfyAnswer(resp.StatusCode, body)
+	return resp.StatusCode, resp.StatusCode >= 500, ntfyAnswer(resp.StatusCode, body)
 }
 
 // ntfyRequest sends JSON to the root of the server, not text to the topic: there the title would
-// be a header, and headers have no room for "°C" or the names of files.
-func ntfyRequest(c NotifyConfig, m Notice) (*http.Request, error) {
-	msg := map[string]any{"topic": c.Topic, "title": m.Title, "message": m.Text}
-	if m.OK {
-		msg["tags"] = []string{"white_check_mark"}
-	} else {
-		msg["tags"], msg["priority"] = []string{"warning"}, 4 // high: it may need somebody
+// be a header, and headers have no room for "°C" or the names of files. A picture is the body
+// itself, and what belongs to it goes into the address.
+func ntfyRequest(c NotifyConfig, m Notice, picture []byte) (*http.Request, error) {
+	tag, priority := "white_check_mark", 3
+	if !m.OK {
+		tag, priority = "warning", 4 // high: it may need somebody
 	}
+	click := ""
 	if ip := getLocalIP(); ip != "" {
-		msg["click"] = "http://" + ip // a tap on the message opens the web page
+		click = "http://" + ip // a tap on the message opens the web page
 	}
-	b, err := json.Marshal(msg)
+	method, to, kind := http.MethodPost, c.Server+"/", "application/json"
+	body, err := json.Marshal(map[string]any{"topic": c.Topic, "title": m.Title, "message": m.Text, "tags": []string{tag}, "priority": priority, "click": click})
+	if picture != nil {
+		q := url.Values{"title": {m.Title}, "message": {m.Text}, "tags": {tag}, "priority": {strconv.Itoa(priority)}, "click": {click}, "filename": {"printer.jpg"}}
+		method, to, kind, body = http.MethodPut, c.Server+"/"+c.Topic+"?"+q.Encode(), "image/jpeg", picture
+	}
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequest(http.MethodPost, c.Server+"/", bytes.NewReader(b))
+	req, err := http.NewRequest(method, to, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", kind)
 	if c.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	}
@@ -433,7 +474,8 @@ func (n *Notifier) status() map[string]any {
 	defer n.mu.Unlock()
 	return map[string]any{
 		"enabled": n.cfg.Enabled, "server": n.cfg.Server, "topic": n.cfg.Topic, "has_token": n.cfg.Token != "",
-		"problems_only": n.cfg.ProblemsOnly, "first_layer": n.cfg.FirstLayer, "last_error": n.lastErr,
+		"problems_only": n.cfg.ProblemsOnly, "first_layer": n.cfg.FirstLayer, "picture": n.cfg.Picture,
+		"last_error": n.lastErr, "note": n.note,
 	}
 }
 
@@ -464,10 +506,15 @@ func (s *OpenS1Server) registerNotifyRoutes(mux *http.ServeMux) {
 			s.writeError(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
-		if _, err := s.notify.send(s.notify.config(), Notice{Title: "Test from Open S1", Text: "Messages from the printer arrive here.", OK: true}); err != nil {
+		c, m := s.notify.config(), Notice{Title: "Test from Open S1", Text: "Messages from the printer arrive here.", OK: true}
+		var picture []byte
+		if c.Picture && s.notify.camera != nil && c.complete() == nil {
+			picture, _ = s.notify.camera()
+		}
+		if _, err := s.notify.send(c, m, picture); err != nil {
 			s.writeError(w, http.StatusBadGateway, sentence(err.Error()))
 			return
 		}
-		s.writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		s.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "picture": picture != nil, "note": s.notify.status()["note"]})
 	})
 }

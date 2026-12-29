@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -87,7 +89,7 @@ func TestMessagesGoToThePhone(t *testing.T) {
 	f.mu.Lock()
 	good, bad := f.got[0], f.got[1]
 	f.mu.Unlock()
-	if good["topic"] != "printer" || good["message"] != "The nozzle has 220°C." || good["priority"] != nil {
+	if good["topic"] != "printer" || good["message"] != "The nozzle has 220°C." || toFloat(good["priority"]) != 3 {
 		t.Errorf("a good message: %v", good)
 	}
 	if toFloat(bad["priority"]) != 4 {
@@ -174,7 +176,7 @@ func TestMessagesStayOnTheOwnNetwork(t *testing.T) {
 	moved := httptest.NewServer(http.RedirectHandler(other.URL, http.StatusTemporaryRedirect))
 	defer moved.Close()
 	n := NewNotifier(t.TempDir())
-	if again, err := n.send(NotifyConfig{Server: moved.URL, Topic: "printer", Token: "tk_1"}, Notice{Title: "x"}); err == nil || again {
+	if again, err := n.send(NotifyConfig{Server: moved.URL, Topic: "printer", Token: "tk_1"}, Notice{Title: "x"}, nil); err == nil || again {
 		t.Errorf("a redirect: %v, again %v", err, again)
 	}
 	if other.tries != 0 {
@@ -386,5 +388,86 @@ func TestTheFirstLayerIsToldOnce(t *testing.T) {
 	}
 	if NewNotifier(filepath.Dir(srv.notify.path)).config().FirstLayer || !NewNotifier(t.TempDir()).config().FirstLayer {
 		t.Error("the switch is on at first, and off stays off after a restart")
+	}
+}
+
+// A picture comes with a message about a print. Whatever goes wrong with it, the words arrive.
+func TestAPictureComesWithAMessageAboutAPrint(t *testing.T) {
+	srv, _, ts := newTestServer(t, aceStatus(""))
+	n := srv.notify
+	var mu sync.Mutex
+	var log []string
+	refuse := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		body, _ := io.ReadAll(r.Body)
+		if r.Method == http.MethodPut {
+			q := r.URL.Query()
+			if refuse {
+				log = append(log, "refused")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"code":40014,"error":"invalid request: attachments not allowed"}`))
+				return
+			}
+			log = append(log, r.URL.Path+" "+q.Get("title")+" "+q.Get("message")+" "+string(body))
+		} else {
+			var m map[string]any
+			_ = json.Unmarshal(body, &m)
+			log = append(log, "text "+toString(m["title"]))
+		}
+		_, _ = w.Write([]byte(`{"id":"x"}`))
+	}))
+	defer server.Close()
+	expect := func(what, want string) {
+		t.Helper()
+		waitFor(t, "the queue", func() bool { return quiet(n) })
+		mu.Lock()
+		defer mu.Unlock()
+		if got := strings.Join(log, ", "); got != want {
+			t.Errorf("%s: %q, not %q", what, got, want)
+		}
+		log = nil
+	}
+	var broken error
+	taken := 0
+	n.camera = func() ([]byte, error) { taken++; return []byte("JPG"), broken }
+	about := Notice{Title: "Print finished", Text: "Größe 20°C & more is done.", OK: true, Print: true}
+
+	n.push(about)
+	expect("switched off", "")
+	notifyTo(t, n, server.URL, false)
+	n.push(Notice{Title: "Preheated", OK: true})
+	expect("not about a print", "text Preheated")
+	if taken != 0 {
+		t.Error("the camera was woken for nothing")
+	}
+	n.push(about)
+	expect("about a print", "/printer Print finished Größe 20°C & more is done. JPG")
+
+	refuse = true
+	n.push(about)
+	expect("a server without pictures", "refused, text Print finished")
+	if st := n.status(); st["last_error"] != "" || !strings.Contains(toString(st["note"]), "picture") {
+		t.Errorf("%v", st)
+	}
+	if code, m := post(t, ts.URL+"/opens1/notify/test", ""); code != http.StatusOK || m["note"] == "" {
+		t.Errorf("the test does not say it: %d %v", code, m)
+	}
+	expect("the test", "refused, text Test from Open S1")
+
+	broken = errors.New("no camera")
+	n.push(about)
+	expect("a camera that does not answer", "text Print finished")
+
+	off := false
+	taken = 0
+	if err := n.update(notifyPatch{Picture: &off}); err != nil {
+		t.Fatal(err)
+	}
+	n.push(about)
+	expect("pictures switched off", "text Print finished")
+	if taken != 0 {
+		t.Error("a picture was taken although they are switched off")
 	}
 }

@@ -122,7 +122,7 @@ print, a calibration is over. It uses [ntfy](https://ntfy.sh), a small program t
 that is always on. The printer sends to local addresses only and refuses the public server ntfy.sh.
 
 1. Start the server, for example with Docker:
-   `docker run -d --name ntfy --restart unless-stopped -p 2586:80 -e NTFY_BASE_URL=http://<server address>:2586 binwiederhier/ntfy serve`
+   `docker run -d --name ntfy --restart unless-stopped -p 2586:80 -e NTFY_BASE_URL=http://<server address>:2586 -e NTFY_ATTACHMENT_CACHE_DIR=/var/cache/ntfy binwiederhier/ntfy serve`
 2. In the ntfy app, subscribe to a topic such as `printer` and choose your own server, `http://<server address>:2586`.
 3. On the web page of the printer, open **System**, **Messages to your phone**, enter the same server and topic, tick
    **Send messages** and press **Save and send a test**.
@@ -130,6 +130,9 @@ that is always on. The printer sends to local addresses only and refuses the pub
 - **The first layer begins** comes when the part itself is started, after heating, cleaning and leveling, so that you can
   go and watch it. It has a switch of its own and also comes with **Only problems**. For a file whose 3D preview is not
   ready yet it may come a little early, at the purge line.
+- **Pictures:** messages about a print bring a picture from the camera. The server keeps it for three hours, and whoever
+  can read the topic can see it. ntfy takes pictures only with `NTFY_ATTACHMENT_CACHE_DIR` and `NTFY_BASE_URL` set, as
+  above. Without them the text arrives alone. Pictures can be switched off.
 - Enter the address as a number. Names that end in `.local` are not found by the printer.
 - Without further settings, everybody in your network can read and write the topics of an ntfy server. If you give it
   users, enter an access token that may write to the topic.

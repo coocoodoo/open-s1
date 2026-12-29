@@ -134,6 +134,7 @@ func main() {
 		startedAt:  time.Now(),
 		notify:     NewNotifier(*otaDir),
 	}
+	srv.notify.camera = func() ([]byte, error) { return cam.CaptureSnapshot(snapshotWait) }
 	srv.notices.onAdd = srv.notify.push
 	srv.ws = NewWSHub(srv)
 	srv.vision = NewVisionService(srv, *otaDir)

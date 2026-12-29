@@ -679,8 +679,9 @@ function showNotify(d) {
   el('notifyNoTokenRow').hidden = !d.has_token;
   el('notifyNoToken').checked = false;
   el('notifyFirstLayer').checked = !!d.first_layer;
+  el('notifyPicture').checked = !!d.picture;
   el('notifyWhat').value = d.problems_only ? 'problems' : 'all';
-  el('notifyNote').textContent = d.last_error ? 'The last message did not arrive. ' + d.last_error : '';
+  el('notifyNote').textContent = d.last_error ? 'The last message did not arrive. ' + d.last_error : d.note || '';
 }
 
 async function loadNotify() {
@@ -689,7 +690,7 @@ async function loadNotify() {
 
 async function saveNotify(test) {
   const el = id => document.getElementById(id);
-  const body = { enabled: el('notifyOn').checked, server: el('notifyServer').value, topic: el('notifyTopic').value, problems_only: el('notifyWhat').value === 'problems', first_layer: el('notifyFirstLayer').checked };
+  const body = { enabled: el('notifyOn').checked, server: el('notifyServer').value, topic: el('notifyTopic').value, problems_only: el('notifyWhat').value === 'problems', first_layer: el('notifyFirstLayer').checked, picture: el('notifyPicture').checked };
   const token = el('notifyToken').value.trim();
   if (token || el('notifyNoToken').checked) body.token = token;
   const r = await apiPost('/opens1/notify', body);
@@ -698,7 +699,7 @@ async function saveNotify(test) {
   if (!test) { toast(r.enabled ? 'Saved. Messages go to your phone' : 'Saved. No messages are sent'); return; }
   toast('Sending a test message');
   const t = await apiPost('/opens1/notify/test');
-  toast(t.error ? t.error.message : 'The server took the test message. It should be on your phone now');
+  toast(t.error ? t.error.message : t.note || 'The server took the test message' + (r.picture && !t.picture ? ', but the camera gave no picture' : '. It should be on your phone now'));
 }
 
 // Changes in the editor that are not saved yet stay when the tab is opened again (keepEdits).
