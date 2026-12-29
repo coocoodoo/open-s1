@@ -196,6 +196,30 @@ func TestTheLoopLooksForInterruptedPrintsAndKeepsTheHistory(t *testing.T) {
 	close(done)
 }
 
+// Seen on the printer on 2026-12-28: the flow test was in the history with "6 of 0 layers". The
+// engine had counted the layers as they came, but not how many the file has.
+func TestTheHistoryKnowsTheLayersOfAFileTheEngineDidNotCount(t *testing.T) {
+	srv, eng, _ := newPreviewServer(t, aceStatus("0-0", [2]string{"ready", "PLA"}))
+	srv.history = NewHistoryService(srv, t.TempDir())
+	writeGcode(t, eng, "pads.gcode", boxGcode(4))
+	for srv.preview.bakeNext(context.Background()) {
+	}
+	state := func(st, file string, layer float64) {
+		setPrintState(srv, eng, map[string]any{"state": st, "filename": file, "print_duration": 60.0, "total_duration": 90.0, "filament_used": 100.0}, map[string]any{"current_layer": layer, "total_layer": 0.0})
+		srv.history.tick()
+	}
+	state("printing", "pads.gcode", 1)
+	state("printing", "pads.gcode", 3)
+	if l := srv.history.list(); len(l) != 1 || l[0].Layer != 3 || l[0].Layers != 4 {
+		t.Fatalf("while it prints: %+v", l)
+	}
+	state("complete", "pads.gcode", 0)
+	srv.history.pictures.Wait()
+	if l := srv.history.list(); l[0].Status != "completed" || l[0].Layer != 4 || l[0].Layers != 4 {
+		t.Errorf("when it is done: %+v", l[0])
+	}
+}
+
 func TestHistoryRecordsHowPrintsEnd(t *testing.T) {
 	srv, eng, url := newPreviewServer(t, aceStatus("0-0", [2]string{"ready", "PLA"}))
 	dir := t.TempDir()
@@ -225,6 +249,11 @@ func TestHistoryRecordsHowPrintsEnd(t *testing.T) {
 		t.Fatalf("%+v", jobs)
 	}
 	// The daemon restarts during a print: the same entry goes on. After a power cut it does not.
+	// The pictures of the history that ends here are done first: on the printer the program that
+	// made them is gone by then. Here one of them saved the file in the moment the next history
+	// read it, which Windows answers with "access denied", and that history started empty: one
+	// run in forty failed.
+	srv.history.pictures.Wait()
 	srv.history = NewHistoryService(srv, dir)
 	state("printing", "part.gcode", 80)
 	if jobs = srv.history.list(); len(jobs) != 3 || jobs[0].Status != jobRunning || jobs[0].Printed != 80 {

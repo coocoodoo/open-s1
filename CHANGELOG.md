@@ -1,5 +1,98 @@
 # Changelog
 
+## 1.1.17 (2026-12-28)
+
+Found with the first print on 1.1.16.
+
+- **Measuring the bed under the part measures all that the print needs.** In the first print on 1.1.16 the printer
+  measured 9 points under the part in 55 seconds, as planned, but in a square of 100 mm, where the print also needs the
+  strip for the purge line at the back. Open S1 saw that the map did not reach, did not use it and measured the whole
+  bed, with a note. The cause was the area Open S1 named: 25 mm smaller on every side than needed, in the belief that
+  the printer's motion software adds that much around it. It adds nothing. It measures the named area as it stands, and
+  only an area smaller than 100 mm both ways is widened to that size. That is read from its program now, not guessed
+  from one trial, and Open S1 names the whole area. For a small part in the middle that is 12 to 15 points.
+
+## 1.1.16 (2026-12-28)
+
+- **The bed is measured only under the part.** Bed leveling before a print measured the whole bed: 49 points, almost
+  six minutes. A part in the middle of the plate needs about a dozen of them: under the part, under the purge line at
+  the back and where the printer sets its height. Tried on the printer: 9 points took 48 seconds, and agreed with the
+  map of the whole bed to 0.02 mm. This is the default now. The nozzle is cleaned on the plate first, as before.
+  - The printer's motion software takes an area only from the file of a running job. So Open S1 starts a small job of
+    its own that names the area, homes and waits, has the bed measured, and ends the job. The plan before a print
+    says "Bed leveling under the part" and how long it takes.
+  - The small map is kept next to the map of the whole bed, which stays as it is. The quick bed check works on the
+    small map too: the next print of a part in the same place touches a few points and keeps it. A part somewhere else
+    is measured anew.
+  - The whole bed is measured as before when the part needs most of it, when the print comes from the spool holder,
+    when filament is still in the toolhead (the motion software would cut it at the end of the small job; after a
+    print from the ACE the toolhead is empty), when "Level the bed" is started by hand, and whenever the motion
+    software does not do what is expected. The print start then says so and goes on.
+  - A print that is started without leveling runs on the map of the whole bed, not on the small one of the print
+    before.
+  - It can be switched off: "Measure the bed only under the part" on the web page, "Only under the part" under
+    Settings, Bed leveling on the touchscreen. The switch there that was called "Only under the part" is named for
+    what it does: "Level before each print", in manual mode.
+- The note "The last bed measurement covers another part of the plate" goes by the bed map the printer has in use,
+  not by what Open S1 had asked for.
+
+## 1.1.15 (2026-12-28)
+
+Found with the first print of two materials, PLA below PETG, on 1.1.14. It printed each at its own temperature and with
+its own flow value.
+
+- **Every error of the printer is said in plain words.** The motion software reports about seventy errors, as a number
+  and a few words of English, such as "filament hub unwind filament timeout" or "the leivQ2 button may be damaged".
+  Thirteen of them were explained so far. Now each one comes with what it means and what to do, on the touchscreen and
+  on the web page, and what the printer said stands behind it with its number.
+- **A print that stops says why in the same way.** The message "The print stopped" showed the line of the motion
+  software as it came, with "typ = WebRequestError" in front.
+- **No false "the printer kept its own flow value".** After a change of filament Open S1 sets the flow value of the new
+  filament and looks whether the printer took it. It looked ten seconds later. The printer was still busy loading the
+  filament and took the value two minutes later, so the note was wrong. Open S1 now looks after the printer has
+  answered.
+- **The quick bed check passes when the bed is the same.** It ran in three prints and failed in all three, by 0.03 to
+  0.04 mm, so the whole bed was measured anyway and the check only cost a minute. Measured on the printer since: two
+  touches at one spot differ by 0.002 mm, and two whole maps, half an hour apart with the plate taken off in between,
+  by 0.02 mm. The check compared every point with the one it began with, so that one point decided for all, and its
+  limit of 0.03 mm was closer than two fresh maps of the same bed are. It now compares every point with the middle of
+  all of them and allows 0.05 mm. A real change, like a crumb under the plate, is 0.1 mm and more, and ends the check
+  after a few points.
+- **The first layer follows the bed under the part.** A print set its first layer by one point of the bed map, the
+  one where the printer sets its height. In today's check that point was 0.017 mm off while the bed around it agreed
+  with the map, so the first layer was that much lower than it should be. The check now touches the plate at that
+  spot too, and a print that keeps the saved map goes by the 12 to 28 touches around its part. A part in a corner
+  gains the most, because the bed leans a little more or less from one hour to the next. The log shows every point
+  of each check.
+- The history shows how many layers a test print of Open S1 has. The flow test stood there with "6 of 0 layers".
+- The note about heaters that were switched off says "1 minute" where it said "1 minutes".
+
+## 1.1.14 (2026-12-28)
+
+Found with the first prints on 1.1.13 and the first file with two filaments from the real slicer.
+
+- **The printer preset for OrcaSlicer leaves the change of filament to the printer.** With the preset up to 1.1.13 a
+  print with several filaments pulled the filament 94 mm back before every change, out of the extruder, and pushed 90
+  mm in after it, 63 mm of that in about two seconds: four times what the nozzle can melt. OrcaSlicer does that for
+  printers that have nobody else to do it. Here the printer takes the filament out, loads the next one and flushes, so
+  the preset now switches all of it off, as the profile of Anycubic does. **If you imported the preset before, import
+  it again.**
+- **A file that takes the filament out by itself is not printed.** A print with several filaments that pulls the
+  filament more than 25 mm back in one move is refused, with a message that says how to slice it. This protects a
+  printer whose owner still has the old preset.
+- **Each filament of a file from OrcaSlicer keeps its own temperature.** OrcaSlicer lists the temperature of every
+  filament and then ends its settings with one more line for the first filament alone. That last line replaced the
+  list, so the fix of 1.1.13 did nothing for a real file: a PETG next to a PLA was still looked up, measured and saved
+  as a filament of 220 degrees. The tests of 1.1.13 used files without that line.
+- **Switching pressure advance off is not a value of the file's own.** A file that sets its own pressure advance is
+  printed with it, and none of its filaments is measured. A file that only switches it off, as OrcaSlicer does while it
+  rams the filament, counted as one of those.
+- **The first pictures of the camera are not used.** The camera rests until someone wants a picture. Its first picture
+  after a long rest was far too bright, and for two seconds its pictures are soft. A timelapse and the check of the
+  print take one picture at a time, so these were the only ones they got. Pictures are now held back for two seconds
+  after the camera wakes; a single picture from the web page takes that much longer.
+- **The install guide names the file of the current release.**
+
 ## 1.1.13 (2026-12-28)
 
 - **An update is all or nothing.** The files of an update were put in place one after the other, so an update that

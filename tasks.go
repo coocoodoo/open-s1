@@ -141,7 +141,7 @@ func (s *OpenS1Server) startLeveling(size int) error {
 
 // levelNow measures the bed outside of a print and switches the nozzle off again.
 func (s *OpenS1Server) levelNow(cmd string, save bool) error {
-	err := s.measureBed("Measuring the bed", cmd, s.residueTemp(0), 0, nil) // asked for by the user: the whole bed
+	err := s.measureBed("Measuring the bed", cmd, s.residueTemp(0), 0, nil, nil) // asked for by the user: the whole bed
 	end := "M104 S0"
 	if err == nil && save {
 		end += "\nSAVE_CONFIG"
@@ -494,7 +494,7 @@ func (s *OpenS1Server) printEnded(state, file, message string, seconds int) {
 		}
 		s.notices.add(Notice{Title: "Print finished", Text: fmt.Sprintf("%s is done after %s.", plainName(file), durText(seconds)), OK: true, Print: true})
 	case "error":
-		s.notices.add(Notice{Title: "The print stopped", Text: strings.TrimSpace(plainName(file) + " was not finished. " + sentence(message)), Print: true})
+		s.notices.add(Notice{Title: "The print stopped", Text: strings.TrimSpace(plainName(file) + " was not finished. " + sentence(explainEngineText(message))), Print: true})
 	}
 }
 

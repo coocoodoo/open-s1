@@ -5,6 +5,8 @@ import (
 	"hash/fnv"
 	"log"
 	"math"
+	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -23,12 +25,32 @@ import (
 // between. The reading is the height of the head itself, so it is the same with and without a map
 // in use.
 //
+// Measured there on 2026-12-28, in the engine's own log of every touch: two touches at one spot
+// differ by 0.002 mm, 0.007 at most. Two whole maps, half an hour apart with the plate taken off in
+// between, differed by up to 0.023 mm, most of it at one spot (X85 Y85) and as a slope from front
+// to back. With a limit of 0.03 mm against the first point alone the check failed in all three
+// prints it ran in, by 0.03 to 0.04 mm, and the whole bed was measured anyway. So every point is
+// now compared with the middle of all of them, and 0.05 mm is allowed: twice what two fresh maps
+// differ by, and far below what a crumb under the plate or another plate makes.
+//
+// The touches also say how far the plate under the part has moved against the homing point since
+// the map was measured: the bed leans a little more or less from one hour to the next, 0.02 mm was
+// seen. The first layer of the print takes that into account (see tickZTrim). For it the plate is
+// touched at the homing point too, when no point of the check lies there. What the homing of the
+// check itself is off by drops out, because every touch shares it; the print homes again anyway.
+//
+// Why this is worth it: mapFix goes by one point of the map, the one where the printer homes. In
+// the check of 2026-12-28 that point was 0.017 mm off, while the seven other points touched agreed
+// with the map to 0.001 mm in the middle. So the first layer was set 0.017 mm lower than the bed
+// asked for. With the touches around the part that one point no longer decides.
+//
 // The whole bed is measured as before when one point is further off than checkWorst, when the bed
 // has another temperature, when the saved map is not the one Open S1 measured itself, when the part
 // is not known, or when the user switched the check off.
 
 const (
-	checkWorst   = 0.03 // mm between two points, compared with the saved map
+	checkWorst   = 0.05 // mm that one point may differ from the middle of all, compared with the saved map
+	checkStop    = 0.10 // mm; a point this far off ends the check there
 	checkBedDiff = 7.0  // C; the outline of the bed changes with its temperature
 	checkLift    = 3.0  // mm; also the height between the points when the engine measures
 	checkMargin  = 10.0 // mm around the part, for its brim or skirt
@@ -36,9 +58,10 @@ const (
 
 // bedMapNote says which bed map Open S1 measured, and how warm the bed was.
 type bedMapNote struct {
-	Sum string  `json:"sum"`
-	Bed float64 `json:"bed"`
-	At  int64   `json:"at"`
+	Name string  `json:"name,omitempty"` // which of the engine's maps: the one of the whole bed when empty
+	Sum  string  `json:"sum"`
+	Bed  float64 `json:"bed"`
+	At   int64   `json:"at"`
 }
 
 type bedNode struct{ X, Y, Z float64 } // Z: its height in the saved map
@@ -54,12 +77,12 @@ func meshSum(pts [][]float64) string {
 	return fmt.Sprintf("%d:%x", len(pts), h.Sum64())
 }
 
-// savedMap is the bed map the engine keeps and loads when a print starts, whether it is in use now
-// or not.
-func savedMap(st map[string]any) (pts [][]float64, a meshArea, ok bool) {
+// savedMap is a bed map the engine keeps under a name, whether it is in use now or not: the one of
+// the whole bed (mapWhole, also for an empty name) or the one it measured under a part (mapArea).
+func savedMap(st map[string]any, name string) (pts [][]float64, a meshArea, ok bool) {
 	bm, _ := st["bed_mesh"].(map[string]any)
 	profs, _ := bm["profiles"].(map[string]any)
-	def, _ := profs["default"].(map[string]any)
+	def, _ := profs[nonEmpty(name, mapWhole)].(map[string]any)
 	raw, _ := def["points"].([]any)
 	for _, r := range raw {
 		cells, _ := r.([]any)
@@ -87,15 +110,22 @@ func bedNow(st map[string]any) float64 {
 	return toFloat(bed["temperature"])
 }
 
-// noteMap remembers a bed map that was measured to the end and came out right.
+// noteMap remembers a bed map that was measured to the end and came out right: the one in use.
 func (s *OpenS1Server) noteMap(st map[string]any) {
-	pts, _, ok := savedMap(st)
+	name := nonEmpty(mapNamed(st), mapWhole)
+	pts, _, ok := savedMap(st, name)
 	s.cal.update(func(d *calData) {
 		d.Map = nil
 		if ok {
 			d.Map = &bedMapNote{Sum: meshSum(pts), Bed: math.Round(bedNow(st)), At: time.Now().Unix()}
+			if name != mapWhole {
+				d.Map.Name = name
+			}
 		}
 	})
+	if ok {
+		s.prep.setMap(name)
+	}
 }
 
 // checkNodes lists the points of the saved map around the part and under the purge line. The one
@@ -197,7 +227,7 @@ func (s *OpenS1Server) bedCheckNodes(fp PrintFootprint, bed float64) (nodes []be
 		return nil, "no bed map of Open S1 is saved yet"
 	}
 	st := s.klipper.GetStatusSnapshot()
-	pts, a, ok := savedMap(st)
+	pts, a, ok := savedMap(st, note.Name)
 	if !ok || meshSum(pts) != note.Sum {
 		return nil, "the saved bed map is not the one that was measured last"
 	}
@@ -208,9 +238,23 @@ func (s *OpenS1Server) bedCheckNodes(fp PrintFootprint, bed float64) (nodes []be
 		return nil, fmt.Sprintf("the saved bed map was measured at %.0f°C, and now the bed has %.0f°C", note.Bed, bed)
 	}
 	if nodes = checkNodes(pts, a, fp); len(nodes) == 0 {
+		if fp.HasBounds && note.Name != "" {
+			return nil, "the bed map of the last print does not reach this part"
+		}
 		return nil, "it is not known where the part lies on the saved bed map"
 	}
 	return nodes, ""
+}
+
+// checkedMap is the name of the engine's map that bedCheckNodes goes by.
+func (s *OpenS1Server) checkedMap() string {
+	name := mapWhole
+	s.cal.read(func(d *calData) {
+		if d.Map != nil && d.Map.Name != "" {
+			name = d.Map.Name
+		}
+	})
+	return name
 }
 
 // keepBedMap touches the plate around the part. kept means that the saved map still fits and is in
@@ -229,7 +273,7 @@ func (s *OpenS1Server) keepBedMap(fp PrintFootprint, bed float64) (kept bool, er
 	nodes, why := s.bedCheckNodes(fp, bed)
 	if len(nodes) == 0 {
 		if why != "" {
-			log.Printf("[calibrate] the whole bed is measured: %s", why)
+			log.Printf("[calibrate] the bed is measured: %s", why)
 		}
 		return false, nil
 	}
@@ -237,7 +281,7 @@ func (s *OpenS1Server) keepBedMap(fp PrintFootprint, bed float64) (kept bool, er
 		return false, err
 	}
 	engine := func(what string, err error) (bool, error) {
-		log.Printf("[calibrate] the whole bed is measured: %s: %v", what, err)
+		log.Printf("[calibrate] the bed is measured: %s: %v", what, err)
 		return false, nil
 	}
 	// The head was homed for cleaning. Only the height has to be set again, with the clean nozzle.
@@ -256,34 +300,144 @@ func (s *OpenS1Server) keepBedMap(fp PrintFootprint, bed float64) (kept bool, er
 			kept, err = false, fmt.Errorf("the nozzle could not be lifted from the plate: %s", ExplainEngineError(lerr))
 		}
 	}()
-	ref, worst := 0.0, 0.0
-	for i, n := range nodes {
-		if err := s.prep.calStage(fmt.Sprintf("Checking the bed map, point %d of %d", i+1, len(nodes))); err != nil {
-			return false, err
-		}
+	// touch says how much higher the plate is at n than the saved map has it. Zero comes from
+	// homing a moment ago, so all touches share what the map and that homing are off by.
+	touch := func(n bedNode) (float64, error) {
 		if err := s.klipper.RunGcode(fmt.Sprintf("%s\nG1 X%.1f Y%.1f F18000\nPROBE SAMPLES=1", lift, n.X, n.Y)); err != nil {
-			return engine("touching the plate", err)
+			return 0, err
 		}
 		// A reading that is not from this touch must never pass for one: the head has to be at the
 		// point, and down on the plate.
 		x, y, z, ok := headAt(s.poll())
 		if !ok || math.Abs(x-n.X) > 1 || math.Abs(y-n.Y) > 1 || z > checkLift-1 {
-			return engine("touching the plate", fmt.Errorf("no height was reported for X%.0f Y%.0f", n.X, n.Y))
+			return 0, fmt.Errorf("no height was reported for X%.0f Y%.0f", n.X, n.Y)
 		}
-		if i == 0 {
-			ref = z - n.Z
-			continue
+		return z - n.Z, nil
+	}
+	offs := make([]float64, 0, len(nodes))
+	changed := func(d float64, where string) (bool, error) {
+		log.Printf("[calibrate] the saved bed map is %+.3f mm off %s; each point against the map, in 0.001 mm: %s", d, where, thousandths(offs))
+		s.prep.note(fmt.Sprintf("The bed has changed by %.2f mm since it was measured, so it is measured again", math.Abs(d)))
+		return false, nil
+	}
+	at := func(n bedNode) string { return fmt.Sprintf("at X%.0f Y%.0f", n.X, n.Y) }
+
+	// The height of a print comes from the homing point. The plate is touched there as well, to
+	// tell how far the part's area has moved against it.
+	name := s.checkedMap()
+	ref, hasHome, homeOff := bedNode{X: homeX, Y: homeY}, false, 0.0
+	if pts, a, ok := savedMap(s.klipper.GetStatusSnapshot(), name); ok {
+		ref.Z, hasHome = heightIn(pts, a, homeX, homeY)
+	}
+	first := math.Hypot(nodes[0].X-homeX, nodes[0].Y-homeY) < 1 // the check begins there anyway
+	if hasHome && !first {
+		off, terr := touch(ref)
+		if terr != nil {
+			return engine("touching the plate", terr)
 		}
-		d := z - n.Z - ref
-		if worst = math.Max(worst, math.Abs(d)); math.Abs(d) > checkWorst {
-			log.Printf("[calibrate] the saved bed map is %+.3f mm off at X%.0f Y%.0f", d, n.X, n.Y)
-			s.prep.note(fmt.Sprintf("The bed has changed by %.2f mm since it was measured, so it is measured again", math.Abs(d)))
-			return false, nil
+		homeOff = off
+	}
+	for i, n := range nodes {
+		if err := s.prep.calStage(fmt.Sprintf("Checking the bed map, point %d of %d", i+1, len(nodes))); err != nil {
+			return false, err
+		}
+		off, terr := touch(n)
+		if terr != nil {
+			return engine("touching the plate", terr)
+		}
+		if i == 0 && first {
+			homeOff = off
+		}
+		offs = append(offs, off)
+		// Something big, such as a crumb under the plate: the other points need not be touched.
+		if len(offs) >= 4 {
+			if d, k := farthest(offs); math.Abs(d) > checkStop {
+				return changed(d, at(nodes[k]))
+			}
 		}
 	}
-	if err := s.klipper.RunGcode(lift + "\nBED_MESH_PROFILE LOAD=default"); err != nil {
+	mid := middle(offs)
+	d, k := farthest(offs)
+	if math.Abs(d) > checkWorst {
+		return changed(d, at(nodes[k]))
+	}
+	if math.Abs(mid) > fixWorst {
+		log.Printf("[calibrate] the bed is measured: the plate is %+.2f mm from where the saved map has it", mid)
+		return false, nil
+	}
+	// rise is how far the plate under the part has come up against the homing point.
+	rise := 0.0
+	if hasHome {
+		rise = mid - homeOff
+	}
+	if math.Abs(rise) > checkWorst {
+		return changed(rise, "under the part, against the homing point")
+	}
+	if err := s.klipper.RunGcode(lift + "\nBED_MESH_PROFILE LOAD=" + name); err != nil {
 		return engine("loading the saved bed map", err)
 	}
-	s.prep.note(fmt.Sprintf("Bed map checked at %d points: it still fits, to %.2f mm", len(nodes), worst))
+	s.prep.setMap(name)
+	log.Printf("[calibrate] bed check: the plate under the part is %+.3f mm higher against the homing point than in the saved map; each point against the map, in 0.001 mm: %s", rise, thousandths(offs))
+	if hasHome {
+		s.prep.setShift(rise)
+	}
+	s.prep.note(fmt.Sprintf("Bed map checked at %d points: it still fits, to %.2f mm", len(nodes), math.Max(math.Abs(d), math.Abs(rise))))
 	return true, nil
 }
+
+// middle is the value in the middle of vals: half of them are lower. One point that is off, or the
+// one the check happens to begin with, does not move it.
+func middle(vals []float64) float64 {
+	if len(vals) == 0 {
+		return 0
+	}
+	s := append([]float64(nil), vals...)
+	sort.Float64s(s)
+	if n := len(s); n%2 == 0 {
+		return (s[n/2-1] + s[n/2]) / 2
+	}
+	return s[len(s)/2]
+}
+
+// farthest is how far the point that differs most is from the middle of all, and which one it is.
+func farthest(vals []float64) (d float64, k int) {
+	mid := middle(vals)
+	for i, v := range vals {
+		if math.Abs(v-mid) > math.Abs(d) {
+			d, k = v-mid, i
+		}
+	}
+	return d, k
+}
+
+func thousandths(vals []float64) string {
+	parts := make([]string, len(vals))
+	for i, v := range vals {
+		parts[i] = fmt.Sprintf("%+.0f", v*1000)
+	}
+	return strings.Join(parts, " ")
+}
+
+// shiftAge is how long a check stays good for the first layer of its print.
+const shiftAge = time.Hour
+
+// setShift remembers how far the plate under the part has come up against the homing point since
+// the saved map was measured, for the print being prepared.
+func (p *printPrep) setShift(mm float64) {
+	p.mu.Lock()
+	p.shift, p.shiftFile, p.shiftAt = math.Round(mm*1000)/1000, baseName(p.file), time.Now()
+	p.mu.Unlock()
+}
+
+// takeShift hands it to the print it was found for, once.
+func (p *printPrep) takeShift(file string) (mm float64, ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.shiftFile == "" || p.shiftFile != baseName(file) || time.Since(p.shiftAt) > shiftAge {
+		return 0, false
+	}
+	mm, p.shiftFile = p.shift, ""
+	return mm, true
+}
+
+func baseName(file string) string { return path.Base(filepath.ToSlash(file)) }

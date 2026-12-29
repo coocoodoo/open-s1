@@ -183,6 +183,7 @@
                 <label class="toggle-lbl"><input type="checkbox" id="optAutoStepLevel" onchange="saveAutoOptions()" /> Bed leveling</label>
                 <label class="toggle-lbl"><input type="checkbox" id="optCleanNozzle" onchange="saveAutoOptions()" /> Clean the nozzle before leveling</label>
                 <label class="toggle-lbl" title="If the bed was measured at this temperature before, only the points around the part are touched. Everything is measured again when one of them has changed."><input type="checkbox" id="optQuickBed" onchange="saveAutoOptions()" /> Quick bed check when the saved map still fits</label>
+                <label class="toggle-lbl" title="When the bed has to be measured, only the part of it that this print uses is touched: under the part, under the line at the back and where the printer homes. That takes one to two minutes instead of six. Works with filament from the ACE Pro."><input type="checkbox" id="optAreaLevel" onchange="saveAutoOptions()" /> Measure the bed only under the part</label>
                 <label class="toggle-lbl"><input type="checkbox" id="optAutoStepFlow" onchange="saveAutoOptions()" /> Flow of a new filament</label>
                 <label class="toggle-lbl"><input type="checkbox" id="optAutoStepVib" onchange="saveAutoOptions()" /> Vibration when due</label>
               </div>

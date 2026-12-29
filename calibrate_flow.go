@@ -235,10 +235,10 @@ type jobCal struct {
 	started bool
 	looked  bool // for a print from before a restart
 	spools  map[int]jobSpool
-	keepK   bool    // the file or the engine sets pressure advance itself
-	slot    int     // whose values are set; noSlot before the first layer
-	wantK   float64 // to check that the engine took it
-	checkAt time.Time
+	keepK   bool      // the file or the engine sets pressure advance itself
+	slot    int       // whose values are set; noSlot before the first layer
+	wantK   float64   // to check that the engine took it
+	checkAt time.Time // when to look; zero while the engine has not got to the command yet
 }
 
 func defaultK(nozzle float64) float64 {
@@ -332,7 +332,7 @@ func (s *OpenS1Server) tickCalibration() {
 	slot := s.currentSlot(st)
 	sp, known := j.spools[slot]
 	live := s.livePressure()
-	if j.wantK > 0 && time.Now().After(j.checkAt) {
+	if j.wantK > 0 && !j.checkAt.IsZero() && time.Now().After(j.checkAt) {
 		if math.Abs(live-j.wantK) > 0.002 {
 			s.prep.note(fmt.Sprintf("The printer kept its own flow value, %.3f instead of %.3f", live, j.wantK))
 		}
@@ -352,7 +352,7 @@ func (s *OpenS1Server) tickCalibration() {
 	var cmd []string
 	if f, ok := s.cal.filament(sp.key()); ok && f.K > 0 && !j.keepK && math.Abs(live-f.K) > 0.0003 {
 		cmd = append(cmd, fmt.Sprintf("M900 K%.5f", f.K))
-		j.wantK, j.checkAt = f.K, time.Now().Add(10*prepPollInterval)
+		j.wantK, j.checkAt = f.K, time.Time{}
 	}
 	gm, _ := st["gcode_move"].(map[string]any)
 	if want := s.flowPercent(sp); math.Abs(toFloat(gm["extrude_factor"])*100-want) > 0.2 {
@@ -362,9 +362,22 @@ func (s *OpenS1Server) tickCalibration() {
 		return
 	}
 	log.Printf("[calibrate] slot %d: %s", slot+1, strings.Join(cmd, " "))
+	want := j.wantK
 	go func() { // in the background: the engine answers only when it gets to it
-		if err := s.klipper.RunGcode(strings.Join(cmd, "\n")); err != nil {
+		err := s.klipper.RunGcode(strings.Join(cmd, "\n"))
+		if err != nil {
 			log.Printf("[calibrate] %v", err)
 		}
+		// In the middle of a filament change the engine gets to it minutes later. Looking before
+		// that said "the printer kept its own flow value" about a value it had not been given yet.
+		j.mu.Lock()
+		if j.wantK == want && want > 0 {
+			if err != nil {
+				j.wantK = 0
+			} else {
+				j.checkAt = time.Now().Add(3 * prepPollInterval)
+			}
+		}
+		j.mu.Unlock()
 	}()
 }

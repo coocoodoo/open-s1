@@ -3,8 +3,10 @@ package main
 import (
 	"encoding/json"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // tilted is a bed like the user's: higher at the front left, 0 where the printer homes.
@@ -153,33 +155,33 @@ func TestASavedBedMapIsCheckedInsteadOfMeasured(t *testing.T) {
 		}
 	}
 
-	// Something lies under the plate now, 0.05 mm high, at one of the points: the check stops
-	// there and the whole bed is measured.
+	// Something lies under the plate now, 0.08 mm high, at one of the points: every point is
+	// touched, and then the whole bed is measured.
 	eng.mu.Lock()
 	eng.bed = func(x, y float64) float64 {
 		if x == 165 && y == 125 {
-			return tilted(x, y) + 0.05
+			return tilted(x, y) + 0.08
 		}
 		return tilted(x, y)
 	}
 	eng.mu.Unlock()
 	s = startAndWait(t, srv, eng, "a.gcode")
-	if n := touches(s); n < 2 || n >= 12 || strings.Count(s, "BED_MESH_CALIBRATE") != 1 || strings.Contains(s, "BED_MESH_PROFILE LOAD") {
+	if n := touches(s); n != 12 || strings.Count(s, "BED_MESH_CALIBRATE") != 1 || strings.Contains(s, "BED_MESH_PROFILE LOAD") {
 		t.Errorf("a changed bed: %d touches\n%s", n, s)
 	}
 	inOrder(t, s, "F18000\nPROBE SAMPLES=1", "G90\nG1 Z3 F900", "G28\nBED_MESH_CALIBRATE", "SDCARD_PRINT_FILE")
-	if !strings.Contains(notes(srv), "The bed has changed by 0.05 mm") {
+	if !strings.Contains(notes(srv), "The bed has changed by 0.08 mm") {
 		t.Error(notes(srv))
 	}
 	changed, _ := mapNote(srv)
 	if changed.Sum == first.Sum {
 		t.Error("the new map is not remembered")
 	}
-	// 0.02 mm is within what a touch can tell.
+	// 0.02 mm more is what two fresh maps of the same bed differ by.
 	eng.mu.Lock()
 	eng.bed = func(x, y float64) float64 {
 		if x == 165 && y == 125 {
-			return tilted(x, y) + 0.07
+			return tilted(x, y) + 0.10
 		}
 		return tilted(x, y)
 	}
@@ -252,6 +254,205 @@ func TestOnlyTheShapeOfTheBedIsCompared(t *testing.T) {
 	}
 	if s := startAndWait(t, srv, eng, "a.gcode"); touches(s) != 12 || strings.Contains(s, "BED_MESH_CALIBRATE") {
 		t.Errorf("a map that is 0.06 mm off everywhere:\n%s", s)
+	}
+}
+
+// Something that changes the bed a lot, like a crumb under the plate, shows at the first points. The
+// rest of them need not be touched.
+func TestABigChangeEndsTheCheckAtOnce(t *testing.T) {
+	old := strokePause
+	strokePause = 0
+	defer func() { strokePause = old }()
+	srv, eng := bedServer(t)
+	startAndWait(t, srv, eng, "a.gcode")
+	eng.mu.Lock()
+	eng.bed = func(x, y float64) float64 {
+		if x == 165 && y == 125 {
+			return tilted(x, y) + 0.3
+		}
+		return tilted(x, y)
+	}
+	eng.mu.Unlock()
+	s := startAndWait(t, srv, eng, "a.gcode")
+	if n := touches(s); n < 4 || n >= 12 || strings.Count(s, "BED_MESH_CALIBRATE") != 1 || strings.Contains(s, "BED_MESH_PROFILE LOAD") {
+		t.Errorf("%d touches, want a few and then the whole bed:\n%s", n, s)
+	}
+	if !strings.Contains(notes(srv), "The bed has changed by 0.30 mm") {
+		t.Error(notes(srv))
+	}
+}
+
+// Seen on the printer on 2026-12-28, in all three prints the check ran in: the bed had not changed
+// by more than 0.02 mm, but the check compared every point with the one it began with, and one
+// nervous spot (X85 Y85) or the slope of half an hour made it 0.03 to 0.04 mm. Every point is
+// compared with the middle of all now, so the point the check begins with counts as one of twelve.
+func TestThePointTheCheckBeginsWithIsOnlyOneOfThem(t *testing.T) {
+	old := strokePause
+	strokePause = 0
+	defer func() { strokePause = old }()
+	srv, eng := bedServer(t)
+	startAndWait(t, srv, eng, "a.gcode")
+	eng.mu.Lock()
+	eng.bed = func(x, y float64) float64 {
+		if x == 125 && y == 125 { // the first one to be touched
+			return tilted(x, y) + 0.04
+		}
+		return tilted(x, y) + (y-125)*0.0001 // and a slope of 0.008 mm from the front to the back of the part
+	}
+	eng.mu.Unlock()
+	s := startAndWait(t, srv, eng, "a.gcode")
+	if n := touches(s); n != 12 || strings.Contains(s, "BED_MESH_CALIBRATE") {
+		t.Errorf("%d touches, and measured again although the bed is the same to 0.04 mm:\n%s", n, s)
+	}
+	if !strings.Contains(notes(srv), "Bed map checked at 12 points: it still fits, to 0.04 mm") {
+		t.Error(notes(srv))
+	}
+	for vals, want := range map[string]float64{"": 0, "3": 3, "1 9": 5, "5 1 9": 5, "0 0 0 40": 0, "-37 0 0 0 0 12": 0} {
+		var v []float64
+		for _, f := range strings.Fields(vals) {
+			x, _ := strconv.ParseFloat(f, 64)
+			v = append(v, x)
+		}
+		if got := middle(v); got != want {
+			t.Errorf("the middle of %q is %v, want %v", vals, got, want)
+		}
+	}
+	if d, k := farthest([]float64{0.01, -0.03, 0.02, 0.01}); math.Abs(d+0.04) > 1e-9 || k != 1 {
+		t.Errorf("the farthest is %v at %d", d, k)
+	}
+}
+
+// The touches of the check also tell how far the plate under the part has moved against the homing
+// point since the map was measured. The first layer takes that into account, on top of what the map
+// itself was off by.
+func TestTheFirstLayerFollowsTheBedUnderThePart(t *testing.T) {
+	old := strokePause
+	strokePause = 0
+	defer func() { strokePause = old }()
+	srv, eng := bedServer(t)
+	writeGcode(t, eng, "b.gcode", plaFile)
+	writeGcode(t, eng, "corner.gcode", strings.NewReplacer("X100 Y100", "X30 Y30", "X140 Y140", "X60 Y60").Replace(plaFile))
+	eng.mu.Lock()
+	eng.maps = []float64{0.06} // the map came out 0.06 mm too high everywhere
+	eng.mu.Unlock()
+	startAndWait(t, srv, eng, "a.gcode")
+	trimmed := func(file string) string {
+		t.Helper()
+		srv.tickZTrim() // the printer is idle: the last print is over
+		eng.mu.Lock()
+		eng.scripts = nil
+		eng.mu.Unlock()
+		setPrintState(srv, eng, map[string]any{"state": "printing", "filename": file, "filament_used": 5.0}, map[string]any{"current_layer": 1.0, "file_position": 1e9})
+		srv.tickZTrim()
+		srv.tickZTrim()
+		out := strings.Join(eng.scriptsWith("MOVE=1"), " | ")
+		setPrintState(srv, eng, map[string]any{"state": "standby", "filename": "", "filament_used": 0.0}, map[string]any{"current_layer": 0.0, "file_position": 0.0})
+		return out
+	}
+	bedIs := func(bed func(x, y float64) float64) {
+		eng.mu.Lock()
+		eng.bed = bed
+		eng.mu.Unlock()
+	}
+	// Measured in full before this print: what the map is off by at the homing point is all there is.
+	if got := trimmed("a.gcode"); got != "SET_GCODE_OFFSET Z_ADJUST=-0.060 MOVE=1" {
+		t.Fatalf("after a full measurement: %q", got)
+	}
+
+	// The next print keeps the map. The check homes on 0.03 mm of plastic, so every touch of it
+	// reads 0.03 mm low. That says nothing about the bed, and the print homes again by itself.
+	eng.mu.Lock()
+	eng.onScript = func(script string) {
+		if strings.HasPrefix(script, "G28 Z") {
+			eng.blob = 0.03
+		}
+	}
+	eng.mu.Unlock()
+	s := startAndWait(t, srv, eng, "a.gcode")
+	eng.mu.Lock()
+	eng.onScript = nil
+	eng.mu.Unlock()
+	if touches(s) != 12 || strings.Contains(s, "BED_MESH_CALIBRATE") {
+		t.Fatalf("the map was not kept:\n%s", s)
+	}
+	if got := trimmed("a.gcode"); got != "SET_GCODE_OFFSET Z_ADJUST=-0.060 MOVE=1" {
+		t.Errorf("a check that homed on plastic: %q", got)
+	}
+
+	// The bed leans a little more now: around the part it is 0.02 mm higher against the homing point.
+	bedIs(func(x, y float64) float64 {
+		if x == homeX && y == homeY {
+			return tilted(x, y)
+		}
+		return tilted(x, y) + 0.02
+	})
+	if s = startAndWait(t, srv, eng, "a.gcode"); touches(s) != 12 || strings.Contains(s, "BED_MESH_CALIBRATE") {
+		t.Fatalf("the map was not kept:\n%s", s)
+	}
+	// Another file that starts without Open S1 does not get what was found for this one.
+	if got := trimmed("b.gcode"); got != "SET_GCODE_OFFSET Z_ADJUST=-0.060 MOVE=1" {
+		t.Errorf("another file: %q", got)
+	}
+	if got := trimmed("a.gcode"); got != "SET_GCODE_OFFSET Z_ADJUST=-0.040 MOVE=1" {
+		t.Errorf("the print the check was for: %q", got)
+	}
+	// It is used once.
+	if got := trimmed("a.gcode"); got != "SET_GCODE_OFFSET Z_ADJUST=-0.060 MOVE=1" {
+		t.Errorf("the same file again, without a check: %q", got)
+	}
+
+	// A part in a corner: no point of the check lies at the homing point, so the plate is touched
+	// there first. The corner came up by 0.03 mm.
+	bedIs(func(x, y float64) float64 {
+		if x < 100 && y < 100 {
+			return tilted(x, y) + 0.03
+		}
+		return tilted(x, y)
+	})
+	s = startAndWait(t, srv, eng, "corner.gcode")
+	if n := touches(s); n != 13 || strings.Contains(s, "BED_MESH_CALIBRATE") {
+		t.Fatalf("%d touches, want 12 and one at the homing point:\n%s", n, s)
+	}
+	if got := eng.scriptsWith("F18000\nPROBE SAMPLES=1"); len(got) == 0 || !strings.Contains(got[0], "G1 X125.0 Y125.0 F18000") {
+		t.Errorf("the first touch is not at the homing point: %q", got)
+	}
+	if got := trimmed("corner.gcode"); got != "SET_GCODE_OFFSET Z_ADJUST=-0.030 MOVE=1" {
+		t.Errorf("a part in the corner: %q", got)
+	}
+	// The whole corner 0.07 mm higher: every point agrees with the others, but that is more than a
+	// bed leans by itself. It is measured again.
+	bedIs(func(x, y float64) float64 {
+		if x == homeX && y == homeY {
+			return tilted(x, y)
+		}
+		return tilted(x, y) + 0.07
+	})
+	s = startAndWait(t, srv, eng, "corner.gcode")
+	if n := touches(s); n != 13 || strings.Count(s, "BED_MESH_CALIBRATE") != 1 || !strings.Contains(notes(srv), "The bed has changed by 0.07 mm") {
+		t.Errorf("%d touches:\n%s\n%s", n, notes(srv), s)
+	}
+	// After a full measurement there is nothing to add.
+	if _, ok := srv.prep.takeShift("corner.gcode"); ok {
+		t.Error("a check that failed still counts")
+	}
+
+	// What a check found does not outlive an hour, nor the next preparation.
+	srv.prep.setShift(0.05)
+	srv.prep.mu.Lock()
+	srv.prep.shiftFile, srv.prep.shiftAt = "a.gcode", time.Now().Add(-2*time.Hour)
+	srv.prep.mu.Unlock()
+	if _, ok := srv.prep.takeShift("a.gcode"); ok {
+		t.Error("a check from two hours ago still counts")
+	}
+	srv.prep.mu.Lock()
+	srv.prep.shiftFile, srv.prep.shiftAt = "a.gcode", time.Now()
+	srv.prep.mu.Unlock()
+	if !srv.prep.begin("a.gcode") {
+		t.Fatal("busy")
+	}
+	srv.prep.finish(nil)
+	if _, ok := srv.prep.takeShift("a.gcode"); ok {
+		t.Error("the check of an earlier preparation still counts")
 	}
 }
 

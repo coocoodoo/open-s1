@@ -280,14 +280,37 @@ func (s *OpenS1Server) tickZTrim() {
 	s.trim.mu.Unlock()
 
 	if due {
-		saved, fix := s.settings.Get().FirstLayerTrim, mapFix(st)
-		if trim := saved + fix; math.Abs(trim) >= 0.001 {
-			log.Printf("[ztrim] first layer height %+.3f mm: %+.3f saved, %+.3f for the bed map", trim, saved, fix)
+		file := toString(ps["filename"])
+		saved, fix, why := s.settings.Get().FirstLayerTrim, mapFix(st), ""
+		// The engine starts a print with the bed map it loaded last, and that is the one that was
+		// measured or checked for this print, see mapForPrint. Should it be on another one, or on
+		// none, after all: the right one goes in now, before the first layer.
+		var cmds []string
+		if want := s.prep.mapFor(file); want != "" && (mapNamed(st) != want || !mapLoaded(st)) {
+			if pts, a, ok := savedMap(st, want); ok {
+				log.Printf("[ztrim] the engine is on the bed map %q, not on %q that was prepared for this print: loading it", mapNamed(st), want)
+				cmds = append(cmds, "BED_MESH_PROFILE LOAD="+want)
+				fix = fixFor(heightIn(pts, a, homeX, homeY))
+			}
+		}
+		// A saved map that was checked before this print: the touches told how far the plate under
+		// the part has moved against the homing point since the map was measured.
+		rise, checked := s.prep.takeShift(file)
+		if checked {
+			why = fmt.Sprintf(", %+.3f for the bed under the part", rise)
+		}
+		if trim := saved + fix + rise; math.Abs(trim) >= 0.001 {
+			log.Printf("[ztrim] first layer height %+.3f mm: %+.3f saved, %+.3f for the bed map%s", trim, saved, fix, why)
+			cmds = append(cmds, fmt.Sprintf("SET_GCODE_OFFSET Z_ADJUST=%.3f MOVE=1", trim))
+		}
+		if len(cmds) > 0 {
 			// Not in this loop: it also runs the clock, the messages and the history, and an
 			// engine that answers late would hold all of that up.
 			inBackground(func() {
-				if err := s.klipper.RunGcode(fmt.Sprintf("SET_GCODE_OFFSET Z_ADJUST=%.3f MOVE=1", trim)); err != nil {
-					log.Printf("[ztrim] %v", err)
+				for _, cmd := range cmds {
+					if err := s.klipper.RunGcode(cmd); err != nil {
+						log.Printf("[ztrim] %v", err)
+					}
 				}
 			})
 		}

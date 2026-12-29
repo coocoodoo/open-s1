@@ -187,12 +187,15 @@ func (s *OpenS1Server) calibrationPlan(a *GcodeAnalysis, fp PrintFootprint, spoo
 			return
 		}
 		// Seen on the printer: 6 seconds for each point, and it measures the whole grid even when it
-		// is asked for a smaller area.
-		minutes := 1 + cfg.MeshGridSize*cfg.MeshGridSize/10
+		// is asked for a smaller area in the command. It takes an area from a job of its own.
+		title, minutes := "Bed leveling", 1+cfg.MeshGridSize*cfg.MeshGridSize/10
+		if n, _ := s.areaPlan(bedArea{areaFor(fp), printSlot(spools)}); n > 0 {
+			title, minutes = "Bed leveling under the part", 1+n/10
+		}
 		if cfg.CleanNozzle {
 			minutes += 2
 		}
-		add("level", "Bed leveling", why, minutes)
+		add("level", title, why, minutes)
 	}
 	if mode == calManual { // what the user switched on, before every print
 		if cfg.PrintVibrationCal {
@@ -320,14 +323,16 @@ func (s *OpenS1Server) calibrateBeforePrint(steps []calStep, a *GcodeAnalysis, s
 		}
 	}
 	if level {
-		return s.levelForPrint(a, area, fp)
+		return s.levelForPrint(a, area, fp, printSlot(spools))
 	}
 	return nil
 }
 
-func (s *OpenS1Server) levelForPrint(a *GcodeAnalysis, area meshArea, fp PrintFootprint) error {
+// levelForPrint checks the saved bed map or measures the bed, under the part where that can be done.
+// slot is the ACE slot the print begins with.
+func (s *OpenS1Server) levelForPrint(a *GcodeAnalysis, area meshArea, fp PrintFootprint, slot int) error {
 	cmd, _ := meshPlan(area, s.settings.Get().MeshGridSize)
-	return s.measureBed("Leveling the bed", cmd, s.residueTemp(a.NozzleTemp), a.BedTemp, &fp)
+	return s.measureBed("Leveling the bed", cmd, s.residueTemp(a.NozzleTemp), a.BedTemp, &fp, &bedArea{area, slot})
 }
 
 var reMeshArea = regexp.MustCompile(`MESH_MIN=([\d.]+),([\d.]+) MESH_MAX=([\d.]+),([\d.]+)`)

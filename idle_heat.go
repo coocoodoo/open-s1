@@ -39,14 +39,17 @@ func (s *OpenS1Server) tickIdleHeat(now time.Time) {
 		return
 	}
 	h.since = time.Time{}
-	minutes := int(limit / time.Minute)
-	log.Printf("[heat] nozzle %.0f and bed %.0f were on for %d minutes without a job: switched off", nozzle, plate, minutes)
+	long := fmt.Sprintf("%d minutes", int(limit/time.Minute))
+	if limit/time.Minute == 1 {
+		long = "1 minute"
+	}
+	log.Printf("[heat] nozzle %.0f and bed %.0f were on for %s without a job: switched off", nozzle, plate, long)
 	inBackground(func() {
 		if err := s.klipper.RunGcode("M104 S0\nM140 S0"); err != nil {
 			log.Printf("[heat] could not switch the heaters off: %v", err)
 			return
 		}
 		s.notices.add(Notice{Title: "Heaters switched off", OK: true,
-			Text: fmt.Sprintf("They were on for %d minutes without a print, so the printer switched them off. The time can be changed on the touchscreen under Control, Preheat.", minutes)})
+			Text: fmt.Sprintf("They were on for %s without a print, so the printer switched them off. The time can be changed on the touchscreen under Control, Preheat.", long)})
 	})
 }

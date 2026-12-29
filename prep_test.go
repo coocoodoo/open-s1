@@ -53,6 +53,7 @@ type fakeEngine struct {
 	assisted []bool              // for each flow measurement: did the ACE push the filament along?
 	jobSlots []int               // slots loaded by calibration jobs
 	mute     bool                // does not report the flow factor
+	busy     chan struct{}       // until it is closed the engine is changing the filament: M900 waits
 
 	maps           []float64 // height at the homing point in the next bed maps
 	homed          string
@@ -69,6 +70,13 @@ type fakeEngine struct {
 	x, y, z float64                    // where the engine thinks the head is
 	blob    float64                    // mm of plastic under the nozzle: homing sets zero that much too high
 	shift   float64                    // the engine's height minus the real one
+
+	// Bed maps as the real printer keeps them, tried there on 2026-12-28, see bed_area.go.
+	area    *meshArea // what the file of the running job says about its first layer
+	kept    string    // the name of the map that was loaded last; it stays when the map is put aside
+	noArea  bool      // this engine does not go by the file and always measures its whole grid
+	ownEnds bool      // this engine drops a helper job of Open S1 right after it took it
+	endCuts int       // jobs that ended with filament in the toolhead: the engine cuts it then
 
 	restarts int
 }
@@ -87,7 +95,43 @@ func (e *fakeEngine) startPrint(script string) string {
 			return "The device cannot parse the file"
 		}
 	}
+	// The engine reads what the file says about its first layer, and nothing else tells it an area.
+	found := map[string][2]float64{}
+	for _, m := range reFileArea.FindAllStringSubmatch(string(b), -1) {
+		x, _ := strconv.ParseFloat(m[2], 64)
+		y, _ := strconv.ParseFloat(m[3], 64)
+		found[m[1]] = [2]float64{x, y}
+	}
+	if e.area = nil; len(found) == 4 {
+		lo, hi := found["first_layer_print_min"], found["first_layer_print_max"]
+		e.area = &meshArea{lo[0], lo[1], hi[0], hi[1]}
+	}
 	return ""
+}
+
+var reFileArea = regexp.MustCompile(`(?m)^; (print_bed_min|print_bed_max|first_layer_print_min|first_layer_print_max) = ([-\d.]+),([-\d.]+)$`)
+
+// profileLocked is a bed map the engine has saved under a name.
+func (e *fakeEngine) profileLocked(name string) map[string]any {
+	bm, _ := e.status["bed_mesh"].(map[string]any)
+	profs, _ := bm["profiles"].(map[string]any)
+	p, _ := profs[name].(map[string]any)
+	return p
+}
+
+// jobEndLocked is what the engine does when a job ends, cancelled or not: heaters and motors off,
+// and the map of the whole bed is loaded again.
+func (e *fakeEngine) jobEndLocked() {
+	e.area = nil
+	e.setLocked("extruder", "target", 0.0)
+	e.setLocked("heater_bed", "target", 0.0)
+	if e.bed != nil {
+		e.homed = ""
+		e.setLocked("toolhead", "homed_axes", "")
+		if e.profileLocked("default") != nil {
+			e.bedLocked("BED_MESH_PROFILE LOAD=default")
+		}
+	}
 }
 
 func (e *fakeEngine) serve(c net.Conn) {
@@ -160,6 +204,22 @@ func (e *fakeEngine) serve(c net.Conn) {
 			if e.onScript != nil {
 				e.onScript(script)
 			}
+			if e.busy != nil && strings.Contains(script, "M900") {
+				// As the real one: it goes on answering questions, and gets to this later.
+				busy, id := e.busy, req.ID
+				e.mu.Unlock()
+				go func() {
+					<-busy
+					e.mu.Lock()
+					for _, l := range strings.Split(script, "\n") {
+						e.flowLocked(l)
+					}
+					e.mu.Unlock()
+					b, _ := json.Marshal(map[string]any{"id": id, "result": map[string]any{}})
+					_, _ = c.Write(append(b, klipperETX))
+				}()
+				continue
+			}
 			for _, l := range strings.Split(script, "\n") {
 				if strings.HasSuffix(l, "_STEALTHCHOP") {
 					failure = "Error on '" + l + "': missing STEPPER" // as in the user's printer log
@@ -180,7 +240,7 @@ func (e *fakeEngine) serve(c net.Conn) {
 			if strings.HasPrefix(script, "SDCARD_RESUME_PRINT") {
 				e.record = nil
 			}
-			if strings.HasPrefix(script, "SDCARD_PRINT_FILE") {
+			if strings.HasPrefix(script, "SDCARD_PRINT_FILE") && failure == "" {
 				if failure = e.startPrint(script); failure == "" {
 					e.runOwnJobLocked(script)
 				}
@@ -315,11 +375,15 @@ func (e *fakeEngine) filamentLocked(line string) (failure string) {
 		e.setLocked("bed_mesh", "mesh_max", []any{245.0, 245.0})
 		e.maps = e.maps[1:]
 	case line == "CANCEL_PRINT":
-		if ps["state"] == "printing" || ps["state"] == "paused" {
+		if ps["state"] == "printing" || ps["state"] == "paused" || ps["state"] == "heating" {
+			if truthy(hub["filament_present"]) {
+				e.endCuts++
+			}
 			if toFloat(ext["target"]) > 0 {
 				set("", 0)
 			}
 			e.setLocked("print_stats", "state", "cancelled")
+			e.jobEndLocked()
 		}
 	}
 	return ""
@@ -376,32 +440,60 @@ func (e *fakeEngine) bedLocked(line string) (failure string) {
 		if len(e.maps) > 0 {
 			off, e.maps = e.maps[0], e.maps[1:]
 		}
+		// The whole grid under the name "default", whatever area the command names. Only when a job
+		// runs whose file says where its first layer lies, and the command asks for it, the engine
+		// measures that box, with the spacing of its grid, as "adaptive". As read from its program:
+		// nothing is added around the box, it is cut to the grid of the whole bed, and a box that
+		// is smaller than 100 mm both ways is widened to that around its middle.
+		name, x0, y0, x1, y1, nx, ny := "default", grid(0), grid(0), grid(6), grid(6), 7, 7
+		ps, _ := e.status["print_stats"].(map[string]any)
+		if a := e.area; a != nil && !e.noArea && strings.Contains(line, "ADAPTIVE=1") && (ps["state"] == "printing" || ps["state"] == "heating") {
+			name = "adaptive"
+			x0, y0, x1, y1 = math.Max(a.MinX, x0), math.Max(a.MinY, y0), math.Min(a.MaxX, x1), math.Min(a.MaxY, y1)
+			if x1-x0 < 100 && y1-y0 < 100 {
+				x0, x1 = (x0+x1)/2-50, (x0+x1)/2+50
+				y0, y1 = (y0+y1)/2-50, (y0+y1)/2+50
+			}
+			count := func(span float64) int { return max(int(math.Ceil(7*span/240-1e-9)), 3) }
+			if nx, ny = count(x1-x0), count(y1-y0); max(nx, ny) > 6 && min(nx, ny) < 4 {
+				nx, ny = max(nx, 4), max(ny, 4)
+			}
+		}
 		var rows []any
-		for j := 0; j < 7; j++ {
+		for j := 0; j < ny; j++ {
 			var row []any
-			for i := 0; i < 7; i++ {
-				row = append(row, math.Round((e.bed(grid(i), grid(j))+off)*1e6)/1e6)
+			for i := 0; i < nx; i++ {
+				x, y := x0+(x1-x0)*float64(i)/float64(nx-1), y0+(y1-y0)*float64(j)/float64(ny-1)
+				row = append(row, math.Round((e.bed(x, y)+off)*1e6)/1e6)
 			}
 			rows = append(rows, row)
 		}
-		e.setLocked("bed_mesh", "probed_matrix", rows)
-		e.setLocked("bed_mesh", "mesh_min", []any{5.0, 5.0})
-		e.setLocked("bed_mesh", "mesh_max", []any{245.0, 245.0})
-		e.setLocked("bed_mesh", "profile_name", "default")
-		e.setLocked("bed_mesh", "profiles", map[string]any{"default": map[string]any{"points": rows,
-			"mesh_params": map[string]any{"min_x": 5.0, "max_x": 245.0, "min_y": 5.0, "max_y": 245.0, "x_count": 7.0, "y_count": 7.0}}})
-	case line == "BED_MESH_CLEAR":
+		profs := map[string]any{}
+		if bm, _ := e.status["bed_mesh"].(map[string]any); bm != nil {
+			old, _ := bm["profiles"].(map[string]any)
+			for k, v := range old {
+				profs[k] = v
+			}
+		}
+		profs[name] = map[string]any{"points": rows,
+			"mesh_params": map[string]any{"min_x": x0, "max_x": x1, "min_y": y0, "max_y": y1, "x_count": float64(nx), "y_count": float64(ny)}}
+		e.setLocked("bed_mesh", "profiles", profs)
+		return e.bedLocked("BED_MESH_PROFILE LOAD=" + name)
+	case line == "BED_MESH_CLEAR": // the engine still knows which one it was
 		e.setLocked("bed_mesh", "probed_matrix", []any{})
 		e.setLocked("bed_mesh", "profile_name", "")
-	case line == "BED_MESH_PROFILE LOAD=default":
-		bm, _ := e.status["bed_mesh"].(map[string]any)
-		profs, _ := bm["profiles"].(map[string]any)
-		def, _ := profs["default"].(map[string]any)
-		if def == nil {
-			return "Unknown profile [default]"
+	case strings.HasPrefix(line, "BED_MESH_PROFILE LOAD="):
+		name := strings.TrimPrefix(line, "BED_MESH_PROFILE LOAD=")
+		p := e.profileLocked(name)
+		if p == nil {
+			return "Unknown profile [" + name + "]"
 		}
-		e.setLocked("bed_mesh", "probed_matrix", def["points"])
-		e.setLocked("bed_mesh", "profile_name", "default")
+		par, _ := p["mesh_params"].(map[string]any)
+		e.setLocked("bed_mesh", "probed_matrix", p["points"])
+		e.setLocked("bed_mesh", "mesh_min", []any{par["min_x"], par["min_y"]})
+		e.setLocked("bed_mesh", "mesh_max", []any{par["max_x"], par["max_y"]})
+		e.setLocked("bed_mesh", "profile_name", name)
+		e.kept = name
 	}
 	return ""
 }
@@ -410,6 +502,10 @@ func (e *fakeEngine) bedLocked(line string) (failure string) {
 // standby, as the tests for prints expect.
 func (e *fakeEngine) runOwnJobLocked(script string) {
 	if !strings.Contains(script, ownJobFile) {
+		// A print begins with G9111: it puts the bed map aside and loads the one of that name again.
+		if name := nonEmpty(e.kept, "default"); e.bed != nil && e.profileLocked(name) != nil {
+			e.bedLocked("BED_MESH_PROFILE LOAD=" + name)
+		}
 		return
 	}
 	b, _ := os.ReadFile(filepath.Join(e.gcodeDir, ownJobFile))
@@ -422,8 +518,12 @@ func (e *fakeEngine) runOwnJobLocked(script string) {
 		return
 	}
 	e.setLocked("print_stats", "state", "printing")
+	if waits := strings.Index(string(b), "G4 "); waits >= 0 && !strings.Contains(string(b[:waits]), "\nT0\n") {
+		e.setLocked("print_stats", "state", "heating") // what the engine calls a job that loads nothing
+	}
 	ext, _ := e.status["extruder"].(map[string]any)
 	hot := toFloat(ext["temperature"]) > 170
+	pos := 0
 	for _, l := range strings.Split(string(b), "\n") {
 		if strings.HasPrefix(l, "M109 S") { // M104 only starts heating
 			hot = true
@@ -439,10 +539,17 @@ func (e *fakeEngine) runOwnJobLocked(script string) {
 			e.setLocked("filament_hub", "filament_present", 1)
 		}
 		if strings.HasPrefix(l, "G4 ") {
+			if e.setLocked("virtual_sdcard", "file_position", float64(pos)); e.ownEnds {
+				e.setLocked("print_stats", "state", "cancelled")
+				e.jobEndLocked()
+			}
 			return
 		}
-		e.filamentLocked(l)
-		e.flowLocked(l)
+		if !strings.HasPrefix(l, "BED_MESH_CALIBRATE") { // the engine leaves that out of a file
+			e.filamentLocked(l)
+			e.flowLocked(l)
+		}
+		pos += len(l) + 1
 	}
 }
 

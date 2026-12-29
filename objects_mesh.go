@@ -420,7 +420,7 @@ func (s *OpenS1Server) registerObjectsAndMeshRoutes(mux *http.ServeMux) {
 			if v, ok := patch["adaptive_mesh_enabled"].(bool); ok {
 				cfg.AdaptiveMeshEnabled = v
 			}
-			for key, dst := range map[string]*bool{"auto_calibrate": &cfg.AutoCalibrate, "auto_level": &cfg.AutoLevel, "auto_flow": &cfg.AutoFlow, "auto_vibration": &cfg.AutoVibration, "clean_nozzle": &cfg.CleanNozzle, "quick_bed_check": &cfg.QuickBedCheck} {
+			for key, dst := range map[string]*bool{"auto_calibrate": &cfg.AutoCalibrate, "auto_level": &cfg.AutoLevel, "auto_flow": &cfg.AutoFlow, "auto_vibration": &cfg.AutoVibration, "clean_nozzle": &cfg.CleanNozzle, "quick_bed_check": &cfg.QuickBedCheck, "area_leveling": &cfg.AreaLeveling} {
 				if v, ok := patch[key].(bool); ok {
 					*dst = v
 				}

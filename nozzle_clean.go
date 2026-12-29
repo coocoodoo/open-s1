@@ -189,7 +189,9 @@ func (s *OpenS1Server) cleanNozzle(residue, bed float64) (pressed bool, err erro
 
 // measureBed cleans the nozzle, measures the bed and makes sure that the result can be right. With
 // fp, the print that follows, a saved map that still fits around the part is used again instead.
-func (s *OpenS1Server) measureBed(stage, cmd string, residue, bed float64, fp *PrintFootprint) error {
+// With part, only the bed under that print is measured where the engine can do it, see bed_area.go.
+func (s *OpenS1Server) measureBed(stage, cmd string, residue, bed float64, fp *PrintFootprint, part *bedArea) error {
+	byArea := part != nil
 	for try := 1; ; try++ {
 		pressed := false
 		if s.settings.Get().CleanNozzle || try > 1 {
@@ -210,14 +212,30 @@ func (s *OpenS1Server) measureBed(stage, cmd string, residue, bed float64, fp *P
 				return nil
 			}
 		}
-		if err := s.prep.calStage(stage); err != nil {
-			return err
+		var st map[string]any
+		if byArea {
+			var err error
+			if _, why := s.areaPlan(*part); why != "" {
+				log.Printf("[calibrate] the whole bed is measured: %s", why)
+				byArea = false
+			} else if st, err = s.measureArea(*part, bed); errors.Is(err, errPrepCancelled) || errors.Is(err, errCalSkipped) {
+				return err
+			} else if err != nil {
+				// Whatever the engine did instead: the whole bed, as before 1.1.16.
+				s.prep.note("Measuring only under the part did not work, so the whole bed is measured (" + err.Error() + ")")
+				st, byArea = nil, false
+			}
 		}
-		log.Printf("[calibrate] measuring: %s", cmd)
-		if err := s.klipper.RunGcode("G28\n" + cmd); err != nil {
-			return fmt.Errorf("bed leveling failed: %s", ExplainEngineError(err))
+		if st == nil {
+			if err := s.prep.calStage(stage); err != nil {
+				return err
+			}
+			log.Printf("[calibrate] measuring: %s", cmd)
+			if err := s.klipper.RunGcode("G28\n" + cmd); err != nil {
+				return fmt.Errorf("bed leveling failed: %s", ExplainEngineError(err))
+			}
+			st = s.poll()
 		}
-		st := s.poll()
 		s.noteMeasured(st)
 		if pts := meshPoints(st); len(pts) > 0 {
 			if lo, hi := meshRange(pts); hi-lo > meshWorst {
@@ -247,11 +265,22 @@ func (s *OpenS1Server) measureBed(stage, cmd string, residue, bed float64, fp *P
 // mapFix is what a print has to add to its height because the bed map is not zero at the homing
 // point. The printer homes right before it prints, so the plate is at zero there.
 func mapFix(st map[string]any) float64 {
-	off, ok := meshAt(st, homeX, homeY)
+	return fixFor(meshAt(st, homeX, homeY))
+}
+
+// fixFor is mapFix for a height that was read from a bed map at the homing point.
+func fixFor(off float64, ok bool) float64 {
 	if !ok || math.Abs(off) > fixWorst {
 		return 0
 	}
 	return -math.Round(off*1000) / 1000
+}
+
+// partialMap says that the bed map in use, or the saved one when none is, covers only a part of
+// the bed: the one that was measured under a print.
+func partialMap(st map[string]any) bool {
+	a, ok := meshBounds(st)
+	return ok && !a.covers(meshArea{probeSafeLo, probeSafeLo, probeSafeHi, probeSafeHi})
 }
 
 // noteMeasured remembers the part of the bed that the engine really measured. It can differ from
@@ -290,9 +319,16 @@ func meshBounds(st map[string]any) (a meshArea, ok bool) {
 
 // meshAt reads the height at one place from the bed map.
 func meshAt(st map[string]any, x, y float64) (z float64, ok bool) {
-	pts := meshPoints(st)
 	a, ok := meshBounds(st)
-	if !ok || len(pts) < 2 || x < a.MinX || x > a.MaxX || y < a.MinY || y > a.MaxY {
+	if !ok {
+		return 0, false
+	}
+	return heightIn(meshPoints(st), a, x, y)
+}
+
+// heightIn reads the height at one place from the points of a bed map that covers a.
+func heightIn(pts [][]float64, a meshArea, x, y float64) (z float64, ok bool) {
+	if len(pts) < 2 || a.MaxX <= a.MinX || a.MaxY <= a.MinY || x < a.MinX || x > a.MaxX || y < a.MinY || y > a.MaxY {
 		return 0, false
 	}
 	cell := func(v, lo, hi float64, n int) (int, float64) {

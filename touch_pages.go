@@ -1326,37 +1326,40 @@ func (a *TouchApp) pageLevel(f *touchFrame) {
 
 	x, w := l.X+l.W+16, pageR-(l.X+l.W+16)
 	st := a.srv.settings.Get()
-	line := func(y int, title, detail string) {
-		c.FillRoundRect(x, y, w, 60, 10, th.Surface)
-		c.DrawTTF(x+16, y+10, FontMDBold, title, th.Text)
-		c.DrawTTF(x+16, y+33, FontSM, detail, th.Muted)
+	// Six settings and the button share the height of the page: 50 px each, 6 px apart.
+	const rowH, pitch = 50, 56
+	y := 72 - pitch
+	line := func(title, detail string) {
+		y += pitch
+		c.FillRoundRect(x, y, w, rowH, 10, th.Surface)
+		c.DrawTTF(x+16, y+6, FontMDBold, title, th.Text)
+		c.DrawTTF(x+16, y+28, FontSM, detail, th.Muted)
 	}
-	line(72, "Points", "More is slower, finer")
+	flip := func(id string, on bool, change func(*OpenS1Settings)) {
+		a.toggle(x+w-76, y+9, id, on, func() { a.srv.settings.Update(change) })
+	}
+	line("Points", "More is slower, finer")
 	size := func(d int) func() {
 		return func() {
 			ns := a.srv.settings.Update(func(s *OpenS1Settings) { s.MeshGridSize += d })
 			a.run("", func() error { return ApplyMeshGridToConfig(a.srv.printerCfg, ns.MeshGridSize) })
 		}
 	}
-	a.stepper(x+w-196, 80, 182, "l_n", fmt.Sprintf("%d x %d", st.MeshGridSize, st.MeshGridSize), size(-1), size(1))
-	line(138, "Only under the part", "Before each print, in manual mode")
-	a.toggle(x+w-76, 152, "l_ad", st.AdaptiveMeshEnabled, func() {
-		a.srv.settings.Update(func(s *OpenS1Settings) { s.AdaptiveMeshEnabled = !s.AdaptiveMeshEnabled })
-	})
-	line(204, "Quick bed check", "A few touches if the map still fits")
-	a.toggle(x+w-76, 218, "l_qc", st.QuickBedCheck, func() {
-		a.srv.settings.Update(func(s *OpenS1Settings) { s.QuickBedCheck = !s.QuickBedCheck })
-	})
-	line(270, "Clean the nozzle first", "Wipe and press it, 2 minutes")
-	a.toggle(x+w-76, 284, "l_cl", st.CleanNozzle, func() {
-		a.srv.settings.Update(func(s *OpenS1Settings) { s.CleanNozzle = !s.CleanNozzle })
-	})
-	line(336, "First layer height", "Added to every print")
+	a.stepper(x+w-196, y+3, 182, "l_n", fmt.Sprintf("%d x %d", st.MeshGridSize, st.MeshGridSize), size(-1), size(1))
+	line("Level before each print", "In manual mode, too")
+	flip("l_ad", st.AdaptiveMeshEnabled, func(s *OpenS1Settings) { s.AdaptiveMeshEnabled = !s.AdaptiveMeshEnabled })
+	line("Only under the part", "A few points instead of the whole bed")
+	flip("l_ar", st.AreaLeveling, func(s *OpenS1Settings) { s.AreaLeveling = !s.AreaLeveling })
+	line("Quick bed check", "A few touches if the map still fits")
+	flip("l_qc", st.QuickBedCheck, func(s *OpenS1Settings) { s.QuickBedCheck = !s.QuickBedCheck })
+	line("Clean the nozzle first", "Wipe and press it, 2 minutes")
+	flip("l_cl", st.CleanNozzle, func(s *OpenS1Settings) { s.CleanNozzle = !s.CleanNozzle })
+	line("First layer height", "Added to every print")
 	trim := func(d float64) func() {
 		return func() { a.srv.SetZTrim(a.srv.settings.Get().FirstLayerTrim + d) }
 	}
-	a.stepper(x+w-196, 344, 182, "l_z", fmt.Sprintf("%+.2f", st.FirstLayerTrim), trim(-0.01), trim(0.01))
-	a.btn(Rect{x, 404, w, 60}, "l_go", "grid", "Level the bed now", btnPrimary, func() {
+	a.stepper(x+w-196, y+3, 182, "l_z", fmt.Sprintf("%+.2f", st.FirstLayerTrim), trim(-0.01), trim(0.01))
+	a.btn(Rect{x, y + pitch, w, 56}, "l_go", "grid", "Level the bed now", btnPrimary, func() {
 		a.ask("Level the bed", fmt.Sprintf("Measure %d points?", st.MeshGridSize*st.MeshGridSize), "The plate must be empty and clean.", "Start", false, func() {
 			a.startTask(func() error { return a.srv.startLeveling(st.MeshGridSize) })
 		})

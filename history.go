@@ -48,9 +48,10 @@ type HistoryService struct {
 	pics string
 
 	mu        sync.Mutex
-	jobs      []HistoryJob // newest first
-	current   bool         // jobs[0] is running
-	undecided int          // seconds since the engine stopped without saying how it ended
+	jobs      []HistoryJob   // newest first
+	current   bool           // jobs[0] is running
+	undecided int            // seconds since the engine stopped without saying how it ended
+	pictures  sync.WaitGroup // pictures that are still being made; each ends with a save
 }
 
 func NewHistoryService(srv *OpenS1Server, dir string) *HistoryService {
@@ -114,7 +115,11 @@ func (h *HistoryService) tick() {
 		h.current, open = true, true
 		h.fillLocked(ps, sd)
 		h.saveLocked()
-		go h.savePicture(id, file)
+		h.pictures.Add(1)
+		go func() {
+			defer h.pictures.Done()
+			h.savePicture(id, file)
+		}()
 		return
 	}
 	if !open {
@@ -148,6 +153,13 @@ func (h *HistoryService) fillLocked(ps, sd map[string]any) {
 	j.Filament = max(j.Filament, toFloat(ps["filament_used"]))
 	j.Layer = max(j.Layer, int(toFloat(sd["current_layer"])))
 	j.Layers = max(j.Layers, int(toFloat(sd["total_layer"])))
+	// The engine does not say how many layers some files have, such as the test prints of Open S1:
+	// the history then showed "6 of 0 layers". The file was read for its preview, which knows.
+	if j.Layers == 0 && h.srv != nil && h.srv.preview != nil {
+		if in, ok := h.srv.preview.Info(h.srv.preview.KeyFor(j.File)); ok && in.Error == "" {
+			j.Layers = in.Layers
+		}
+	}
 	j.End = time.Now().Unix()
 }
 

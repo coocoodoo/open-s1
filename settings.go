@@ -19,6 +19,7 @@ type OpenS1Settings struct {
 	AutoVibration        bool    `json:"auto_vibration"`
 	CleanNozzle          bool    `json:"clean_nozzle"`      // wipe and press the nozzle clean before measuring the bed
 	QuickBedCheck        bool    `json:"quick_bed_check"`   // touch only the points around the part when the saved bed map still fits
+	AreaLeveling         bool    `json:"area_leveling"`     // measure the bed only under the part, not all of it
 	IdleHeatMinutes      int     `json:"idle_heat_minutes"` // heaters left on without a job are switched off after this long; 0 = never
 	FirstLayerTrim       float64 `json:"first_layer_trim"`  // mm added to the Z offset of every print
 	MeshGridSize         int     `json:"mesh_grid_size"`    // 5, 6, 7, 8, or 9 (NxN)
@@ -53,6 +54,7 @@ func defaultSettings() OpenS1Settings {
 		AutoVibration:        true,
 		CleanNozzle:          true,
 		QuickBedCheck:        true,
+		AreaLeveling:         true,
 		IdleHeatMinutes:      60,
 		AdaptiveMeshEnabled:  false,
 		MeshGridSize:         5,

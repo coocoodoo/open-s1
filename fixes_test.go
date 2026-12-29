@@ -598,6 +598,16 @@ func TestForgottenHeatersAreSwitchedOff(t *testing.T) {
 	if got := srv.settings.Get().IdleHeatMinutes; got != 240 {
 		t.Errorf("a time of 100000 minutes was taken as %d", got)
 	}
+
+	// One minute is said as one minute. Seen on the printer on 2026-12-28: "They were on for 1 minutes".
+	srv.notices.remove(func(Notice) bool { return true })
+	srv.settings.Update(func(c *OpenS1Settings) { c.IdleHeatMinutes = 1 })
+	heat(0, 60)
+	srv.tickIdleHeat(at(9100))
+	srv.tickIdleHeat(at(9101.5))
+	if n := srv.notices.next(false); off() != 2 || n == nil || !strings.Contains(n.Text, "They were on for 1 minute without a print") {
+		t.Errorf("after one minute, switched off %d times: %+v", off(), n)
+	}
 }
 
 // The touchscreen sets the time on the preheat page.

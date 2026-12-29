@@ -568,8 +568,7 @@ func bedShape(z [][]float64) (span, leftRight, frontBack float64) {
 // bedAlert tells about an uneven bed. Measuring shows its shape and lets the printer follow it,
 // but cannot make it flat, so measuring again is not offered as a cure.
 func (h *HMSService) bedAlert(z [][]float64) (HMSAlert, bool) {
-	partial := false // after a print only the area of that print is known
-	h.srv.cal.read(func(d *calData) { partial = d.MeshArea != nil })
+	partial := partialMap(h.srv.klipper.GetStatusSnapshot()) // during a print only the area of that print may be known
 	h.mu.Lock()
 	accepted := h.stats.AcceptedBedRange
 	h.mu.Unlock()

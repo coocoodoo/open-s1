@@ -485,7 +485,7 @@ func (v *VisionService) step() {
 			}
 			v.mu.Unlock()
 			if canSnap {
-				if jpg, err := v.srv.camera.CaptureSnapshot(3 * time.Second); err == nil {
+				if jpg, err := v.srv.camera.CaptureSnapshot(snapshotWait); err == nil {
 					v.appendTimelapseFrame(jpg)
 				} else {
 					// The camera did not answer in time. The step is asked for again, or this
@@ -683,7 +683,7 @@ func (v *VisionService) ListTimelapses() []TimelapseEntry {
 }
 
 func (v *VisionService) RunSpaghettiScan(allowAutoPause bool) (map[string]any, error) {
-	jpg, err := v.srv.camera.CaptureSnapshot(4 * time.Second)
+	jpg, err := v.srv.camera.CaptureSnapshot(snapshotWait)
 	if err != nil {
 		return nil, err
 	}
@@ -807,7 +807,7 @@ func (s *OpenS1Server) registerVisionRoutes(mux *http.ServeMux) {
 			s.writeError(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
-		jpg, err := s.camera.CaptureSnapshot(4 * time.Second)
+		jpg, err := s.camera.CaptureSnapshot(snapshotWait)
 		if err != nil {
 			s.writeError(w, http.StatusServiceUnavailable, err.Error())
 			return

@@ -44,7 +44,13 @@ type printPrep struct {
 	plan      []calStep
 	notes     []string
 	ignored   []string
-	clean     bool // pressed clean and not hot since
+	clean     bool    // pressed clean and not hot since
+	shift     float64 // mm the plate under the part came up since the bed map was measured, found by the check before this print
+	shiftFile string  // the print it was found for; empty when there is none or it is used up
+	shiftAt   time.Time
+	mapName   string // the engine's bed map that was measured or checked for the print in mapFile
+	mapFile   string
+	mapAt     time.Time
 }
 
 var (
@@ -60,7 +66,7 @@ func (p *printPrep) begin(file string) bool {
 		return false
 	}
 	p.busy, p.cancelled, p.needSlot, p.canSkip, p.skipped, p.task, p.canStop, p.plan = true, false, false, false, false, false, true, nil
-	p.clean, p.own = false, false
+	p.clean, p.own, p.shiftFile, p.mapFile = false, false, "", ""
 	p.file, p.stage, p.lastErr = file, "Checking file", ""
 	p.lastFile, p.notes, p.ignored = file, nil, nil
 	return true
@@ -273,6 +279,7 @@ func (s *OpenS1Server) startPrintFile(rel string, opts ...PrintOptions) (err err
 	s.prep.plan = steps
 	s.prep.mu.Unlock()
 	if !planHas(steps, "level") && !planHas(steps, "fullbed") {
+		s.mapForPrint(clean) // nothing is measured for this print: the saved map of the whole bed
 		if err := s.mapUnusable(); err != nil {
 			s.prep.finish(err)
 			log.Printf("[print] not started: %v", err)
@@ -339,21 +346,23 @@ func (s *OpenS1Server) endLaunch(err error) error {
 
 // restoreBedMap brings the saved bed map back when none is in use. Cleaning the nozzle begins by
 // putting the map aside; a skip or a stop in the middle left the printer without one, and the
-// print that followed ran on a bed that was taken to be flat.
+// print that followed ran on a bed that was taken to be flat. A map that was measured under a
+// part, for a print that does not start with it after all, makes way for it as well.
 func (s *OpenS1Server) restoreBedMap() {
-	s.klipper.pollOnce()
-	bm, _ := s.klipper.GetStatusSnapshot()["bed_mesh"].(map[string]any)
-	if raw, _ := bm["probed_matrix"].([]any); len(raw) > 0 {
-		return // one is in use
+	st := s.poll()
+	if mapLoaded(st) && mapNamed(st) != mapArea {
+		return // the one of the whole bed is in use
 	}
+	bm, _ := st["bed_mesh"].(map[string]any)
 	profs, _ := bm["profiles"].(map[string]any)
-	if _, saved := profs["default"]; !saved {
+	if _, saved := profs[mapWhole]; !saved {
 		return
 	}
-	if err := s.klipper.RunGcode("BED_MESH_PROFILE LOAD=default"); err != nil {
+	if err := s.klipper.RunGcode("BED_MESH_PROFILE LOAD=" + mapWhole); err != nil {
 		log.Printf("[print] the saved bed map could not be loaded: %v", err)
 		return
 	}
+	s.prep.setMap(mapWhole)
 	log.Printf("[print] the saved bed map is in use again")
 }
 
@@ -397,15 +406,14 @@ func (s *OpenS1Server) mapUnusable() error {
 	return nil
 }
 
-// warnMeshArea tells the user when the saved bed measurement does not reach this print.
+// warnMeshArea tells the user when the bed map that this print runs on does not reach it.
 func (s *OpenS1Server) warnMeshArea(area meshArea) {
-	if off, ok := meshAt(s.klipper.GetStatusSnapshot(), homeX, homeY); ok && math.Abs(off) > fixWorst {
+	st := s.klipper.GetStatusSnapshot()
+	if off, ok := meshAt(st, homeX, homeY); ok && math.Abs(off) > fixWorst {
 		s.prep.note(fmt.Sprintf("The saved bed map is %.2f mm off, so the first layer may fail. Level the bed again", math.Abs(off)))
 		return
 	}
-	var last *meshArea
-	s.cal.read(func(d *calData) { last = d.MeshArea })
-	if last != nil && !last.covers(area) {
+	if got, ok := meshBounds(st); ok && !got.covers(area) {
 		s.prep.note("The last bed measurement covers another part of the plate, so the first layer may be uneven")
 	}
 }
@@ -424,6 +432,9 @@ func (s *OpenS1Server) prepareForPrint(full string, opt PrintOptions) (*GcodeAna
 	ext, _ := status["extruder"].(map[string]any)
 	if set := toFloat(ext["Nozzle_diameter"]); set > 0 && a.NozzleDiameter > 0 && diff(set, a.NozzleDiameter) > 0.001 {
 		return nil, nil, fmt.Errorf("this file was sliced for a %.2g mm nozzle but the printer is set to %.2g mm: re-slice it, or change the nozzle size under Calibration", a.NozzleDiameter, set)
+	}
+	if err := a.unloadProblem(); err != nil {
+		return nil, nil, err
 	}
 
 	slots, aceActive := aceSlots(status)
@@ -524,6 +535,7 @@ func (s *OpenS1Server) launchPrint(clean string, a *GcodeAnalysis, spools map[in
 			break
 		}
 	}
+	s.mapForPrint(clean) // the engine starts with the bed map that it loaded last
 	// The last steps can take a while with a big file. A stop that came meanwhile was confirmed
 	// to the user, and before 1.1.12 the print started all the same.
 	if beforeFileStart != nil {
@@ -650,6 +662,9 @@ func (s *OpenS1Server) registerPrintRoutes(mux *http.ServeMux) {
 			} else {
 				out["mapping"] = m
 			}
+		}
+		if err := a.unloadProblem(); err != nil {
+			out["error"] = err.Error()
 		}
 		mapping, _ := out["mapping"].(map[int]int)
 		ext, _ := s.klipper.GetStatusSnapshot()["extruder"].(map[string]any)

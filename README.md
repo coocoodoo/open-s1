@@ -27,18 +27,23 @@ It runs next to the printer's own motion software (`gklib`), which stays in plac
 - **Touchscreen and web page** with the same functions: temperatures, motion, fans, speed, bed mesh, nozzle and
   flow calibration, ACE Pro slots and dryer, files, health.
 - **3D view** of the part in the colour of the loaded spool. It fills in layer by layer while printing.
-- **OrcaSlicer** connects as an Octo/Klipper printer (Moonraker and OctoPrint interfaces).
-- **ACE Pro:** picks the slot by material and colour, or lets you choose. Unloads without leaving loose loops on the spools.
+- **OrcaSlicer** connects as an Octo/Klipper printer (Moonraker and OctoPrint interfaces). Presets for it are in
+  [profiles](profiles) and in every release.
+- **ACE Pro:** picks the slot by material and colour, or lets you choose. Prints with several filaments, each at its
+  own temperature and flow value. Unloads without leaving loose loops on the spools.
 - **Automatic calibration:** each print starts with what it needs and nothing else. The nozzle is cleaned
-  every time. The bed is measured once for a bed temperature; after that a few touches around the part show whether
-  that map still fits, and only a bed that has changed is measured again. A new filament is measured once and
-  remembered, vibration is measured now and then. You can skip it.
+  every time. The bed is measured only under the part and its purge line: about a minute for a small part, where the
+  whole bed takes six. After that a few touches around the part show whether that map still fits, and only a bed that
+  has changed is measured again. A new filament is measured once and remembered, vibration is measured now and then.
+  You can skip it.
 - **Flow test print:** choose the smoothest of seven pads, and every later print with that filament uses its value.
 - **First layer test:** choose the best of seven pads, and every later print starts at its height.
 - **Ghosting test:** a tower shows how hard the printer may accelerate before waves appear behind the corners.
 - **First layer height** can be adjusted while printing and kept for every print.
 - **Continue after a power cut**, print history, timelapses that play in the browser, and a camera check that can
   pause a failed print.
+- **Errors in plain words:** every error the printer's motion software reports comes with what it means and what to
+  do, on the touchscreen and on the web page.
 - **Looks after itself:** keeps the logs in memory short, switches forgotten heaters off, reports a motion system
   that does not answer, and starts its own screen anew if it ever gets stuck. The web page shows the printer's screen,
   and a click there is a tap.
@@ -49,6 +54,9 @@ It runs next to the printer's own motion software (`gklib`), which stays in plac
 You need a Kobra S1 that is already connected to your Wi-Fi, and a USB stick. Download the files from the
 [latest release](../../releases) and follow [docs/INSTALL.md](docs/INSTALL.md). Keep `Restore_Stock_KS1.swu` at hand:
 it brings the stock interface back, even without Wi-Fi.
+
+The current version is **1.1.17**, released on 2026-12-28. [CHANGELOG.md](CHANGELOG.md) lists every version with its
+date and what changed.
 
 Developed against stock firmware 2.7.3.7. Other models and firmware versions are untested. The installer does not
 write to the bootloader, kernel or system partitions.
@@ -80,7 +88,7 @@ python deploy_wifi.py --ip <printer address>
 | --- | --- |
 | `main.go`, `klipper.go`, `moonraker.go`, `websocket.go` | program start, connection to `gklib`, interfaces for slicers |
 | `gcode_prep.go`, `print_start.go`, `job_status.go`, `resume.go` | checking and starting prints, status, power cuts |
-| `calibrate_*.go`, `nozzle_clean.go`, `bed_check.go` | automatic calibration, clean nozzle, quick bed check, filament memory, flow calibration |
+| `calibrate_*.go`, `nozzle_clean.go`, `bed_area.go`, `bed_check.go` | automatic calibration, clean nozzle, bed leveling under the part, quick bed check, filament memory, flow calibration |
 | `flowtest.go`, `layertest.go`, `ghosttest.go` | test prints with seven pads or sections |
 | `tasks.go`, `idle_heat.go` | long jobs in the background and the messages at their end, forgotten heaters |
 | `saved_files.go`, `file_cache.go`, `log_cap.go` | saving settings safely, small files kept in memory, logs kept short |

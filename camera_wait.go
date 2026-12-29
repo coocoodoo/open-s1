@@ -13,7 +13,22 @@ const (
 	cameraLinger = 4 * time.Second
 	// cameraStall: a camera that sent nothing for this long has stopped, and is started anew.
 	cameraStall = 5 * time.Second
+	// cameraSettle is how long the pictures of a camera that just woke are held back. Measured on
+	// the printer on 2026-12-28: the first picture after a long rest was far too bright (226 of
+	// 255 on average, against 53 two seconds later), and for two seconds the pictures are soft,
+	// 150 KB growing to 245 KB. A timelapse and the check of the print take one picture and let
+	// the camera rest again, so these were the only pictures they ever got.
+	cameraSettle = 2 * time.Second
+	// snapshotWait is how long someone who asks for one picture waits for it: the camera wakes,
+	// settles, and has room for a slow start.
+	snapshotWait = 6 * time.Second
 )
+
+// cameraSettled reports whether a picture taken at now, by a camera that woke at woke, may be
+// shown to anyone.
+func cameraSettled(woke, now time.Time) bool {
+	return now.Sub(woke) >= cameraSettle
+}
 
 // condWait waits on a condition until ready says so, and gives up when the context ends. The
 // caller holds the lock of the condition, as with Wait.

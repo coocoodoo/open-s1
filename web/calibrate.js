@@ -1,7 +1,7 @@
 'use strict';
 // Automatic calibration: what runs before a print, the flow test, and the saved filaments.
 
-const AUTO_STEPS = { optAutoAll: 'auto_calibrate', optAutoStepLevel: 'auto_level', optAutoStepFlow: 'auto_flow', optAutoStepVib: 'auto_vibration', optCleanNozzle: 'clean_nozzle', optQuickBed: 'quick_bed_check' };
+const AUTO_STEPS = { optAutoAll: 'auto_calibrate', optAutoStepLevel: 'auto_level', optAutoStepFlow: 'auto_flow', optAutoStepVib: 'auto_vibration', optCleanNozzle: 'clean_nozzle', optQuickBed: 'quick_bed_check', optAreaLevel: 'area_leveling' };
 
 function renderCalibration(data) {
   const s = data.settings || {}, job = data.job || {};

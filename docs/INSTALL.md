@@ -4,14 +4,14 @@
 
 - Use an **Anycubic Kobra S1**. Other models are not supported.
 - Connect the printer to your Wi-Fi with the stock firmware first. Open S1 uses the same settings.
-- Download `OpenS1_v1.1.13_KS1.swu` **and** `Restore_Stock_KS1.swu` from the release page.
+- Download `OpenS1_v1.1.17_KS1.swu` **and** `Restore_Stock_KS1.swu` from the release page.
 - Do not install while something is printing.
 
 ## 2. Prepare the USB stick
 
 1. Format it as **FAT32** with an **MBR** partition table (not GPT). This erases the stick.
 2. Create a folder on it named exactly `aGVscF9zb3Nf`.
-3. Copy `OpenS1_v1.1.13_KS1.swu` into that folder and rename it to `update.swu`.
+3. Copy `OpenS1_v1.1.17_KS1.swu` into that folder and rename it to `update.swu`.
 
 The result is `aGVscF9zb3Nf/update.swu`.
 
@@ -41,6 +41,11 @@ switch the printer on. Use [opens1_wifi.conf.example](../opens1_wifi.conf.exampl
 
 For the 0.4 mm nozzle, OrcaSlicer already has presets under the printer *Anycubic Kobra S1*.
 
+**Several filaments in one print:** since version 1.1.14 the printer preset leaves the change of filament to the
+printer, which takes the filament out, loads the next one and flushes by itself. If you imported the preset before,
+import it again. A file that takes the filament out by itself, as the older preset did, is refused with a message that
+says so.
+
 If you use another filament preset, turn **Pressure advance** off in it. A value in the file takes precedence over the
 one the printer has measured.
 
@@ -62,7 +67,7 @@ Before each print the printer does what is needed and nothing else:
 
 | Step | When | About |
 | --- | --- | --- |
-| Bed leveling | every print, with a clean nozzle | about 7 min for 7 x 7 points, 2 of them for cleaning |
+| Bed leveling | every print, with a clean nozzle | 3 to 4 min for the points under the part, 2 of them for cleaning. About 7 min for the whole bed, 7 x 7 points |
 | Flow | once for each filament, colour, nozzle and temperature | 4 min |
 | Vibration | the first time, then every 100 print hours or 60 days | 2 min |
 
@@ -73,6 +78,12 @@ Before each print the printer does what is needed and nothing else:
 Before leveling the printer cleans the nozzle: it wipes it hot over the brush, moves quickly to the back of the plate,
 presses it down lightly and lets it cool there with a few slow strokes. That place is in the middle, between the area for prints and the purge line. Marks
 on it are normal. A bed measurement that cannot be right is repeated once and never used.
+
+The bed is measured only where the print needs it: under the part, under the purge line and where the printer sets its
+height. The next print of a part in the same place only checks a few of those points. The whole bed is measured for a
+part that fills most of the plate, for a print from the spool holder, when filament is still in the toolhead, and with
+**Level the bed** under **Calibrate**. To measure the whole bed before every print, turn off **Measure the bed only
+under the part** under **Print options**.
 
 **First layer test** (under **Calibrate**) finds the best height for your plate and nozzle. It prints seven pads, one
 layer each. The marks in front of a pad are its number. Rough or see-through means too close to the plate, gaps between
@@ -106,7 +117,7 @@ change them or have a filament measured again.
 
 ## 7. Updates
 
-On the web page, open **System** and upload `opens1_wifi_ota_v1.1.13.tar.gz` of the new version. If a new version crashes
+On the web page, open **System** and upload `opens1_wifi_ota_v1.1.17.tar.gz` of the new version. If a new version crashes
 three times in a row, the printer goes back to the previous one by itself.
 
 ## 8. Back to the stock interface

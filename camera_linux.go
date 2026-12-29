@@ -286,7 +286,8 @@ func (c *CameraService) runCaptureLoop(ctx context.Context) error {
 	c.mu.Unlock()
 	log.Printf("[camera] streaming started on %s", dev)
 
-	lastFrame := time.Now()
+	woke := time.Now()
+	lastFrame := woke
 	for c.hasDemand() {
 		select {
 		case <-ctx.Done():
@@ -305,7 +306,9 @@ func (c *CameraService) runCaptureLoop(ctx context.Context) error {
 			return err
 		}
 		lastFrame = time.Now()
-		if int(vb.Index) < len(buffers) && vb.BytesUsed > 128 && int(vb.BytesUsed) <= len(buffers[vb.Index]) {
+		// The first pictures after waking are too bright and soft (see cameraSettle): they are
+		// taken from the camera, so that it goes on, but nobody gets them.
+		if cameraSettled(woke, lastFrame) && int(vb.Index) < len(buffers) && vb.BytesUsed > 128 && int(vb.BytesUsed) <= len(buffers[vb.Index]) {
 			jpg := make([]byte, vb.BytesUsed)
 			copy(jpg, buffers[vb.Index][:vb.BytesUsed])
 			c.mu.Lock()
@@ -341,7 +344,7 @@ func (c *CameraService) Status() map[string]any {
 // CaptureSnapshot wakes the on-demand V4L2 camera briefly and returns a fresh JPEG frame.
 func (c *CameraService) CaptureSnapshot(timeout time.Duration) ([]byte, error) {
 	if timeout <= 0 {
-		timeout = 4 * time.Second
+		timeout = snapshotWait
 	}
 	c.mu.RLock()
 	startSeq := c.frameSeq
@@ -368,7 +371,7 @@ func (c *CameraService) HandleHTTP(w http.ResponseWriter, r *http.Request) {
 	c.demand()
 	action := r.URL.Query().Get("action")
 	if action == "snapshot" {
-		jpg, err := c.CaptureSnapshot(4 * time.Second)
+		jpg, err := c.CaptureSnapshot(snapshotWait)
 		if err == nil {
 			w.Header().Set("Content-Type", "image/jpeg")
 			w.Header().Set("Cache-Control", "no-store")

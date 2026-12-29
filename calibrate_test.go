@@ -378,20 +378,32 @@ func TestFilamentRoutes(t *testing.T) {
 	}
 }
 
+// A printer whose only bed map was measured under one part: a print somewhere else that is started
+// without leveling runs on it, because the engine has no other.
 func TestLastMeasuredAreaIsKnown(t *testing.T) {
-	srv, eng, _ := newCalServer(t)
-	srv.settings.Update(func(c *OpenS1Settings) { c.AutoFlow = false })
+	old := strokePause
+	strokePause = 0
+	defer func() { strokePause = old }()
+	srv, eng := bedServer(t)
+	eng.mu.Lock()
+	eng.setLocked("filament_hub", "filament_present", 0) // as Open S1 leaves it after a print
+	eng.mu.Unlock()
 	writeGcode(t, eng, "left.gcode", "; nozzle_diameter = 0.6\nG9111 bedTemp=60 extruderTemp=220\nT0\nG1 X20 Y120 E1\nG1 X60 Y160 E1\n")
 	writeGcode(t, eng, "front.gcode", "; nozzle_diameter = 0.6\nG9111 bedTemp=60 extruderTemp=220\nT0\nG1 X180 Y20 E1\nG1 X220 Y60 E1\n")
-	startAndWait(t, srv, eng, "left.gcode")
-	startAndWait(t, srv, eng, "left.gcode", PrintOptions{Calibration: calSkip})
-	if strings.Contains(notes(srv), "another part of the plate") {
-		t.Error("this part was just measured")
+	if s := startAndWait(t, srv, eng, "left.gcode"); strings.Count(s, areaCommand) != 1 {
+		t.Fatalf("not measured under the part:\n%s", s)
 	}
+	printOver(srv, eng)
+	startAndWait(t, srv, eng, "left.gcode", PrintOptions{Calibration: calSkip})
+	if name, _, _, _ := mapNow(srv); name != mapArea || strings.Contains(notes(srv), "another part of the plate") {
+		t.Errorf("this part was just measured: on %q, %s", name, notes(srv))
+	}
+	printOver(srv, eng)
 	startAndWait(t, srv, eng, "front.gcode", PrintOptions{Calibration: calSkip})
 	if !strings.Contains(notes(srv), "another part of the plate") {
 		t.Error("the user must know that the old measurement does not fit")
 	}
+	printOver(srv, eng)
 	if err := srv.klipper.RunGcode("G28\nBED_MESH_CALIBRATE ROUND_PROBE_COUNT=9"); err != nil { // by hand, whole bed
 		t.Fatal(err)
 	}
@@ -484,8 +496,19 @@ func TestUnevenBedMessage(t *testing.T) {
 	if s := measure(0.5); strings.Contains(s, "HMS-0402") {
 		t.Error("half a millimetre is normal")
 	}
-	srv.cal.update(func(d *calData) { d.MeshArea = &meshArea{100, 100, 140, 240} })
+	// A map that was measured under one print, as the printer has in use from 1.1.16 on.
+	eng.mu.Lock()
+	eng.setLocked("bed_mesh", "mesh_min", []any{81.0, 92.0})
+	eng.setLocked("bed_mesh", "mesh_max", []any{167.0, 240.0})
+	eng.mu.Unlock()
 	if s := measure(1.5); strings.Contains(s, "HMS-0402") {
 		t.Error("the area of one print says nothing about the whole bed")
+	}
+	eng.mu.Lock()
+	eng.setLocked("bed_mesh", "mesh_min", []any{5.0, 5.0})
+	eng.setLocked("bed_mesh", "mesh_max", []any{245.0, 245.0})
+	eng.mu.Unlock()
+	if s := measure(1.5); !strings.Contains(s, "HMS-0402") {
+		t.Error("the whole bed again")
 	}
 }
