@@ -327,3 +327,64 @@ const apiPost = async (url, body) => { sent.push([url, body]); return { enabled:
 })().catch(e => { console.error(e); process.exit(1); });
 `)
 }
+
+// Told when the part begins: not while the printer heats and levels, not at the purge line, and
+// not again after a pause.
+func TestTheFirstLayerIsToldOnce(t *testing.T) {
+	srv, eng, _ := newPreviewServer(t, aceStatus(""))
+	writeGcode(t, eng, "box.gcode", boxGcode(4))
+	for srv.preview.bakeNext(t.Context()) {
+	}
+	in, ok := srv.preview.Info(srv.preview.KeyFor("box.gcode"))
+	if !ok || in.FirstPos <= 0 {
+		t.Fatalf("no preview: %+v", in)
+	}
+	f := newFakeNtfy(t)
+	notifyTo(t, srv.notify, f.URL, true) // it has a switch of its own
+	at := func(state, file string, used, layer, layers float64, pos int64) int {
+		t.Helper()
+		setPrintState(srv, eng, map[string]any{"state": state, "filename": file, "filament_used": used},
+			map[string]any{"current_layer": layer, "total_layer": layers, "file_position": float64(pos)})
+		srv.tickFirstLayer()
+		srv.tickFirstLayer()
+		waitFor(t, "the queue", func() bool { return quiet(srv.notify) })
+		return strings.Count(f.titles(), "The first layer begins")
+	}
+	for _, c := range []struct {
+		what, state, file   string
+		used, layer, layers float64
+		pos                 int64
+		want                int
+	}{
+		{"Open S1 was started in the middle of a print", "printing", "box.gcode", 5, 1, 4, 1e9, 0},
+		{"idle", "standby", "", 0, 0, 0, 0, 0},
+		{"a job of Open S1 itself", "printing", ownJobFile, 5, 1, 4, 1e9, 0},
+		{"leveling", "leveling", "box.gcode", 0, 0, 4, 10, 0},
+		{"heating", "printing", "box.gcode", 0, 1, 4, 1e9, 0},
+		{"purge line", "printing", "box.gcode", 5, 1, 4, in.FirstPos - 1, 0},
+		{"the part", "printing", "box.gcode", 6, 1, 4, in.FirstPos, 1},
+		{"a pause", "paused", "box.gcode", 7, 1, 4, 1e9, 1},
+		{"going on", "printing", "box.gcode", 8, 1, 4, 1e9, 1},
+		{"finished", "complete", "box.gcode", 9, 4, 4, 1e9, 1},
+		{"continued after a power cut", "printing", "box.gcode", 5, 3, 4, 1e9, 1},
+		{"finished again", "complete", "box.gcode", 9, 4, 4, 1e9, 1},
+		{"a file without layer marks", "printing", "box.gcode", 5, 0, 0, in.FirstPos, 2},
+		{"idle again", "standby", "", 0, 0, 0, 0, 2},
+		{"a file without a preview", "printing", "other.gcode", 5, 1, 4, 10, 3},
+	} {
+		if got := at(c.state, c.file, c.used, c.layer, c.layers, c.pos); got != c.want {
+			t.Fatalf("%s: %d messages, not %d", c.what, got, c.want)
+		}
+	}
+	off := false
+	if err := srv.notify.update(notifyPatch{FirstLayer: &off}); err != nil {
+		t.Fatal(err)
+	}
+	at("standby", "", 0, 0, 0, 0)
+	if at("printing", "box.gcode", 5, 1, 4, 1e9) != 3 {
+		t.Error("told although it is switched off")
+	}
+	if NewNotifier(filepath.Dir(srv.notify.path)).config().FirstLayer || !NewNotifier(t.TempDir()).config().FirstLayer {
+		t.Error("the switch is on at first, and off stays off after a restart")
+	}
+}

@@ -678,6 +678,7 @@ function showNotify(d) {
   el('notifyToken').placeholder = d.has_token ? 'Saved. Leave empty to keep it' : 'Only if your server asks for one';
   el('notifyNoTokenRow').hidden = !d.has_token;
   el('notifyNoToken').checked = false;
+  el('notifyFirstLayer').checked = !!d.first_layer;
   el('notifyWhat').value = d.problems_only ? 'problems' : 'all';
   el('notifyNote').textContent = d.last_error ? 'The last message did not arrive. ' + d.last_error : '';
 }
@@ -688,7 +689,7 @@ async function loadNotify() {
 
 async function saveNotify(test) {
   const el = id => document.getElementById(id);
-  const body = { enabled: el('notifyOn').checked, server: el('notifyServer').value, topic: el('notifyTopic').value, problems_only: el('notifyWhat').value === 'problems' };
+  const body = { enabled: el('notifyOn').checked, server: el('notifyServer').value, topic: el('notifyTopic').value, problems_only: el('notifyWhat').value === 'problems', first_layer: el('notifyFirstLayer').checked };
   const token = el('notifyToken').value.trim();
   if (token || el('notifyNoToken').checked) body.token = token;
   const r = await apiPost('/opens1/notify', body);

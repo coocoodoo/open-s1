@@ -48,6 +48,7 @@ type OpenS1Server struct {
 	watch       watchState
 	notify      *Notifier // messages to a phone
 	pause       pauseWatch
+	firstLayer  firstLayerWatch
 	slack       slackWatch
 	engineMu    sync.Mutex
 	engineReady time.Time                // when a wait for the engine last ended well; guarded by engineMu

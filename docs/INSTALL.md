@@ -127,6 +127,9 @@ that is always on. The printer sends to local addresses only and refuses the pub
 3. On the web page of the printer, open **System**, **Messages to your phone**, enter the same server and topic, tick
    **Send messages** and press **Save and send a test**.
 
+- **The first layer begins** comes when the part itself is started, after heating, cleaning and leveling, so that you can
+  go and watch it. It has a switch of its own and also comes with **Only problems**. For a file whose 3D preview is not
+  ready yet it may come a little early, at the purge line.
 - Enter the address as a number. Names that end in `.local` are not found by the printer.
 - Without further settings, everybody in your network can read and write the topics of an ntfy server. If you give it
   users, enter an access token that may write to the topic.

@@ -31,6 +31,7 @@ type NotifyConfig struct {
 	Topic        string `json:"topic"`
 	Token        string `json:"token,omitempty"`
 	ProblemsOnly bool   `json:"problems_only"`
+	FirstLayer   bool   `json:"first_layer"` // say when the first layer begins, also with ProblemsOnly
 }
 
 const (
@@ -55,6 +56,7 @@ type Notifier struct {
 func NewNotifier(dir string) *Notifier {
 	n := &Notifier{
 		path:  filepath.Join(dir, "notify.json"),
+		cfg:   NotifyConfig{FirstLayer: true},
 		retry: []time.Duration{5 * time.Second, 30 * time.Second},
 		client: &http.Client{
 			Timeout: notifyTimeout,
@@ -142,6 +144,7 @@ type notifyPatch struct {
 	Topic        *string `json:"topic"`
 	Token        *string `json:"token"`
 	ProblemsOnly *bool   `json:"problems_only"`
+	FirstLayer   *bool   `json:"first_layer"`
 }
 
 func (n *Notifier) update(p notifyPatch) error {
@@ -166,6 +169,9 @@ func (n *Notifier) update(p notifyPatch) error {
 	}
 	if p.ProblemsOnly != nil {
 		c.ProblemsOnly = *p.ProblemsOnly
+	}
+	if p.FirstLayer != nil {
+		c.FirstLayer = *p.FirstLayer
 	}
 	if p.Enabled != nil {
 		c.Enabled = *p.Enabled
@@ -194,12 +200,16 @@ func (n *Notifier) update(p notifyPatch) error {
 // push hands a message over and returns at once: a server that does not answer must not hold up
 // whoever has something to say, least of all a print.
 func (n *Notifier) push(m Notice) {
+	n.pushIf(m, func(c NotifyConfig) bool { return !m.OK || !c.ProblemsOnly })
+}
+
+func (n *Notifier) pushIf(m Notice, wanted func(NotifyConfig) bool) {
 	if n == nil {
 		return
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if !n.cfg.Enabled || (n.cfg.ProblemsOnly && m.OK) {
+	if !n.cfg.Enabled || !wanted(n.cfg) {
 		return
 	}
 	n.queue = append(n.queue, m)
@@ -374,6 +384,47 @@ func (s *OpenS1Server) tickPause(now time.Time) {
 }
 
 // =============================================================================
+// The first layer begins
+// =============================================================================
+
+type firstLayerWatch struct {
+	mu      sync.Mutex
+	waiting bool // for the first layer of the next print
+}
+
+// tickFirstLayer runs once a second. Heating, cleaning the nozzle and measuring the bed take
+// minutes, and nobody wants to wait next to the printer for the one thing worth watching.
+func (s *OpenS1Server) tickFirstLayer() {
+	st := s.klipper.GetStatusSnapshot()
+	if len(st) == 0 {
+		return // not connected yet
+	}
+	ps, _ := st["print_stats"].(map[string]any)
+	sd, _ := st["virtual_sdcard"].(map[string]any)
+	file, state := toString(ps["filename"]), s.activePrintState()
+	w := &s.firstLayer
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if state == "" || ownJob(file) {
+		w.waiting = true
+		return
+	}
+	if !w.waiting || state != "printing" { // told already, or Open S1 was started in the middle of the print
+		return
+	}
+	layer, layers := toFloat(sd["current_layer"]), toFloat(sd["total_layer"])
+	started, exact := s.partStarted(ps, sd)
+	switch {
+	case layer > 1: // continued after a power cut, for example
+		w.waiting = false
+	case started && (layer == 1 || layers == 0 && exact): // without layer marks in the file the engine counts none
+		w.waiting = false
+		s.notify.pushIf(Notice{Title: "The first layer begins", Text: plainName(file) + " is being printed now. A good moment to have a look.", OK: true, Print: true},
+			func(c NotifyConfig) bool { return c.FirstLayer })
+	}
+}
+
+// =============================================================================
 // Web page
 // =============================================================================
 
@@ -382,7 +433,7 @@ func (n *Notifier) status() map[string]any {
 	defer n.mu.Unlock()
 	return map[string]any{
 		"enabled": n.cfg.Enabled, "server": n.cfg.Server, "topic": n.cfg.Topic, "has_token": n.cfg.Token != "",
-		"problems_only": n.cfg.ProblemsOnly, "last_error": n.lastErr,
+		"problems_only": n.cfg.ProblemsOnly, "first_layer": n.cfg.FirstLayer, "last_error": n.lastErr,
 	}
 }
 
