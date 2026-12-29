@@ -491,3 +491,24 @@ Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true }
 })().catch(e => { console.error(e); process.exit(1); });
 `)
 }
+
+// A message that comes right after another stays its full time, a long one longer.
+func TestAMessageOnThePageCanBeRead(t *testing.T) {
+	runJS(t, `
+let shown = false, next = 0;
+const timers = new Map();
+const el = { classList: { add() { shown = true; }, remove() { shown = false; } } };
+const document = { getElementById: () => el };
+const setTimeout = (fn, ms) => { timers.set(++next, { fn, ms }); return next; };
+const clearTimeout = id => timers.delete(id);
+let toastTimer = 0;
+`+jsFunction(t, webSource(t, "app.js"), "function toast(msg) {")+`
+toast('Sending');
+toast('x'.repeat(100));
+if (timers.size !== 1) throw new Error('the timer of the message before still runs');
+const [last] = timers.values();
+if (last.ms < 6000) throw new Error('100 letters in ' + last.ms + ' ms');
+last.fn();
+if (shown) throw new Error('it never goes');
+`)
+}

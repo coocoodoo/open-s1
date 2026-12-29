@@ -35,11 +35,13 @@ async function toggleTheme() {
   toast(next === 'light' ? 'Light Mode enabled (synced to printer)' : 'Dark Mode enabled (synced to printer)');
 }
 
+let toastTimer = 0;
 function toast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.classList.add('show');
-  setTimeout(() => el.classList.remove('show'), 2600);
+  clearTimeout(toastTimer); // the one of the message before would take this one away early
+  toastTimer = setTimeout(() => el.classList.remove('show'), Math.max(2600, msg.length * 70));
 }
 
 function switchTab(name, title) {
@@ -699,7 +701,9 @@ async function saveNotify(test) {
   if (!test) { toast(r.enabled ? 'Saved. Messages go to your phone' : 'Saved. No messages are sent'); return; }
   toast('Sending a test message');
   const t = await apiPost('/opens1/notify/test');
-  toast(t.error ? t.error.message : t.note || 'The server took the test message' + (r.picture && !t.picture ? ', but the camera gave no picture' : '. It should be on your phone now'));
+  const how = t.error ? t.error.message : t.note || 'The server took the test message' + (r.picture && !t.picture ? ', but the camera gave no picture' : '. It should be on your phone now');
+  toast(how);
+  el('notifyNote').textContent = how; // stays to be read
 }
 
 function openNotifyHelp() {
