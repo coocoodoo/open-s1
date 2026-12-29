@@ -146,6 +146,61 @@ that is always on. The printer sends to local addresses only and refuses the pub
   `NTFY_UPSTREAM_BASE_URL=https://ntfy.sh`. It then tells ntfy.sh *that* there is a message, not what it says; the phone
   fetches the text from your server. Without it a message can take hours.
 
+### Through Home Assistant
+
+If you run Home Assistant, it can take the messages instead of ntfy. Nothing has to be installed there. The **?** on the
+web page of the printer shows these steps with your addresses and a new webhook ID already filled in.
+
+1. **A camera for the pictures.** Open **Settings**, **Devices & services**, **Add integration**, **Generic Camera**.
+   Enter `http://<printer address>/opens1/notify/picture.jpg` as the still image URL and leave the stream empty. The
+   camera is named after the address, for example `camera.192_168_1_50`.
+2. **An automation.** Open **Settings**, **Automations & scenes**, create a new one, choose **Edit in YAML** in its menu
+   and put this in, with your own webhook ID, phone and camera. Type `notify.` under **Developer tools**, **Actions**, to
+   see the name of your phone.
+
+```yaml
+alias: Messages from the printer
+mode: queued
+triggers:
+  - trigger: webhook
+    webhook_id: choose-a-long-random-id
+    allowed_methods: [POST]
+    local_only: true
+actions:
+  - action: notify.mobile_app_your_phone
+    data:
+      title: "{{ trigger.json.title }}"
+      message: "{{ trigger.json.message }}"
+      data: >-
+        {% set link = {'url': trigger.json.url | default(''),
+                       'clickAction': trigger.json.url | default('')} %}
+        {% set picture = {'attachment': {
+                            'url': '/api/camera_proxy/camera.192_168_1_50',
+                            'content-type': 'jpeg'}} %}
+        {{ dict(link, **picture) if trigger.json.image is defined else link }}
+```
+
+3. **The printer.** Choose **Home Assistant** under **Messages to your phone**, enter its address as you open it at home,
+   such as `http://192.168.1.20:8123`, and the webhook ID. The whole address of the webhook works too. Tick
+   **Send messages** and press **Save and send a test**.
+4. **Only with https:** if nobody the printer knows vouches for the certificate, as with one of your own or an origin
+   certificate of Cloudflare, press **Accept and try again**. The printer remembers the certificate the server shows at
+   that moment and refuses any other. After you renew it, take the tick away at **Accept this server's own certificate**,
+   save, and accept the new one. The same goes for an ntfy server with https.
+
+- **The test does not arrive:** Home Assistant does not say when the webhook ID is wrong. Look at **Traces** of the
+  automation: nothing there means that the ID differs, an error means that the name of the phone is wrong.
+- **iPhone:** press and hold the message to see the picture. App version 2026.12.0 does not show the small one.
+- **Android:** `attachment` is tried on an iPhone only. If no picture comes, put
+  `'image': '/api/camera_proxy/<your camera>'` in its place.
+- The camera has the newest picture only, so an older message may show a newer one.
+- The printer and Home Assistant have to keep their addresses. Reserve them in your router.
+- A tap on the message opens the web page of the printer, which works at home or through a VPN.
+- For automations of your own: `trigger.json.problem` is true for anything that needs attention, `trigger.json.print` for
+  a message about a print, and `trigger.json.image` is there when it has a picture.
+- The printer talks only to Home Assistant. The Home Assistant app usually gets its messages through the servers of
+  Google or Apple, with their text.
+
 ## 8. Updates
 
 On the web page, open **System** and upload `opens1_wifi_ota_v1.1.17.tar.gz` of the new version. If a new version crashes

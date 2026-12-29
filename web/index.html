@@ -574,13 +574,16 @@
               <label class="toggle-lbl"><input type="checkbox" id="notifyOn" /> Send messages</label>
             </div>
             <div class="card-sep"></div>
-            <p class="hint">Through your own ntfy server. It has to be on your network: the printer sends nothing to the internet.</p>
+            <p class="hint">Through your own ntfy server or Home Assistant. It has to be on your network: the printer sends nothing to the internet.</p>
             <div class="wifi-form">
+              <label for="notifyService">Through</label>
+              <select id="notifyService" onchange="showNotifyService()"><option value="ntfy">ntfy</option><option value="homeassistant">Home Assistant</option></select>
               <label for="notifyServer">Server</label>
-              <input type="text" id="notifyServer" placeholder="http://192.168.1.20:2586" autocomplete="off" />
-              <label for="notifyTopic">Topic</label>
+              <input type="text" id="notifyServer" placeholder="http://192.168.1.20:2586" autocomplete="off" oninput="showNotifyService()" />
+              <span id="notifyOwnCertRow" hidden><label class="toggle-lbl"><input type="checkbox" id="notifyOwnCert" /> Accept this server's own certificate</label></span>
+              <label for="notifyTopic" id="notifyTopicLbl">Topic</label>
               <input type="text" id="notifyTopic" placeholder="printer" autocomplete="off" />
-              <label for="notifyToken">Access token</label>
+              <label for="notifyToken" id="notifyTokenLbl">Access token</label>
               <input type="password" id="notifyToken" autocomplete="new-password" />
               <span id="notifyNoTokenRow" hidden><label class="toggle-lbl"><input type="checkbox" id="notifyNoToken" /> Remove the saved token</label></span>
               <label for="notifyWhat">Send</label>
@@ -593,6 +596,7 @@
               </div>
             </div>
             <p class="muted" id="notifyNote"></p>
+            <button class="btn btn-plain" id="notifyAccept" onclick="acceptOwnCert()" hidden>Accept and try again</button>
           </div>
           <div class="card" id="screenCard"><div class="card-head"><h2>Printer screen</h2><button class="btn btn-sm btn-plain" onclick="loadScreen()">Refresh</button></div><div class="card-sep"></div>
             <img id="screenImg" class="screen-view" alt="What the printer's touchscreen shows" onclick="tapScreen(event)" />
@@ -729,6 +733,43 @@
         <p><b>Tailscale or another VPN:</b> the printer is not part of it and needs the address in your own network, as a number. The phone may use the address of the VPN. That one belongs in NTFY_BASE_URL then, or pictures do not open away from home.</p>
         <p><b>No pictures?</b> ntfy takes them only with both settings that begin with NTFY_ above.</p>
         <p><b>iPhone:</b> without one more setting, NTFY_UPSTREAM_BASE_URL, messages may take hours. The install guide has it.</p>
+      </div>
+      <div id="notifyHelpHA" hidden>
+        <p>An automation in Home Assistant takes the messages and sends them on to its app on your phone. Nothing has to be installed in Home Assistant.</p>
+        <ol>
+          <li><b>For pictures:</b> in Home Assistant, open <b>Settings</b>, <b>Devices &amp; services</b>, <b>Add integration</b>, <b>Generic Camera</b>. Put this in as the still image URL and leave the stream empty:
+            <pre id="notifyHelpPicture"></pre>
+            <button class="btn btn-sm btn-plain" onclick="copyHelp('notifyHelpPicture', this)">Copy</button></li>
+          <li>Open <b>Settings</b>, <b>Automations &amp; scenes</b>, create a new automation, choose <b>Edit in YAML</b> in its menu, and put this in:
+            <pre id="notifyHelpYaml">alias: Messages from the printer
+mode: queued
+triggers:
+  - trigger: webhook
+    webhook_id: <span id="notifyHelpId"></span>
+    allowed_methods: [POST]
+    local_only: true
+actions:
+  - action: notify.mobile_app_your_phone
+    data:
+      title: "{{ trigger.json.title }}"
+      message: "{{ trigger.json.message }}"
+      data: &gt;-
+        {% set link = {'url': trigger.json.url | default(''),
+                       'clickAction': trigger.json.url | default('')} %}
+        {% set picture = {'attachment': {
+                            'url': '/api/camera_proxy/<span id="notifyHelpCamera"></span>',
+                            'content-type': 'jpeg'}} %}
+        {{ dict(link, **picture) if trigger.json.image is defined else link }}</pre>
+            <button class="btn btn-sm btn-plain" onclick="copyHelp('notifyHelpYaml', this)">Copy</button>
+            <button class="btn btn-sm btn-plain" onclick="newWebhookId()">New webhook ID</button></li>
+          <li>Put the name of your phone in place of <b>mobile_app_your_phone</b>: type <b>notify.</b> under <b>Developer tools</b>, <b>Actions</b>, to see it. Check that the camera got the name that stands there. Save the automation.</li>
+          <li>Enter the address of Home Assistant here, as you open it at home. The port is often 8123, but not always. Tick <b>Send messages</b>, then press <b>Save and send a test</b>.</li>
+          <li><b>Only with https:</b> if the printer does not trust the certificate, press <b>Accept and try again</b>. It remembers this one and refuses any other.</li>
+        </ol>
+        <p id="notifyHelpIdNote"></p>
+        <p><b>The test does not arrive?</b> Home Assistant does not say when the ID is wrong. Open <b>Traces</b> of the automation: nothing there means the ID differs, an error means the name of the phone is wrong.</p>
+        <p><b>No picture on an iPhone?</b> Press and hold the message.</p>
+        <p><b>Later:</b> the printer and Home Assistant have to keep their addresses. Reserve them in your router.</p>
       </div>
       <div class="dialog-actions"><button class="btn btn-primary" onclick="document.getElementById('notifyHelp').close()" autofocus>Close</button></div>
     </div>
