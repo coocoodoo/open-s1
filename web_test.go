@@ -25,6 +25,7 @@ var webControls = []string{
 	`connectWifi()`,
 	`saveNotify(false)`,
 	`saveNotify(true)`,
+	`openNotifyHelp()`,
 	`copyOrcaHost()`,
 	`emergencyStop()`,
 	`extrude(-25)`,

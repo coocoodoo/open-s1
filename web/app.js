@@ -702,6 +702,28 @@ async function saveNotify(test) {
   toast(t.error ? t.error.message : t.note || 'The server took the test message' + (r.picture && !t.picture ? ', but the camera gave no picture' : '. It should be on your phone now'));
 }
 
+function openNotifyHelp() {
+  const box = document.getElementById('notifyHelp');
+  box.showModal();
+  box.scrollTop = 0;
+}
+
+// Copies the text of an element. Browsers have navigator.clipboard only on pages with https or on
+// localhost, which the printer is not; there the text is selected and copied the old way.
+async function copyHelp(id, btn) {
+  const el = document.getElementById(id);
+  let done = false;
+  try {
+    await navigator.clipboard.writeText(el.textContent);
+    done = true;
+  } catch (e) {
+    getSelection().selectAllChildren(el);
+    done = document.execCommand('copy');
+  }
+  btn.textContent = done ? 'Copied' : 'Selected. Copy it with Ctrl+C';
+  setTimeout(() => { btn.textContent = 'Copy'; }, 2500);
+}
+
 // Changes in the editor that are not saved yet stay when the tab is opened again (keepEdits).
 // Only the Reload button takes them away.
 let cfgDirty = false;

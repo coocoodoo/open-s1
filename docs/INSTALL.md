@@ -133,6 +133,11 @@ that is always on. The printer sends to local addresses only and refuses the pub
 - **Pictures:** messages about a print bring a picture from the camera. The server keeps it for three hours, and whoever
   can read the topic can see it. ntfy takes pictures only with `NTFY_ATTACHMENT_CACHE_DIR` and `NTFY_BASE_URL` set, as
   above. Without them the text arrives alone. Pictures can be switched off.
+- **Tailscale or another VPN:** the printer is not part of it, so it needs the address of the server in your own network,
+  such as `http://192.168.1.20:2586`. The phone may use the address of the VPN, such as
+  `https://server.example.ts.net`, with the same topic. Set `NTFY_BASE_URL` to that one, or pictures do not open away
+  from home.
+- The **?** on the web page has the short version of all this.
 - Enter the address as a number. Names that end in `.local` are not found by the printer.
 - Without further settings, everybody in your network can read and write the topics of an ntfy server. If you give it
   users, enter an access token that may write to the topic.

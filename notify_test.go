@@ -471,3 +471,23 @@ func TestAPictureComesWithAMessageAboutAPrint(t *testing.T) {
 		t.Error("a picture was taken although they are switched off")
 	}
 }
+
+// The printer's page has no https, and browsers keep the clipboard from such pages.
+func TestHelpCanBeCopiedWithoutHttps(t *testing.T) {
+	runJS(t, `
+const el = { textContent: 'docker run' }, btn = { textContent: 'Copy' };
+let selected = null, works = true;
+const document = { getElementById: () => el, execCommand: c => c === 'copy' && selected === el && works };
+const getSelection = () => ({ selectAllChildren: e => { selected = e; } });
+const setTimeout = () => {};
+Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
+`+jsFunction(t, webSource(t, "app.js"), "async function copyHelp(id, btn) {")+`
+(async () => {
+  await copyHelp('x', btn);
+  if (btn.textContent !== 'Copied') throw new Error('without a clipboard: ' + btn.textContent);
+  works = false;
+  await copyHelp('x', btn);
+  if (!btn.textContent.includes('Ctrl+C')) throw new Error('not said: ' + btn.textContent);
+})().catch(e => { console.error(e); process.exit(1); });
+`)
+}

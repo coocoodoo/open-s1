@@ -455,3 +455,10 @@ canvas { width: 100%; background: var(--canvas-bg); border-radius: 8px; display:
 .flow-pick .muted { font-size: 12px; min-height: 1.2em; }
 .progress-meta[hidden], .progress-bar[hidden], .line[hidden] { display: none; }
 .stage-msg.stage-big { font-size: 18px; font-weight: 600; color: var(--text); }
+
+.help-btn { width: 24px; height: 24px; margin-left: 4px; padding: 0; border: 1px solid var(--border); border-radius: 50%; background: var(--surface-alt); color: var(--text); font: inherit; font-size: 13px; line-height: 1; cursor: pointer; vertical-align: 2px; }
+.help-btn:hover, .help-btn:focus-visible { border-color: var(--accent); color: var(--accent); }
+.help { font-size: 14px; }
+.help ol { margin: 0 0 10px; padding-left: 20px; }
+.help li { margin-bottom: 10px; line-height: 1.5; }
+.help pre { margin: 8px 0; padding: 10px 12px; overflow-x: auto; background: var(--canvas-bg); border: 1px solid var(--border); border-radius: 8px; font-size: 12px; line-height: 1.45; }
