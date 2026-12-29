@@ -115,12 +115,32 @@ change them or have a filament measured again.
 - **After a power cut** both screens offer to continue. Check first that the part is still stuck to the plate.
 - **Boot logo:** tap the screen to skip it.
 
-## 7. Updates
+## 7. Messages to your phone
+
+Open S1 can send its messages to your phone: a print is done, stopped, or paused by itself, the camera sees a failed
+print, a calibration is over. It uses [ntfy](https://ntfy.sh), a small program that you run on a computer in your network
+that is always on. The printer sends to local addresses only and refuses the public server ntfy.sh.
+
+1. Start the server, for example with Docker:
+   `docker run -d --name ntfy --restart unless-stopped -p 2586:80 -e NTFY_BASE_URL=http://<server address>:2586 binwiederhier/ntfy serve`
+2. In the ntfy app, subscribe to a topic such as `printer` and choose your own server, `http://<server address>:2586`.
+3. On the web page of the printer, open **System**, **Messages to your phone**, enter the same server and topic, tick
+   **Send messages** and press **Save and send a test**.
+
+- Enter the address as a number. Names that end in `.local` are not found by the printer.
+- Without further settings, everybody in your network can read and write the topics of an ntfy server. If you give it
+  users, enter an access token that may write to the topic.
+- **Android:** the app gets the messages straight from your server. Away from home it needs a VPN to your network.
+- **iPhone:** Apple delivers messages only through its own servers. For messages at once, your ntfy server needs
+  `NTFY_UPSTREAM_BASE_URL=https://ntfy.sh`. It then tells ntfy.sh *that* there is a message, not what it says; the phone
+  fetches the text from your server. Without it a message can take hours.
+
+## 8. Updates
 
 On the web page, open **System** and upload `opens1_wifi_ota_v1.1.17.tar.gz` of the new version. If a new version crashes
 three times in a row, the printer goes back to the previous one by itself.
 
-## 8. Back to the stock interface
+## 9. Back to the stock interface
 
 - On the web page: **System**, **Restore Stock Firmware**.
 - With a USB stick: copy `Restore_Stock_KS1.swu` to `aGVscF9zb3Nf/update.swu` as in step 2 and plug it in. After three

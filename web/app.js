@@ -52,7 +52,7 @@ function switchTab(name, title) {
   if (name === 'health') loadHMS();
   if (name === 'files') loadFiles();
   if (name === 'console') loadConsole();
-  if (name === 'system') { loadStorage(); loadPrivacy(); loadOTA(); loadConfig(true); loadScreen(); }
+  if (name === 'system') { loadStorage(); loadPrivacy(); loadOTA(); loadConfig(true); loadScreen(); loadNotify(); }
   window.scrollTo(0, 0);
 }
 
@@ -666,6 +666,38 @@ async function connectWifi() {
   if (!ssid) { toast('Enter an SSID first'); return; }
   const r = await apiPost('/opens1/wifi/connect', { ssid, password });
   toast(r.error ? r.error.message : 'Connecting. If it fails, the printer returns to this network in a minute.');
+}
+
+// Messages to a phone. The token is never sent back by the printer; an empty field keeps it.
+function showNotify(d) {
+  const el = id => document.getElementById(id);
+  el('notifyOn').checked = !!d.enabled;
+  el('notifyServer').value = d.server || '';
+  el('notifyTopic').value = d.topic || '';
+  el('notifyToken').value = '';
+  el('notifyToken').placeholder = d.has_token ? 'Saved. Leave empty to keep it' : 'Only if your server asks for one';
+  el('notifyNoTokenRow').hidden = !d.has_token;
+  el('notifyNoToken').checked = false;
+  el('notifyWhat').value = d.problems_only ? 'problems' : 'all';
+  el('notifyNote').textContent = d.last_error ? 'The last message did not arrive. ' + d.last_error : '';
+}
+
+async function loadNotify() {
+  try { showNotify(await apiGet('/opens1/notify')); } catch (e) { document.getElementById('notifyNote').textContent = 'The printer did not answer.'; }
+}
+
+async function saveNotify(test) {
+  const el = id => document.getElementById(id);
+  const body = { enabled: el('notifyOn').checked, server: el('notifyServer').value, topic: el('notifyTopic').value, problems_only: el('notifyWhat').value === 'problems' };
+  const token = el('notifyToken').value.trim();
+  if (token || el('notifyNoToken').checked) body.token = token;
+  const r = await apiPost('/opens1/notify', body);
+  if (r.error) { toast(r.error.message); return; }
+  showNotify(r);
+  if (!test) { toast(r.enabled ? 'Saved. Messages go to your phone' : 'Saved. No messages are sent'); return; }
+  toast('Sending a test message');
+  const t = await apiPost('/opens1/notify/test');
+  toast(t.error ? t.error.message : 'The server took the test message. It should be on your phone now');
 }
 
 // Changes in the editor that are not saved yet stay when the tab is opened again (keepEdits).

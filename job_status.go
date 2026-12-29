@@ -406,6 +406,7 @@ func (s *OpenS1Server) everySecond(now time.Time) {
 	s.tickResume()
 	s.tickCalibration()
 	s.tickNotices()
+	s.tickPause(now)
 	s.tickSlack()
 	s.tickIdleHeat(now)
 	s.history.tick()

@@ -1,0 +1,329 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeNtfy answers as an ntfy server does and keeps what it was sent.
+type fakeNtfy struct {
+	*httptest.Server
+	mu    sync.Mutex
+	got   []map[string]any
+	auth  []string
+	fails int // requests that get an error 500 first
+	tries int
+}
+
+func newFakeNtfy(t *testing.T) *fakeNtfy {
+	t.Helper()
+	f := &fakeNtfy{}
+	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.tries++
+		if f.fails > 0 {
+			f.fails--
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		var m map[string]any
+		if r.Method != http.MethodPost || r.URL.Path != "/" || json.NewDecoder(r.Body).Decode(&m) != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		f.got, f.auth = append(f.got, m), append(f.auth, r.Header.Get("Authorization"))
+		_, _ = w.Write([]byte(`{"id":"abc","event":"message"}`))
+	}))
+	t.Cleanup(f.Close)
+	return f
+}
+
+func (f *fakeNtfy) titles() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, m := range f.got {
+		out = append(out, toString(m["title"]))
+	}
+	return strings.Join(out, ", ")
+}
+
+func quiet(n *Notifier) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return !n.busy
+}
+
+func notifyTo(t *testing.T, n *Notifier, server string, problemsOnly bool) {
+	t.Helper()
+	on, topic := true, "printer"
+	if err := n.update(notifyPatch{Enabled: &on, Server: &server, Topic: &topic, ProblemsOnly: &problemsOnly}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMessagesGoToThePhone(t *testing.T) {
+	srv, _, _ := newTestServer(t, aceStatus(""))
+	f := newFakeNtfy(t)
+
+	srv.notices.add(Notice{Title: "Before", OK: true})
+	if !quiet(srv.notify) || f.titles() != "" {
+		t.Error("a message was sent before anybody asked for it")
+	}
+
+	notifyTo(t, srv.notify, f.URL, false)
+	srv.notices.add(Notice{Title: "Preheated", Text: "The nozzle has 220°C.", OK: true})
+	srv.notices.add(Notice{Title: "The print stopped", Text: "Why."})
+	waitFor(t, "both messages", func() bool { return f.titles() == "Preheated, The print stopped" })
+	f.mu.Lock()
+	good, bad := f.got[0], f.got[1]
+	f.mu.Unlock()
+	if good["topic"] != "printer" || good["message"] != "The nozzle has 220°C." || good["priority"] != nil {
+		t.Errorf("a good message: %v", good)
+	}
+	if toFloat(bad["priority"]) != 4 {
+		t.Errorf("a problem is not marked: %v", bad)
+	}
+
+	notifyTo(t, srv.notify, f.URL, true)
+	srv.notices.add(Notice{Title: "Fine", OK: true})
+	srv.notices.add(Notice{Title: "Not fine"})
+	waitFor(t, "the problem", func() bool { return strings.HasSuffix(f.titles(), "Not fine") })
+	if strings.Contains(f.titles(), "Fine") {
+		t.Errorf("only problems were asked for: %s", f.titles())
+	}
+}
+
+// A server that is away must not hold up a print, and what happened meanwhile is not lost.
+func TestAServerThatIsAwayHoldsNothingUp(t *testing.T) {
+	n := NewNotifier(t.TempDir())
+	n.retry = []time.Duration{10 * time.Millisecond, 10 * time.Millisecond}
+	f := newFakeNtfy(t)
+	f.fails = 2
+	notifyTo(t, n, f.URL, false)
+	n.push(Notice{Title: "one"})
+	waitFor(t, "the third try", func() bool { return f.titles() == "one" })
+	waitFor(t, "the end", func() bool { return quiet(n) })
+	if e := n.status()["last_error"]; e != "" {
+		t.Errorf("delivered, and still: %v", e)
+	}
+
+	// One that never answers.
+	release := make(chan struct{})
+	hangs := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+	defer hangs.Close()
+	defer close(release)
+	n.retry = nil
+	notifyTo(t, n, hangs.URL, false)
+	start := time.Now()
+	for range 200 {
+		n.push(Notice{Title: "x"})
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("200 messages took %v", d)
+	}
+	n.mu.Lock()
+	waiting := len(n.queue)
+	n.mu.Unlock()
+	if waiting > notifyQueued {
+		t.Errorf("%d messages wait", waiting)
+	}
+	off := false
+	_ = n.update(notifyPatch{Enabled: &off})
+}
+
+// "No cloud" holds for messages too, whatever the name of the server leads to.
+func TestMessagesStayOnTheOwnNetwork(t *testing.T) {
+	for ip, want := range map[string]bool{
+		"192.168.1.20": true, "10.0.0.5": true, "172.16.3.4": true, "169.254.1.1": true, "127.0.0.1": true,
+		"::1": true, "fd12::1": true, "fe80::1": true, "::ffff:192.168.1.20": true,
+		"8.8.8.8": false, "172.32.0.1": false, "100.64.0.1": false, "2001:db8::1": false, "::ffff:8.8.8.8": false, "0.0.0.0": false,
+	} {
+		if got := localAddr(netip.MustParseAddr(ip)); got != want {
+			t.Errorf("%s is local: %v", ip, got)
+		}
+		if err := localOnly("tcp", netip.AddrPortFrom(netip.MustParseAddr(ip), 80).String(), nil); (err == nil) != want {
+			t.Errorf("a connection to %s: %v", ip, err)
+		}
+	}
+	for text, want := range map[string]string{
+		"http://192.168.1.20:2586": "http://192.168.1.20:2586", " 192.168.1.20:2586/ ": "http://192.168.1.20:2586",
+		"https://ntfy.lan": "https://ntfy.lan", "": "",
+	} {
+		if got, err := notifyServer(text); err != nil || got != want {
+			t.Errorf("%q: %q, %v", text, got, err)
+		}
+	}
+	for _, text := range []string{"http://8.8.8.8", "http://192.168.1.20/printer", "ftp://192.168.1.20", "http://", "http://me:secret@192.168.1.20", "http://192.168.1.20?x=1"} {
+		if got, err := notifyServer(text); err == nil {
+			t.Errorf("%q was taken as %q", text, got)
+		}
+	}
+
+	// A server that sends the printer elsewhere: the token must not follow.
+	other := newFakeNtfy(t)
+	moved := httptest.NewServer(http.RedirectHandler(other.URL, http.StatusTemporaryRedirect))
+	defer moved.Close()
+	n := NewNotifier(t.TempDir())
+	if again, err := n.send(NotifyConfig{Server: moved.URL, Topic: "printer", Token: "tk_1"}, Notice{Title: "x"}); err == nil || again {
+		t.Errorf("a redirect: %v, again %v", err, again)
+	}
+	if other.tries != 0 {
+		t.Error("the printer followed a redirect")
+	}
+}
+
+func TestTheTokenStaysOnThePrinter(t *testing.T) {
+	srv, _, ts := newTestServer(t, aceStatus(""))
+	f := newFakeNtfy(t)
+	code, m := post(t, ts.URL+"/opens1/notify", `{"enabled":true,"server":"`+f.URL+`","topic":"printer","token":"tk_secret"}`)
+	if code != http.StatusOK || m["has_token"] != true {
+		t.Fatalf("%d %v", code, m)
+	}
+	for _, path := range []string{"/opens1/notify", "/opens1/settings"} {
+		res, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b strings.Builder
+		_ = res.Write(&b)
+		res.Body.Close()
+		if strings.Contains(b.String(), "tk_secret") {
+			t.Errorf("%s gives the token away", path)
+		}
+	}
+	if code, m := post(t, ts.URL+"/opens1/notify/test", ""); code != http.StatusOK {
+		t.Errorf("a test message: %d %v", code, m)
+	}
+	if f.titles() != "Test from Open S1" || f.auth[0] != "Bearer tk_secret" {
+		t.Errorf("sent %s with %q", f.titles(), f.auth)
+	}
+	if res, err := http.Get(ts.URL + "/opens1/notify/test"); err != nil || res.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("a GET sends a test message: %v %v", res, err)
+	}
+
+	// It is there after a restart, and goes when another server is entered.
+	dir := filepath.Dir(srv.notify.path)
+	if c := NewNotifier(dir).config(); c.Token != "tk_secret" || !c.Enabled || c.Topic != "printer" {
+		t.Errorf("after a restart: %+v", c)
+	}
+	if _, m := post(t, ts.URL+"/opens1/notify", `{"topic":"other"}`); m["has_token"] != true {
+		t.Error("the token went with a change of the topic")
+	}
+	if _, m := post(t, ts.URL+"/opens1/notify", `{"server":"http://192.168.77.7"}`); m["has_token"] != false {
+		t.Error("the token would be sent to another server")
+	}
+	if b, _ := os.ReadFile(srv.notify.path); strings.Contains(string(b), "tk_secret") {
+		t.Error("the token is still in the file")
+	}
+
+	before := srv.notify.config()
+	for _, bad := range []string{`{"topic":"a b"}`, `{"topic":"","enabled":true}`, `{"server":"http://8.8.8.8"}`, `{"token":"a\nb"}`, `{`} {
+		if code, _ := post(t, ts.URL+"/opens1/notify", bad); code != http.StatusBadRequest {
+			t.Errorf("%s: %d", bad, code)
+		}
+	}
+	if srv.notify.config() != before {
+		t.Error("a change that was refused was made in part")
+	}
+}
+
+func TestAnswersOfTheServerAreExplained(t *testing.T) {
+	for _, c := range []struct {
+		code       int
+		body, want string
+	}{
+		{200, `{"id":"x"}`, ""},
+		{200, `<html>`, "not an ntfy server"},
+		{403, `{"error":"forbidden"}`, "token"},
+		{302, ``, "another address"},
+		{429, `{"error":"limit reached"}`, "limit reached"},
+		{502, ``, "502"},
+	} {
+		err := ntfyAnswer(c.code, []byte(c.body))
+		if (err == nil) != (c.want == "") || (err != nil && !strings.Contains(err.Error(), c.want)) {
+			t.Errorf("%d %s: %v", c.code, c.body, err)
+		}
+	}
+}
+
+// Only a pause nobody asked for is news.
+func TestAPrintThatPausesByItselfIsToldOnce(t *testing.T) {
+	srv, eng, _ := newTestServer(t, aceStatus(""))
+	f := newFakeNtfy(t)
+	notifyTo(t, srv.notify, f.URL, false)
+	now := time.Now()
+	look := func(state string, seconds int) {
+		t.Helper()
+		// Both, or the next look at the engine would bring the state from before back.
+		setPrintState(srv, eng, map[string]any{"state": state, "filename": "part.gcode", "message": ""}, map[string]any{})
+		for range seconds {
+			now = now.Add(time.Second)
+			srv.tickPause(now)
+		}
+	}
+	sent := func() int {
+		waitFor(t, "the queue", func() bool { return quiet(srv.notify) })
+		return strings.Count(f.titles(), "paused")
+	}
+
+	look("paused", 20) // Open S1 was started while the print waited
+	look("printing", 3)
+	look("paused", pauseSettled-1)
+	look("printing", 3)
+	if n := sent(); n != 0 {
+		t.Fatalf("%d messages before anything happened", n)
+	}
+	look("paused", 60)
+	if n := sent(); n != 1 {
+		t.Fatalf("%d messages about one pause", n)
+	}
+	if srv.notices.next(false) != nil {
+		t.Error("the screens show it anyway and need no message")
+	}
+	look("printing", 3)
+	_ = srv.klipper.RunGcode("PAUSE")
+	now = time.Now()
+	look("paused", 60)
+	if n := sent(); n != 1 {
+		t.Error("a pause the user asked for was told")
+	}
+	look("printing", 3)
+	look("paused", 60)
+	if n := sent(); n != 2 {
+		t.Errorf("%d messages after the next pause", n)
+	}
+}
+
+// The page must not wipe the saved token when something else is changed.
+func TestTheWebPageKeepsTheToken(t *testing.T) {
+	app := webSource(t, "app.js")
+	runJS(t, `
+const els = {};
+const document = { getElementById: id => els[id] ??= { value: '', checked: false } };
+const toast = () => {};
+const sent = [];
+const apiPost = async (url, body) => { sent.push([url, body]); return { enabled: true, server: 'http://192.168.1.20', topic: 'p', has_token: true, last_error: '' }; };
+`+jsFunction(t, app, "function showNotify(d) {")+jsFunction(t, app, "async function saveNotify(test) {")+`
+(async () => {
+  await saveNotify(false);
+  if (sent.length !== 1 || 'token' in sent[0][1]) throw new Error('saved: ' + JSON.stringify(sent));
+  els.notifyToken.value = 'tk_1';
+  await saveNotify(true);
+  if (sent[1][1].token !== 'tk_1' || sent[2][0] !== '/opens1/notify/test') throw new Error('test: ' + JSON.stringify(sent));
+  if (els.notifyToken.value !== '') throw new Error('the token stays in the field');
+  els.notifyNoToken.checked = true;
+  await saveNotify(false);
+  if (sent[3][1].token !== '') throw new Error('not removed: ' + JSON.stringify(sent[3]));
+})().catch(e => { console.error(e); process.exit(1); });
+`)
+}

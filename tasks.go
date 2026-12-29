@@ -29,9 +29,10 @@ type Notice struct {
 }
 
 type noticeBoard struct {
-	mu   sync.Mutex
-	last int64
-	list []Notice
+	mu    sync.Mutex
+	last  int64
+	list  []Notice
+	onAdd func(Notice) // passes every message on; must not wait. Set before the first message
 }
 
 const noticesKept = 5
@@ -47,6 +48,9 @@ func (b *noticeBoard) add(n Notice) {
 	b.mu.Unlock()
 	log.Printf("[notice] %s: %s", n.Title, n.Text)
 	TriggerBuzzer(150)
+	if b.onAdd != nil {
+		b.onAdd(n)
+	}
 }
 
 // next is the oldest message that waits for a confirmation. The touchscreen leaves out those about

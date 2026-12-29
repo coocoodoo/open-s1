@@ -47,6 +47,8 @@ It runs next to the printer's own motion software (`gklib`), which stays in plac
 - **Looks after itself:** keeps the logs in memory short, switches forgotten heaters off, reports a motion system
   that does not answer, and starts its own screen anew if it ever gets stuck. The web page shows the printer's screen,
   and a click there is a tap.
+- **Messages to your phone** through your own [ntfy](https://ntfy.sh) server: a print is done, stopped or waits for you.
+  Off until you set it up, and only to a server on your own network.
 - **Updates over Wi-Fi**, with a way back to the previous version, and a USB file that restores the stock interface.
 
 ## Install
@@ -91,6 +93,7 @@ python deploy_wifi.py --ip <printer address>
 | `calibrate_*.go`, `nozzle_clean.go`, `bed_area.go`, `bed_check.go` | automatic calibration, clean nozzle, bed leveling under the part, quick bed check, filament memory, flow calibration |
 | `flowtest.go`, `layertest.go`, `ghosttest.go` | test prints with seven pads or sections |
 | `tasks.go`, `idle_heat.go` | long jobs in the background and the messages at their end, forgotten heaters |
+| `notify.go` | messages to a phone |
 | `saved_files.go`, `file_cache.go`, `log_cap.go` | saving settings safely, small files kept in memory, logs kept short |
 | `preview_*.go`, `web/viewer3d.js` | 3D previews |
 | `touch_*.go`, `boot_splash.go`, `fbui_linux.go`, `screen_routes.go` | touchscreen, and its picture for the web page |

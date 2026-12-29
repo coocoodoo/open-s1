@@ -46,6 +46,8 @@ type OpenS1Server struct {
 	clock       jobClock
 	notices     noticeBoard
 	watch       watchState
+	notify      *Notifier // messages to a phone
+	pause       pauseWatch
 	slack       slackWatch
 	engineMu    sync.Mutex
 	engineReady time.Time                // when a wait for the engine last ended well; guarded by engineMu
@@ -80,6 +82,7 @@ func (s *OpenS1Server) registerAllRoutes(mux *http.ServeMux) {
 	s.registerHistoryRoutes(mux)
 	s.registerAutoCalibrationRoutes(mux)
 	s.registerNoticeRoutes(mux)
+	s.registerNotifyRoutes(mux)
 	s.registerScreenRoutes(mux)
 }
 
@@ -128,7 +131,9 @@ func main() {
 		printerCfg: *printerCfg,
 		dataDir:    *otaDir,
 		startedAt:  time.Now(),
+		notify:     NewNotifier(*otaDir),
 	}
+	srv.notices.onAdd = srv.notify.push
 	srv.ws = NewWSHub(srv)
 	srv.vision = NewVisionService(srv, *otaDir)
 	srv.hms = NewHMSService(srv, *otaDir)

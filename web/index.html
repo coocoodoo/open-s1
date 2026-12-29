@@ -568,6 +568,30 @@
               <button class="btn btn-primary" onclick="connectWifi()">Save &amp; Connect Wi-Fi</button>
             </div>
             </div>
+          <div class="card">
+            <div class="card-head">
+              <h2>Messages to your phone</h2>
+              <label class="toggle-lbl"><input type="checkbox" id="notifyOn" /> Send messages</label>
+            </div>
+            <div class="card-sep"></div>
+            <p class="hint">Through your own ntfy server. It has to be on your network: the printer sends nothing to the internet.</p>
+            <div class="wifi-form">
+              <label for="notifyServer">Server</label>
+              <input type="text" id="notifyServer" placeholder="http://192.168.1.20:2586" autocomplete="off" />
+              <label for="notifyTopic">Topic</label>
+              <input type="text" id="notifyTopic" placeholder="printer" autocomplete="off" />
+              <label for="notifyToken">Access token</label>
+              <input type="password" id="notifyToken" autocomplete="new-password" />
+              <span id="notifyNoTokenRow" hidden><label class="toggle-lbl"><input type="checkbox" id="notifyNoToken" /> Remove the saved token</label></span>
+              <label for="notifyWhat">Send</label>
+              <select id="notifyWhat"><option value="all">Everything</option><option value="problems">Only problems</option></select>
+              <div class="btn-row">
+                <button class="btn btn-primary" onclick="saveNotify(false)">Save</button>
+                <button class="btn btn-plain" onclick="saveNotify(true)">Save and send a test</button>
+              </div>
+            </div>
+            <p class="muted" id="notifyNote"></p>
+          </div>
           <div class="card" id="screenCard"><div class="card-head"><h2>Printer screen</h2><button class="btn btn-sm btn-plain" onclick="loadScreen()">Refresh</button></div><div class="card-sep"></div>
             <img id="screenImg" class="screen-view" alt="What the printer's touchscreen shows" onclick="tapScreen(event)" />
             <p class="muted" id="screenNote">A click on the picture is a tap on the printer.</p>

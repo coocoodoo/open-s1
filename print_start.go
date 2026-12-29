@@ -739,6 +739,7 @@ var actionRoutes = map[string]bool{
 	"/opens1/ace/dry":           true,
 	"/opens1/ace/slot":          true,
 	"/opens1/beep":              true,
+	"/opens1/notify/test":       true,
 	"/opens1/spaghetti/reset":   true,
 }
 

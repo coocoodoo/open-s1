@@ -23,6 +23,8 @@ var webControls = []string{
 	`confirmReboot()`,
 	`confirmRestoreStock()`,
 	`connectWifi()`,
+	`saveNotify(false)`,
+	`saveNotify(true)`,
 	`copyOrcaHost()`,
 	`emergencyStop()`,
 	`extrude(-25)`,
