@@ -17,6 +17,7 @@ import (
 	"github.com/srwiley/rasterx"
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/opentype"
+	"golang.org/x/image/font/sfnt"
 	"golang.org/x/image/math/fixed"
 )
 
@@ -200,6 +201,7 @@ const (
 
 type AssetEngine struct {
 	faces    map[FontStyle]font.Face
+	regular  *opentype.Font
 	svgMu    sync.RWMutex
 	svgCache map[string]*image.Alpha
 }
@@ -232,6 +234,7 @@ func (ae *AssetEngine) loadFonts() {
 	if err1 != nil || err2 != nil {
 		return
 	}
+	ae.regular = regFont
 	mk := func(f *opentype.Font, sz float64) font.Face {
 		face, _ := opentype.NewFace(f, &opentype.FaceOptions{
 			Size:    sz,
@@ -677,10 +680,26 @@ func fromDisplay(raw []byte, w, h, stride, bytesPerPx int) *image.RGBA {
 	return img
 }
 
+// drawable says that the font has this letter.
+func drawable(r rune) bool {
+	if r < 127 {
+		return r >= 32
+	}
+	f := GetAssetEngine().regular
+	if f == nil {
+		return false
+	}
+	var buf sfnt.Buffer
+	i, err := f.GlyphIndex(&buf, r)
+	return err == nil && i != 0
+}
+
+// truncateText puts one "~" in the place of letters the font does not have. Up to 1.2.1 those were
+// all letters with an accent, too.
 func truncateText(s string, maxChars int) string {
 	var clean []rune
 	for _, r := range s {
-		if (r >= 32 && r <= 126) || r == '°' || r == '×' || r == '·' {
+		if drawable(r) {
 			clean = append(clean, r)
 		} else if len(clean) == 0 || clean[len(clean)-1] != '~' {
 			clean = append(clean, '~')

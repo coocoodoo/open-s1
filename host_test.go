@@ -376,24 +376,24 @@ func TestStorageIsGuarded(t *testing.T) {
 }
 
 func TestWifiGoesBackWhenItCannotConnect(t *testing.T) {
-	if cfg, err := buildWPAConfig(`Caf\u00e9 "5G"`, `p"ss\word1`); err != nil || !strings.Contains(cfg, `psk="p"ss\word1"`) || strings.Contains(cfg, "5G") {
+	if cfg, err := buildWPAConfig(`Caf\u00e9 "5G"`, `p"ss\word1`, false); err != nil || !strings.Contains(cfg, `psk="p"ss\word1"`) || strings.Contains(cfg, "5G") {
 		t.Fatalf("%v\n%s", err, cfg)
 	}
 	for _, bad := range [][2]string{{"", "12345678"}, {"net", "short"}, {"net", "line\nbreak1"}, {strings.Repeat("x", 33), "12345678"}} {
-		if _, err := buildWPAConfig(bad[0], bad[1]); err == nil {
+		if _, err := buildWPAConfig(bad[0], bad[1], false); err == nil {
 			t.Errorf("accepted %q", bad)
 		}
 	}
 	path := filepath.Join(t.TempDir(), "wpa.conf")
 	_ = os.WriteFile(path, []byte("old"), 0600)
 	tries := 0
-	if err := switchWifi(path, "new", func() { tries++ }, func() bool { return false }, 60*time.Millisecond); err == nil || tries != 2 {
+	if err := switchWifi(path, "new", func() { tries++ }, func() (bool, error) { return false, nil }, 60*time.Millisecond); err == nil || tries != 2 {
 		t.Fatal(err, tries)
 	}
 	if b, _ := os.ReadFile(path); string(b) != "old" {
 		t.Fatalf("left with %q", b)
 	}
-	if err := switchWifi(path, "new", func() {}, func() bool { return true }, time.Second); err != nil {
+	if err := switchWifi(path, "new", func() {}, func() (bool, error) { return true, nil }, time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(path); string(b) != "new" {

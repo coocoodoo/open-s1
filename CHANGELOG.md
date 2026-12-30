@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.3.0 (2026-12-30)
+
+- **A Wi-Fi wizard on the touchscreen.** Settings, Network, "Choose a network" lists the networks nearby with their
+  signal. Tap one, type its password on a screen keyboard, and the printer connects. If that does not work, it goes
+  back to the network from before and the password is still there to be corrected. A hidden network can be typed by
+  its name. Networks the printer cannot join (a personal login, WPA3 only, WEP) are listed and say why.
+- **A screen keyboard** with capitals, digits and every sign a password may have. The password is shown as dots until
+  "Show" is tapped, is forgotten when the page is left, and never gets into the log.
+- **A wrong password is noticed sooner,** after about 20 seconds and no longer after a minute, and the message says so.
+  This holds for the web page, too.
+- **Fixed:** on a printer that never had a network, nothing had started the Wi-Fi, so a search found nothing.
+- **Fixed:** networks with accented letters in their name were listed wrongly and could not be joined.
+- **Fixed:** the touchscreen drew accented letters as "~", in the names of files, too.
+
 ## 1.2.1 (2026-12-30)
 
 - **The tune's switch is on the touchscreen too.** Settings, then "Print options", has a line "Tune when a print is

@@ -69,6 +69,7 @@ type TouchApp struct {
 	flowKind   int     // material on the external spool
 	flowTemp   float64 // 0: the usual one
 	fineTest   bool
+	wizard     wifiWizard
 
 	cacheMu      sync.RWMutex // guards everything below; goroutines write to it
 	toastMsg     string
@@ -185,8 +186,13 @@ func (a *TouchApp) open(tab, sub string) {
 	if sub == "flowcal" {
 		a.flowPick = -1
 	}
-	if sub == "files" {
+	switch {
+	case sub == "files":
 		a.refreshFiles()
+	case tab == "settings" && sub == "wifi":
+		a.srv.refreshWifi(a.requestRedraw)
+	case tab == "settings" && sub == "network":
+		a.srv.refreshWifiName(a.requestRedraw)
 	}
 }
 
@@ -295,7 +301,8 @@ func (a *TouchApp) handleTouch(ev TouchEvent) (acted bool) {
 			// or that skipped the boot logo, must not set anything off.
 			if b.Action != nil && pid == b.ID {
 				b.Action()
-				return true
+				// The taps after a key are the next letters. They are not dropped (see loop).
+				return !isKey(b.ID)
 			}
 			return false
 		}
@@ -714,6 +721,10 @@ func (a *TouchApp) render() {
 		f.alerts, _ = a.srv.hms.Evaluate()["alerts"].([]HMSAlert)
 	}
 
+	if !a.inWifiWizard() { // a password that was typed is not kept
+		a.wizard = wifiWizard{}
+	}
+
 	a.renderSidebar(f)
 	pages := map[string]func(*touchFrame){
 		"home": a.pageHome, "home/files": a.pageFiles, "home/file": a.pageFile, "home/parts": a.pageParts,
@@ -721,7 +732,7 @@ func (a *TouchApp) render() {
 		"control/nozzle": a.pageNozzle, "control/bed": a.pageBed, "control/preheat": a.pagePreheat, "control/height": a.pageHeight,
 		"filament": a.pageFilament, "filament/dryer": a.pageDryer, "filament/options": a.pageFilamentOptions,
 		"settings": a.pageSettings, "settings/calibration": a.pageCalibration, "settings/flowcal": a.pageFlowCal, "settings/flowtest": a.pageFlowTest, "settings/layertest": a.pageLayerTest, "settings/ghosttest": a.pageGhostTest, "settings/filaments": a.pageFilaments, "settings/level": a.pageLevel,
-		"settings/print": a.pagePrintOptions, "settings/network": a.pageNetwork, "settings/device": a.pageDevice,
+		"settings/print": a.pagePrintOptions, "settings/network": a.pageNetwork, "settings/wifi": a.pageWifi, "settings/wifikey": a.pageWifiKey, "settings/wifigo": a.pageWifiGo, "settings/device": a.pageDevice,
 		"health": a.pageHealth,
 	}
 	key := a.tab
