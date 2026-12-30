@@ -687,17 +687,35 @@ async function connectWifi() {
 }
 
 // Messages to a phone. The token is never sent back by the printer; an empty field keeps it.
+let notifySaved = {};
+
+// The fields that the chosen service needs. A saved token belongs to the service it was saved for.
+function showNotifyService() {
+  const el = id => document.getElementById(id);
+  const ha = el('notifyService').value === 'homeassistant';
+  const saved = notifySaved.has_token && notifySaved.service === el('notifyService').value;
+  el('notifyServer').placeholder = ha ? 'http://192.168.1.20:8123' : 'http://192.168.1.20:2586';
+  el('notifyTopicLbl').hidden = el('notifyTopic').hidden = ha;
+  el('notifyTokenLbl').textContent = ha ? 'Webhook ID' : 'Access token';
+  el('notifyToken').placeholder = saved ? 'Saved. Leave empty to keep it' : ha ? 'From the webhook trigger of your automation' : 'Only if your server asks for one';
+  el('notifyNoTokenRow').hidden = ha || !saved;
+  el('notifyOwnCertRow').hidden = !/^\s*https:/i.test(el('notifyServer').value);
+}
+
 function showNotify(d) {
   const el = id => document.getElementById(id);
+  notifySaved = d;
   el('notifyOn').checked = !!d.enabled;
+  el('notifyService').value = d.service || 'ntfy';
   el('notifyServer').value = d.server || '';
   el('notifyTopic').value = d.topic || '';
   el('notifyToken').value = '';
-  el('notifyToken').placeholder = d.has_token ? 'Saved. Leave empty to keep it' : 'Only if your server asks for one';
-  el('notifyNoTokenRow').hidden = !d.has_token;
   el('notifyNoToken').checked = false;
+  el('notifyOwnCert').checked = !!d.own_cert;
+  el('notifyAccept').hidden = true;
   el('notifyFirstLayer').checked = !!d.first_layer;
   el('notifyPicture').checked = !!d.picture;
+  showNotifyService();
   el('notifyWhat').value = d.problems_only ? 'problems' : 'all';
   el('notifyNote').textContent = d.last_error ? 'The last message did not arrive. ' + d.last_error : d.note || '';
 }
@@ -708,7 +726,7 @@ async function loadNotify() {
 
 async function saveNotify(test) {
   const el = id => document.getElementById(id);
-  const body = { enabled: el('notifyOn').checked, server: el('notifyServer').value, topic: el('notifyTopic').value, problems_only: el('notifyWhat').value === 'problems', first_layer: el('notifyFirstLayer').checked, picture: el('notifyPicture').checked };
+  const body = { enabled: el('notifyOn').checked, service: el('notifyService').value, server: el('notifyServer').value, topic: el('notifyTopic').value, problems_only: el('notifyWhat').value === 'problems', first_layer: el('notifyFirstLayer').checked, picture: el('notifyPicture').checked, own_cert: el('notifyOwnCert').checked };
   const token = el('notifyToken').value.trim();
   if (token || el('notifyNoToken').checked) body.token = token;
   const r = await apiPost('/opens1/notify', body);
@@ -717,15 +735,51 @@ async function saveNotify(test) {
   if (!test) { toast(r.enabled ? 'Saved. Messages go to your phone' : 'Saved. No messages are sent'); return; }
   toast('Sending a test message');
   const t = await apiPost('/opens1/notify/test');
-  const how = t.error ? t.error.message : t.note || 'The server took the test message' + (r.picture && !t.picture ? ', but the camera gave no picture' : '. It should be on your phone now');
+  const noPicture = r.picture && !t.picture ? ', but the camera gave no picture' : '';
+  const how = t.error ? t.error.message : r.service === 'homeassistant'
+    ? 'Home Assistant answered' + noPicture + '. If nothing arrives, check the webhook ID: Home Assistant does not say when it is wrong'
+    : t.note || 'The server took the test message' + (noPicture || '. It should be on your phone now');
   toast(how);
   el('notifyNote').textContent = how; // stays to be read
+  el('notifyAccept').hidden = !t.ask_for_own_cert;
 }
 
+function acceptOwnCert() {
+  document.getElementById('notifyOwnCert').checked = true;
+  saveNotify(true);
+}
+
+// Help for the service that is chosen. For Home Assistant the ID of the webhook is made here and
+// put into the form too, so that both sides have the same.
 function openNotifyHelp() {
-  const box = document.getElementById('notifyHelp');
+  const el = id => document.getElementById(id);
+  const box = el('notifyHelp');
+  const ha = el('notifyService').value === 'homeassistant';
+  el('notifyHelpTitle').textContent = ha ? 'Messages through Home Assistant' : 'Messages through ntfy';
+  el('notifyHelpNtfy').hidden = ha;
+  el('notifyHelpHA').hidden = !ha;
+  const saved = notifySaved.has_token && notifySaved.service === 'homeassistant';
+  // Home Assistant names a camera after the address it was made with.
+  el('notifyHelpPicture').textContent = 'http://' + printerIP + '/opens1/notify/picture.jpg';
+  el('notifyHelpCamera').textContent = 'camera.' + printerIP.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+  if (ha && !saved && !el('notifyToken').value.trim()) newWebhookId();
+  else showWebhookId();
   box.showModal();
   box.scrollTop = 0;
+}
+
+function newWebhookId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  document.getElementById('notifyToken').value = 'open-s1-' + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  showWebhookId();
+}
+
+function showWebhookId() {
+  const id = document.getElementById('notifyToken').value.trim();
+  document.getElementById('notifyHelpId').textContent = id || 'the-id-you-saved';
+  document.getElementById('notifyHelpIdNote').textContent = id
+    ? 'The webhook ID is in the form already. It works like a password, and counts from when you press Save.'
+    : 'An ID is saved, and the printer does not show it. Use the one in your automation, or make a new one for both.';
 }
 
 // Copies the text of an element. Browsers have navigator.clipboard only on pages with https or on

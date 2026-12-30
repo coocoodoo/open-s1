@@ -1,9 +1,17 @@
 package main
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"html"
 	"io"
+	stdlog "log"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -314,8 +322,9 @@ const els = {};
 const document = { getElementById: id => els[id] ??= { value: '', checked: false } };
 const toast = () => {};
 const sent = [];
-const apiPost = async (url, body) => { sent.push([url, body]); return { enabled: true, server: 'http://192.168.1.20', topic: 'p', has_token: true, last_error: '' }; };
-`+jsFunction(t, app, "function showNotify(d) {")+jsFunction(t, app, "async function saveNotify(test) {")+`
+const apiPost = async (url, body) => { sent.push([url, body]); return { enabled: true, service: 'ntfy', server: 'http://192.168.1.20', topic: 'p', has_token: true, last_error: '' }; };
+let notifySaved = {};
+`+jsFunction(t, app, "function showNotifyService() {")+jsFunction(t, app, "function showNotify(d) {")+jsFunction(t, app, "async function saveNotify(test) {")+`
 (async () => {
   await saveNotify(false);
   if (sent.length !== 1 || 'token' in sent[0][1]) throw new Error('saved: ' + JSON.stringify(sent));
@@ -323,6 +332,11 @@ const apiPost = async (url, body) => { sent.push([url, body]); return { enabled:
   await saveNotify(true);
   if (sent[1][1].token !== 'tk_1' || sent[2][0] !== '/opens1/notify/test') throw new Error('test: ' + JSON.stringify(sent));
   if (els.notifyToken.value !== '') throw new Error('the token stays in the field');
+  if (els.notifyNoTokenRow.hidden || !els.notifyToken.placeholder.startsWith('Saved')) throw new Error('a saved token is not shown');
+  els.notifyService.value = 'homeassistant';
+  showNotifyService();
+  if (els.notifyToken.placeholder.startsWith('Saved') || !els.notifyTopic.hidden) throw new Error('the token of ntfy is offered as a webhook');
+  els.notifyService.value = 'ntfy';
   els.notifyNoToken.checked = true;
   await saveNotify(false);
   if (sent[3][1].token !== '') throw new Error('not removed: ' + JSON.stringify(sent[3]));
@@ -511,4 +525,252 @@ if (last.ms < 6000) throw new Error('100 letters in ' + last.ms + ' ms');
 last.fn();
 if (shown) throw new Error('it never goes');
 `)
+}
+
+func TestMessagesGoToHomeAssistant(t *testing.T) {
+	srv, _, ts := newTestServer(t, aceStatus(""))
+	var mu sync.Mutex
+	var got []map[string]any
+	ha := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&m)
+		mu.Lock()
+		defer mu.Unlock()
+		if r.URL.EscapedPath() == "/api/webhook/a%2Fb" && r.Header.Get("Authorization") == "" {
+			got = append(got, m)
+		}
+	}))
+	defer ha.Close()
+	count := func() int { mu.Lock(); defer mu.Unlock(); return len(got) }
+
+	if code, _ := post(t, ts.URL+"/opens1/notify", `{"service":"homeassistant","server":"`+ha.URL+`","enabled":true}`); code != http.StatusBadRequest {
+		t.Errorf("switched on without a webhook: %d", code)
+	}
+	if code, m := post(t, ts.URL+"/opens1/notify", `{"service":"homeassistant","server":"`+ha.URL+`","token":"a/b","enabled":true}`); code != http.StatusOK || m["service"] != serviceHA {
+		t.Fatalf("%d %v", code, m)
+	}
+	srv.notify.camera = func() ([]byte, error) { return []byte("JPG"), nil }
+	srv.notices.add(Notice{Title: "The print stopped", Text: "Why.", Print: true})
+	waitFor(t, "the message", func() bool { return count() == 1 })
+	if m := got[0]; m["title"] != "The print stopped" || m["message"] != "Why." || m["problem"] != true || m["print"] != true {
+		t.Errorf("%v", m)
+	}
+	if getLocalIP() != "" && !strings.Contains(toString(got[0]["image"]), notifyPicturePath+"?t=") {
+		t.Errorf("no address of the picture: %v", got[0])
+	}
+	if res, err := http.Get(ts.URL + notifyPicturePath); err != nil {
+		t.Error(err)
+	} else {
+		if b, _ := io.ReadAll(res.Body); string(b) != "JPG" {
+			t.Errorf("the picture: %d %q", res.StatusCode, b)
+		}
+		res.Body.Close()
+	}
+	if code, m := post(t, ts.URL+"/opens1/notify/test", ""); code != http.StatusOK || count() != 2 {
+		t.Errorf("a test message: %d %v", code, m)
+	}
+
+	// The whole address, as Home Assistant and its users pass it around.
+	if _, m := post(t, ts.URL+"/opens1/notify", `{"server":" `+ha.URL+`/api/webhook/a%2Fb/ "}`); m["server"] != ha.URL || srv.notify.config().Token != "a/b" {
+		t.Errorf("the whole address: %v, ID %q", m, srv.notify.config().Token)
+	}
+	if code, _ := post(t, ts.URL+"/opens1/notify", `{"server":"`+ha.URL+`/lovelace"}`); code != http.StatusBadRequest {
+		t.Errorf("some other page of it: %d", code)
+	}
+
+	// The ID of a webhook must not go to an ntfy server as its token.
+	if _, m := post(t, ts.URL+"/opens1/notify", `{"service":"ntfy","topic":"printer"}`); m["has_token"] != false || m["service"] != serviceNtfy {
+		t.Errorf("after a change of the service: %v", m)
+	}
+	if code, _ := post(t, ts.URL+"/opens1/notify", `{"service":"pigeon"}`); code != http.StatusBadRequest {
+		t.Errorf("an unknown service: %d", code)
+	}
+
+	for code, want := range map[int]string{200: "", 302: "another address", 404: "not Home Assistant", 405: "POST", 500: "500"} {
+		if err := haAnswer(code, nil); (err == nil) != (want == "") || (err != nil && !strings.Contains(err.Error(), want)) {
+			t.Errorf("%d: %v", code, err)
+		}
+	}
+	if haAnswer(200, []byte("<html>")) == nil {
+		t.Error("any web page passes for Home Assistant")
+	}
+}
+
+// Settings saved before there was a choice are for ntfy.
+func TestSettingsWithoutAServiceAreForNtfy(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "notify.json"), []byte(`{"enabled":true,"server":"http://192.168.1.20","topic":"printer","token":"tk_1"}`), 0o644)
+	n := NewNotifier(dir)
+	same := serviceNtfy
+	if err := n.update(notifyPatch{Service: &same}); err != nil || n.config().Token != "tk_1" {
+		t.Errorf("%v %+v", err, n.config())
+	}
+}
+
+// ownCert makes a certificate nobody vouches for, as home servers have.
+func ownCert(t *testing.T) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(time.Now().UnixNano()), DNSNames: []string{"*.example.org"}, NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+// A certificate is accepted when the user says so, only that one, and only for that server.
+func TestAServerWithItsOwnCertificate(t *testing.T) {
+	srv, _, ts := newTestServer(t, aceStatus(""))
+	var mu sync.Mutex
+	current, got := ownCert(t), 0
+	ha := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { mu.Lock(); got++; mu.Unlock() }))
+	ha.TLS = &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return &tls.Config{Certificates: []tls.Certificate{current}}, nil
+	}}
+	ha.Config.ErrorLog = stdlog.New(io.Discard, "", 0)
+	ha.StartTLS()
+	defer ha.Close()
+	set := func(body string) map[string]any {
+		t.Helper()
+		code, m := post(t, ts.URL+"/opens1/notify", body)
+		if code != http.StatusOK {
+			t.Fatalf("%s: %d %v", body, code, m)
+		}
+		return m
+	}
+	test := func() string {
+		t.Helper()
+		mu.Lock()
+		before := got
+		mu.Unlock()
+		code, m := post(t, ts.URL+"/opens1/notify/test", "")
+		mu.Lock()
+		defer mu.Unlock()
+		if code == http.StatusOK && got == before+1 {
+			return ""
+		}
+		if got != before {
+			t.Error("refused, and the message with its ID went out all the same")
+		}
+		e, _ := m["error"].(map[string]any)
+		return toString(e["message"])
+	}
+
+	if m := set(`{"service":"homeassistant","server":"` + ha.URL + `","token":"x","enabled":true}`); m["own_cert"] != false {
+		t.Errorf("accepted without being asked: %v", m)
+	}
+	if e := test(); !strings.Contains(e, "own certificate") {
+		t.Errorf("not accepted yet: %q", e)
+	}
+	if _, m := post(t, ts.URL+"/opens1/notify/test", ""); m["ask_for_own_cert"] != true {
+		t.Errorf("the page does not know that it can be accepted: %v", m)
+	}
+	if m := set(`{"own_cert":true}`); m["own_cert"] != true {
+		t.Errorf("%v", m)
+	}
+	if e := test(); e != "" {
+		t.Errorf("accepted: %q", e)
+	}
+	if c := NewNotifier(filepath.Dir(srv.notify.path)).config(); c.Cert == "" || c.Cert != srv.notify.config().Cert {
+		t.Error("forgotten after a restart")
+	}
+
+	// Another certificate: somebody in between, or a new one. Saving something else is no consent.
+	mu.Lock()
+	current = ownCert(t)
+	mu.Unlock()
+	set(`{"own_cert":true,"problems_only":true}`)
+	if e := test(); !strings.Contains(e, "another certificate") {
+		t.Errorf("another certificate: %q", e)
+	}
+	set(`{"own_cert":false}`)
+	set(`{"own_cert":true}`)
+	if e := test(); e != "" {
+		t.Errorf("accepted anew: %q", e)
+	}
+
+	// It counts for this server only.
+	if m := set(`{"server":"https://192.168.77.7","token":"x"}`); m["own_cert"] != false {
+		t.Error("the certificate went along to another server")
+	}
+	if m := set(`{"server":"http://192.168.77.7","token":"x","own_cert":true}`); m["own_cert"] != false {
+		t.Error("a certificate without https")
+	}
+	ha.Close()
+	if code, _ := post(t, ts.URL+"/opens1/notify", `{"server":"`+ha.URL+`","own_cert":true}`); code != http.StatusBadRequest {
+		t.Errorf("a server that is away has no certificate to accept: %d", code)
+	}
+}
+
+// The help shows the ID that is in the form: two that differ are what goes wrong most easily.
+func TestTheHelpAndTheFormHaveTheSameWebhook(t *testing.T) {
+	app := webSource(t, "app.js")
+	runJS(t, `
+const els = {};
+const document = { getElementById: id => els[id] ??= { value: '', textContent: '', showModal() {} } };
+let notifySaved = {};
+const printerIP = '192.168.1.50';
+`+jsFunction(t, app, "function openNotifyHelp() {")+jsFunction(t, app, "function newWebhookId() {")+jsFunction(t, app, "function showWebhookId() {")+`
+const el = id => document.getElementById(id);
+const need = (ok, what) => { if (!ok) throw new Error(what + ': ' + JSON.stringify(els)); };
+el('notifyService').value = 'ntfy';
+openNotifyHelp();
+need(el('notifyToken').value === '' && el('notifyHelpHA').hidden && !el('notifyHelpNtfy').hidden, 'ntfy');
+el('notifyService').value = 'homeassistant';
+openNotifyHelp();
+const first = el('notifyToken').value;
+need(el('notifyHelpCamera').textContent === 'camera.192_168_1_50' && el('notifyHelpPicture').textContent === 'http://192.168.1.50/opens1/notify/picture.jpg', 'the camera');
+need(/^open-s1-[0-9a-f]{32}$/.test(first) && el('notifyHelpId').textContent === first && !el('notifyHelpHA').hidden, 'a new one');
+openNotifyHelp();
+need(el('notifyToken').value === first, 'replaced on the second look');
+el('notifyToken').value = '';
+notifySaved = { has_token: true, service: 'homeassistant' };
+openNotifyHelp();
+need(el('notifyToken').value === '' && el('notifyHelpId').textContent === 'the-id-you-saved', 'a saved one was replaced');
+newWebhookId();
+need(el('notifyToken').value !== first && el('notifyHelpId').textContent === el('notifyToken').value, 'on request');
+`)
+}
+
+// Home Assistant asks for a picture when its camera is set up and after a restart of the printer.
+func TestThereIsAPictureBeforeTheFirstMessage(t *testing.T) {
+	srv, _, ts := newTestServer(t, aceStatus(""))
+	get := func() (int, string) {
+		t.Helper()
+		res, err := http.Get(ts.URL + notifyPicturePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(b)
+	}
+	if code, _ := get(); code != http.StatusServiceUnavailable {
+		t.Errorf("without a camera: %d", code)
+	}
+	srv.notify.camera = func() ([]byte, error) { return []byte("NOW"), nil }
+	if code, b := get(); code != http.StatusOK || b != "NOW" {
+		t.Errorf("before the first message: %d %q", code, b)
+	}
+	srv.notify.shown = []byte("SENT")
+	if _, b := get(); b != "SENT" {
+		t.Errorf("not the picture that was sent: %q", b)
+	}
+}
+
+func TestTheHelpAndTheGuideHaveTheSameAutomation(t *testing.T) {
+	_, rest, ok := strings.Cut(webSource(t, "index.html"), `<pre id="notifyHelpYaml">`)
+	help, _, _ := strings.Cut(rest, "</pre>")
+	help = strings.NewReplacer(`<span id="notifyHelpId"></span>`, "choose-a-long-random-id", `<span id="notifyHelpCamera"></span>`, "camera.192_168_1_50").Replace(help)
+	b, err := os.ReadFile("docs/INSTALL.md")
+	guide := strings.ReplaceAll(string(b), "\r\n", "\n")
+	if err != nil || !ok || !strings.Contains(guide, "```yaml\n"+strings.TrimSpace(html.UnescapeString(help))+"\n```") {
+		t.Errorf("they differ (%v)", err)
+	}
 }

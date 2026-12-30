@@ -2,6 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,21 +24,32 @@ import (
 	"time"
 )
 
-// Messages to a phone, through an ntfy server on the user's own network. Off until somebody
-// enters a server. The printer only ever talks to local addresses: that is checked for the
+// Messages to a phone, through an ntfy server or Home Assistant on the user's own network. Off
+// until somebody enters a server. The printer only ever talks to local addresses: that is checked for the
 // address a connection really goes to, so a name that leads to the internet is refused too.
 
 // NotifyConfig is kept in a file of its own, not in settings.json: /opens1/settings gives all
 // of that to whoever asks, and the token must not leave the printer.
 type NotifyConfig struct {
 	Enabled      bool   `json:"enabled"`
-	Server       string `json:"server"` // "http://192.168.1.20:2586"
-	Topic        string `json:"topic"`
-	Token        string `json:"token,omitempty"`
+	Service      string `json:"service"`         // serviceNtfy or serviceHA
+	Server       string `json:"server"`          // "http://192.168.1.20:2586"
+	Topic        string `json:"topic"`           // ntfy only
+	Token        string `json:"token,omitempty"` // ntfy: access token. Home Assistant: the ID of the webhook, which works like one
 	ProblemsOnly bool   `json:"problems_only"`
-	FirstLayer   bool   `json:"first_layer"` // say when the first layer begins, also with ProblemsOnly
-	Picture      bool   `json:"picture"`     // from the camera, with messages about a print
+	FirstLayer   bool   `json:"first_layer"`    // say when the first layer begins, also with ProblemsOnly
+	Picture      bool   `json:"picture"`        // from the camera, with messages about a print
+	Cert         string `json:"cert,omitempty"` // SHA-256 of a certificate nobody vouches for, which the user accepted for this server
 }
+
+const (
+	serviceNtfy = "ntfy"
+	serviceHA   = "homeassistant"
+
+	haWebhookPath = "/api/webhook/"
+
+	notifyPicturePath = "/opens1/notify/picture.jpg" // the last one that was sent; Home Assistant gets its address
+)
 
 const (
 	notifyTimeout = 8 * time.Second
@@ -42,7 +57,6 @@ const (
 )
 
 type Notifier struct {
-	client *http.Client
 	camera func() ([]byte, error) // takes a picture; nil without a camera
 	path   string
 	retry  []time.Duration // waits before another try; shorter in tests
@@ -55,6 +69,7 @@ type Notifier struct {
 	busy    bool
 	lastErr string // why the last message did not arrive; empty when it did
 	note    string // it arrived, but without its picture
+	shown   []byte // the last picture, for notifyPicturePath
 }
 
 func NewNotifier(dir string) *Notifier {
@@ -62,17 +77,11 @@ func NewNotifier(dir string) *Notifier {
 		path:  filepath.Join(dir, "notify.json"),
 		cfg:   NotifyConfig{FirstLayer: true, Picture: true},
 		retry: []time.Duration{5 * time.Second, 30 * time.Second},
-		client: &http.Client{
-			Timeout: notifyTimeout,
-			Transport: &http.Transport{
-				DisableKeepAlives: true, // a message now and then; no connection stays open for it
-				DialContext:       (&net.Dialer{Timeout: notifyTimeout, Control: localOnly}).DialContext,
-			},
-			// The token goes to the server that was entered and to no other.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
 	}
 	loadSaved(n.path, &n.cfg)
+	if n.cfg.Service != serviceHA {
+		n.cfg.Service = serviceNtfy
+	}
 	return n
 }
 
@@ -89,6 +98,71 @@ func localOnly(_, address string, _ syscall.RawConn) error {
 		return errNotLocal
 	}
 	return nil
+}
+
+var notifyDialer = net.Dialer{Timeout: notifyTimeout, Control: localOnly}
+
+// notifyClient talks to one server. cert is the certificate that was accepted for it, or empty for
+// the usual check.
+func notifyClient(cert string) *http.Client {
+	tr := &http.Transport{
+		DisableKeepAlives: true, // a message now and then; no connection stays open for it
+		DialContext:       notifyDialer.DialContext,
+	}
+	if cert != "" {
+		tr.TLSClientConfig = &tls.Config{
+			InsecureSkipVerify: true, // in place of the usual check, which it cannot pass: exactly this certificate
+			VerifyConnection: func(cs tls.ConnectionState) error {
+				if certSum(cs) != cert {
+					return errOtherCert
+				}
+				return nil
+			},
+		}
+	}
+	return &http.Client{
+		Timeout:   notifyTimeout,
+		Transport: tr,
+		// The token goes to the server that was entered and to no other.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+var (
+	errOtherCert  = errors.New("the server shows another certificate than the one you accepted. If you renewed it, take the tick away, save, and accept the new one")
+	errNoOwnCheck = errors.New("nobody the printer knows vouches for the certificate of this server. If it is your own server, tick \"Accept this server's own certificate\"")
+)
+
+func certSum(cs tls.ConnectionState) string {
+	if len(cs.PeerCertificates) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(cs.PeerCertificates[0].Raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// serverCert asks a server for its certificate. Nothing is sent to it.
+func serverCert(server string) (string, error) {
+	u, err := url.Parse(server)
+	if err != nil {
+		return "", err
+	}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)
+	defer cancel()
+	d := tls.Dialer{NetDialer: &notifyDialer, Config: &tls.Config{ServerName: u.Hostname(), InsecureSkipVerify: true}} // only looks at it
+	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(u.Hostname(), port))
+	if errors.Is(err, errNotLocal) {
+		return "", errNotLocal
+	}
+	if err != nil {
+		return "", fmt.Errorf("the certificate of the server could not be read: %w", err)
+	}
+	defer conn.Close()
+	return certSum(conn.(*tls.Conn).ConnectionState()), nil
 }
 
 // notifyServer checks an address as the user typed it.
@@ -117,6 +191,8 @@ var reNotifyTopic = regexp.MustCompile(`^[-_A-Za-z0-9]{1,64}$`) // the names ntf
 
 func (c NotifyConfig) check() error {
 	switch {
+	case c.Service != serviceNtfy && c.Service != serviceHA:
+		return errors.New("messages go to ntfy or to Home Assistant")
 	case c.Topic != "" && !reNotifyTopic.MatchString(c.Topic):
 		return errors.New("a topic has up to 64 letters, digits, - and _")
 	case strings.ContainsFunc(c.Token, func(r rune) bool { return r <= ' ' || r > '~' }):
@@ -127,9 +203,13 @@ func (c NotifyConfig) check() error {
 
 func (c NotifyConfig) complete() error {
 	switch {
+	case c.Server == "" && c.Service == serviceHA:
+		return errors.New("enter the address of Home Assistant first")
 	case c.Server == "":
 		return errors.New("enter the address of your ntfy server first")
-	case c.Topic == "":
+	case c.Service == serviceHA && c.Token == "":
+		return errors.New("enter the ID of the webhook first")
+	case c.Service == serviceNtfy && c.Topic == "":
 		return errors.New("enter a topic first")
 	}
 	return nil
@@ -144,25 +224,36 @@ func (n *Notifier) config() NotifyConfig {
 // notifyPatch is a change of the settings. What is left out stays as it is.
 type notifyPatch struct {
 	Enabled      *bool   `json:"enabled"`
+	Service      *string `json:"service"`
 	Server       *string `json:"server"`
 	Topic        *string `json:"topic"`
 	Token        *string `json:"token"`
 	ProblemsOnly *bool   `json:"problems_only"`
 	FirstLayer   *bool   `json:"first_layer"`
 	Picture      *bool   `json:"picture"`
+	OwnCert      *bool   `json:"own_cert"` // accept the certificate the server shows now
 }
 
 func (n *Notifier) update(p notifyPatch) error {
 	n.saveMu.Lock()
 	defer n.saveMu.Unlock()
 	c := n.config()
+	if p.Service != nil && *p.Service != c.Service {
+		c.Service, c.Token = *p.Service, "" // a token of ntfy is no webhook, and the other way round
+	}
 	if p.Server != nil {
-		server, err := notifyServer(*p.Server)
+		text := *p.Server
+		if server, id, ok := strings.Cut(text, haWebhookPath); ok && c.Service == serviceHA { // the whole address of the webhook
+			if id, err := url.PathUnescape(strings.Trim(id, "/ ")); err == nil && id != "" {
+				text, p.Token = server, &id
+			}
+		}
+		server, err := notifyServer(text)
 		if err != nil {
 			return err
 		}
 		if server != c.Server {
-			c.Token = "" // it belongs to the server from before, and must not be sent to another
+			c.Token, c.Cert = "", "" // they belong to the server from before, and the token must not be sent to another
 		}
 		c.Server = server
 	}
@@ -186,6 +277,18 @@ func (n *Notifier) update(p notifyPatch) error {
 	}
 	if err := c.check(); err != nil {
 		return err
+	}
+	if p.OwnCert != nil {
+		switch https := strings.HasPrefix(c.Server, "https:"); {
+		case !*p.OwnCert || !https:
+			c.Cert = ""
+		case c.Cert == "": // one that was accepted stays, or saving anything else would accept a new one unseen
+			cert, err := serverCert(c.Server)
+			if err != nil {
+				return err
+			}
+			c.Cert = cert
+		}
 	}
 	if c.Enabled {
 		if err := c.complete(); err != nil {
@@ -298,7 +401,7 @@ func (n *Notifier) send(c NotifyConfig, m Notice, picture []byte) (again bool, e
 		return false, err
 	}
 	code, again, err := n.post(c, m, picture)
-	if picture != nil && (code == http.StatusBadRequest || code == http.StatusRequestEntityTooLarge || code == http.StatusTooManyRequests) {
+	if picture != nil && c.Service != serviceHA && (code == http.StatusBadRequest || code == http.StatusRequestEntityTooLarge || code == http.StatusTooManyRequests) {
 		// Not every server is set up for pictures, or it has no room left. The words count.
 		log.Printf("[notify] %q goes without its picture: %v", m.Title, err)
 		if _, again, err = n.post(c, m, nil); err == nil {
@@ -309,14 +412,28 @@ func (n *Notifier) send(c NotifyConfig, m Notice, picture []byte) (again bool, e
 }
 
 func (n *Notifier) post(c NotifyConfig, m Notice, picture []byte) (code int, again bool, err error) {
-	req, err := ntfyRequest(c, m, picture)
+	request, answer := ntfyRequest, ntfyAnswer
+	if c.Service == serviceHA {
+		request, answer = haRequest, haAnswer
+		if picture != nil {
+			n.mu.Lock()
+			n.shown = picture // before the address of it is out
+			n.mu.Unlock()
+		}
+	}
+	req, err := request(c, m, picture)
 	if err != nil {
 		return 0, false, err
 	}
-	resp, err := n.client.Do(req)
+	resp, err := notifyClient(c.Cert).Do(req)
+	var untrusted *tls.CertificateVerificationError
 	switch {
 	case errors.Is(err, errNotLocal):
 		return 0, false, errNotLocal
+	case errors.Is(err, errOtherCert):
+		return 0, false, errOtherCert
+	case errors.As(err, &untrusted):
+		return 0, false, errNoOwnCheck
 	case err != nil:
 		var ue *url.Error
 		if errors.As(err, &ue) {
@@ -326,7 +443,7 @@ func (n *Notifier) post(c NotifyConfig, m Notice, picture []byte) (code int, aga
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
-	return resp.StatusCode, resp.StatusCode >= 500, ntfyAnswer(resp.StatusCode, body)
+	return resp.StatusCode, resp.StatusCode >= 500, answer(resp.StatusCode, body)
 }
 
 // ntfyRequest sends JSON to the root of the server, not text to the topic: there the title would
@@ -361,6 +478,8 @@ func ntfyRequest(c NotifyConfig, m Notice, picture []byte) (*http.Request, error
 	return req, nil
 }
 
+var errMovedOn = errors.New("the server sends the printer on to another address. Enter that address instead")
+
 func ntfyAnswer(code int, body []byte) error {
 	var a struct {
 		ID    string `json:"id"`
@@ -373,13 +492,51 @@ func ntfyAnswer(code int, body []byte) error {
 	case code == http.StatusUnauthorized || code == http.StatusForbidden:
 		return errors.New("the server refused the message. Check the token and who may write to the topic")
 	case code >= 300 && code < 400:
-		return errors.New("the server sends the printer on to another address. Enter that address instead")
+		return errMovedOn
 	case code == http.StatusOK:
 		return errors.New("something answers at this address, but it is not an ntfy server")
 	case a.Error != "":
 		return fmt.Errorf("the server refused the message: %s (%d)", a.Error, code)
 	}
 	return fmt.Errorf("the server answered with error %d", code)
+}
+
+// haRequest starts the automations in Home Assistant that wait for this webhook. What becomes of
+// the message is decided there.
+func haRequest(c NotifyConfig, m Notice, picture []byte) (*http.Request, error) {
+	msg := map[string]any{"title": m.Title, "message": m.Text, "problem": !m.OK, "print": m.Print}
+	if ip := getLocalIP(); ip != "" {
+		msg["url"] = "http://" + ip
+		if picture != nil { // an automation has no use for a picture itself, only for its address. The time keeps an older one out
+			msg["image"] = fmt.Sprintf("http://%s%s?t=%d", ip, notifyPicturePath, time.Now().UnixMilli())
+		}
+	}
+	b, err := json.Marshal(msg)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequest(http.MethodPost, c.Server+haWebhookPath+url.PathEscape(c.Token), bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return req, nil
+}
+
+// haAnswer: Home Assistant says 200 and nothing else, on purpose also when it does not know the
+// webhook. So a wrong ID cannot be told from here; the web page says so after a test.
+func haAnswer(code int, body []byte) error {
+	switch {
+	case code == http.StatusOK && len(bytes.TrimSpace(body)) == 0:
+		return nil
+	case code >= 300 && code < 400:
+		return errMovedOn
+	case code == http.StatusOK || code == http.StatusNotFound:
+		return errors.New("something answers at this address, but it is not Home Assistant")
+	case code == http.StatusMethodNotAllowed:
+		return errors.New("the webhook does not accept POST. Allow it in the settings of the trigger")
+	}
+	return fmt.Errorf("Home Assistant answered with error %d", code)
 }
 
 // =============================================================================
@@ -473,8 +630,8 @@ func (n *Notifier) status() map[string]any {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return map[string]any{
-		"enabled": n.cfg.Enabled, "server": n.cfg.Server, "topic": n.cfg.Topic, "has_token": n.cfg.Token != "",
-		"problems_only": n.cfg.ProblemsOnly, "first_layer": n.cfg.FirstLayer, "picture": n.cfg.Picture,
+		"enabled": n.cfg.Enabled, "service": n.cfg.Service, "server": n.cfg.Server, "topic": n.cfg.Topic, "has_token": n.cfg.Token != "",
+		"problems_only": n.cfg.ProblemsOnly, "first_layer": n.cfg.FirstLayer, "picture": n.cfg.Picture, "own_cert": n.cfg.Cert != "",
 		"last_error": n.lastErr, "note": n.note,
 	}
 }
@@ -500,6 +657,22 @@ func (s *OpenS1Server) registerNotifyRoutes(mux *http.ServeMux) {
 		s.writeJSON(w, http.StatusOK, s.notify.status())
 	})
 
+	mux.HandleFunc(notifyPicturePath, func(w http.ResponseWriter, r *http.Request) {
+		s.notify.mu.Lock()
+		jpg := s.notify.shown
+		s.notify.mu.Unlock()
+		if jpg == nil && s.notify.camera != nil {
+			jpg, _ = s.notify.camera() // none was sent since the start, but a camera in Home Assistant wants to see one
+		}
+		if jpg == nil {
+			http.Error(w, "the camera gives no picture", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(jpg)
+	})
+
 	// A test message goes out at once, also while messages are switched off, and says how it went.
 	mux.HandleFunc("/opens1/notify/test", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -512,7 +685,10 @@ func (s *OpenS1Server) registerNotifyRoutes(mux *http.ServeMux) {
 			picture, _ = s.notify.camera()
 		}
 		if _, err := s.notify.send(c, m, picture); err != nil {
-			s.writeError(w, http.StatusBadGateway, sentence(err.Error()))
+			s.writeJSON(w, http.StatusBadGateway, map[string]any{
+				"error":            map[string]any{"code": http.StatusBadGateway, "message": sentence(err.Error())},
+				"ask_for_own_cert": errors.Is(err, errNoOwnCheck), // the page offers to accept it
+			})
 			return
 		}
 		s.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "picture": picture != nil, "note": s.notify.status()["note"]})

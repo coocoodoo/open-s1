@@ -49,9 +49,10 @@ Since 1.2.0 there is also an **open motion engine** to try in its place, built f
 - **Looks after itself:** keeps the logs in memory short, switches forgotten heaters off, reports a motion system
   that does not answer, and starts its own screen anew if it ever gets stuck. The web page shows the printer's screen,
   and a click there is a tap.
-- **Messages to your phone** through your own [ntfy](https://ntfy.sh) server, with a picture from the camera: the
-  first layer begins, a print is done, stopped or waits for you. Off until you set it up, and only to a server on your
-  own network. The **?** on the web page and the [install guide](docs/INSTALL.md#7-messages-to-your-phone) say how.
+- **Messages to your phone** through your own [ntfy](https://ntfy.sh) server or Home Assistant, with a picture from the
+  camera: the first layer begins, a print is done, stopped or waits for you. Off until you set it up, and only to a
+  server on your own network. The **?** on the web page and the [install guide](docs/INSTALL.md#7-messages-to-your-phone)
+  say how.
 - **Wi-Fi from the touchscreen:** choose a network from a list and type its password on a screen keyboard. If it does
   not connect, the printer goes back to the network from before.
 - **Updates from GitHub**, if you switch them on: a daily look for a new version, what it brings, and a signed
