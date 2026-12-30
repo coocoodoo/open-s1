@@ -128,6 +128,19 @@ func (s *OpenS1Server) buildProcStats() map[string]any {
 	}
 }
 
+// chosenConnections names what the user switched on that talks to something else than a browser or
+// a slicer. The audit counts connections at one moment; these come and go in between.
+func (s *OpenS1Server) chosenConnections() []string {
+	list := []string{}
+	if s.settings != nil && updateMode(s.settings.Get().UpdateMode) != updatesOff {
+		list = append(list, "a daily look for updates on GitHub")
+	}
+	if s.notify != nil && s.notify.config().Enabled {
+		list = append(list, "messages to your own server")
+	}
+	return list
+}
+
 func (s *OpenS1Server) buildPrivacyAudit() map[string]any {
 	runningCloud := []string{}
 	hostsSinkholed := false
@@ -197,6 +210,7 @@ func (s *OpenS1Server) buildPrivacyAudit() map[string]any {
 		"running_cloud_daemons":    runningCloud,
 		"hosts_sinkhole_active":    hostsSinkholed,
 		"external_tcp_connections": externalSockets,
+		"switched_on_by_you":       s.chosenConnections(),
 		"zero_cloud_verified":      len(runningCloud) == 0 && len(externalSockets) == 0,
 		"local_ip":                 getLocalIP(),
 		"camera":                   s.camera.Status(),

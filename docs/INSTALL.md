@@ -208,7 +208,7 @@ actions:
 a new version and shows what it brings; "Install" installs it. To have this done for you, choose "Tell me" (a look
 every day and a message) or "Install" (also installs it when nobody has used the printer for 30 minutes). Your settings
 stay. If the new version does not run well, the one from before comes back by itself, and "Go back" does it by hand.
-The printer needs the internet for this, and only for this.
+This is the only thing the printer needs the internet for.
 
 **From a file.** On the web page, open **System** and upload `opens1_wifi_ota_v....tar.gz` of the new version. If a new version crashes
 three times in a row, the printer goes back to the previous one by itself.
@@ -219,7 +219,7 @@ three times in a row, the printer goes back to the previous one by itself.
 - With a USB stick: copy `Restore_Stock_KS1.swu` to `aGVscF9zb3Nf/update.swu` as in step 2 and plug it in. After three
   beeps the printer restarts with the stock interface.
 
-## 9. Troubleshooting
+## 10. Troubleshooting
 
 ### "Waiting for the motion system" after an emergency stop
 

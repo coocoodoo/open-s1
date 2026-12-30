@@ -652,6 +652,7 @@ async function loadPrivacy() {
       <div class="audit-row"><span>Stock Cloud Daemons Removed</span><span class="ok">${(p.cloud_daemons_removed || []).join(', ')}</span></div>
       <div class="audit-row"><span>Running Cloud Processes</span><span class="${(p.running_cloud_daemons || []).length === 0 ? 'ok' : 'warn'}">${(p.running_cloud_daemons || []).length}</span></div>
       <div class="audit-row"><span>External (Non-LAN) TCP Sockets</span><span class="${(p.external_tcp_connections || []).length === 0 ? 'ok' : 'warn'}">${(p.external_tcp_connections || []).length}</span></div>
+      <div class="audit-row"><span>Switched on by you</span><span class="muted">${(p.switched_on_by_you || []).join(', ') || 'Nothing'}</span></div>
       <div class="audit-row"><span>Vendor servers blocked</span><span class="${p.hosts_sinkhole_active ? 'ok' : 'muted'}">${p.hosts_sinkhole_active ? 'ACTIVE (0.0.0.0)' : 'Standby'}</span></div>
       <div class="audit-row"><span>Camera Mode</span><span class="ok">${(p.camera && p.camera.protocol) || 'Local V4L2'}</span></div>
       <div class="audit-row"><span>Stock Firmware Backup</span><span class="${p.stock_backup_available ? 'ok' : 'muted'}">${p.stock_backup_available ? 'Saved (/userdata/opens1/stock_backup)' : 'Not detected'}</span></div>

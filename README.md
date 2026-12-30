@@ -80,7 +80,7 @@ two colours has not been tried with it.
 - The stock engine is never changed and always one step away: "Use stock engine", or switching the printer off and
   on, brings it back. If the open engine stops for any reason, the stock engine starts again within seconds.
 - After an emergency stop the printer needs a full power cycle (off at the switch, 15 seconds, on): see
-  [Troubleshooting](docs/INSTALL.md#9-troubleshooting).
+  [Troubleshooting](docs/INSTALL.md#10-troubleshooting).
 - To build it: `engine/tools/build_wsl.sh arm` on Linux or in WSL (Go and a C cross compiler for ARM). It needs the
   list of commands of the printer's chips to run against a pretend printer on a computer; that list comes from the
   printer's firmware and is not in this repository.
@@ -102,9 +102,11 @@ write to the bootloader, kernel or system partitions.
 The web page and its interfaces have no password, as is usual for Moonraker. Anyone on your network can control the
 printer. Do not forward its ports to the internet.
 
-The printer sends nothing on its own. If you switch on messages to your phone, it sends them, with pictures from the
-camera, to the one server you enter, and only when that has an address on your own network. The access token stays on
-the printer.
+The printer sends nothing on its own. Two things talk to somebody else, and both are off until you switch them on:
+
+- **Messages to your phone** go, with pictures from the camera, to the one server you enter, and only when that has an
+  address on your own network. The access token stays on the printer.
+- **Updates from GitHub** ask the release page of this project for a newer version. Nothing about the printer is sent.
 
 ## Build it yourself
 

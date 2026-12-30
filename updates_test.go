@@ -505,3 +505,18 @@ func TestTheUpdatePageFits(t *testing.T) {
 	_, _, _ = u.srv.ota.applyBundle(g.bundle, "", false)
 	check("not reached, with a way back")
 }
+
+func TestThePrivacyAuditNamesWhatWasSwitchedOn(t *testing.T) {
+	srv, _, _ := newTestServer(t, map[string]any{"print_stats": map[string]any{"state": "standby"}})
+	if got := srv.chosenConnections(); len(got) != 0 {
+		t.Fatalf("a new printer talks to nobody, but the audit names %v", got)
+	}
+	srv.settings.Update(func(c *OpenS1Settings) { c.UpdateMode = updatesTell })
+	on, server, topic := true, "http://127.0.0.1:1", "printer"
+	if err := srv.notify.update(notifyPatch{Enabled: &on, Server: &server, Topic: &topic}); err != nil {
+		t.Fatal(err)
+	}
+	if got := srv.buildPrivacyAudit()["switched_on_by_you"].([]string); len(got) != 2 {
+		t.Fatalf("updates and messages are on, but the audit names %v", got)
+	}
+}

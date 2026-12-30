@@ -18,7 +18,8 @@
   phone: the first layer begins, after all the heating and calibration, a print paused by itself, and the camera takes
   a print for failed. It is off until you set it up on the web page under System. Messages about a print bring a
   picture from the camera. The printer sends to local addresses only, also when a name leads elsewhere, and a server
-  that does not answer never holds up a print. The **?** next to it says how to set it up.
+  that does not answer never holds up a print. The **?** next to it says how to set it up. Written by
+  [ryan-v2ts](https://github.com/ryan-v2ts), like the next two.
 - **Or to Home Assistant.** The same messages can start an automation there through a webhook, which sends them on or
   does anything else with them. The help on the web page has the automation ready to copy.
 - **A server with a certificate of its own** can be accepted. The printer remembers that one certificate and refuses any
