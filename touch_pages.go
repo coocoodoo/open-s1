@@ -1370,10 +1370,12 @@ func (a *TouchApp) pagePrintOptions(f *touchFrame) {
 	a.header("Print options", a.toSettings)
 	st := a.srv.settings.Get()
 	y := 72
+	// Seven lines share the height of the page: 51 px each, 6 px apart.
+	const rowH, pitch = 51, 57
 	line := func(id, title, detail string, on bool, flip func(*OpenS1Settings)) {
-		a.row(y, 61, title, detail)
-		a.toggle(pageR-76, y+15, id, on, func() { a.srv.settings.Update(flip) })
-		y += 67
+		a.row(y, rowH, title, detail)
+		a.toggle(pageR-76, y+10, id, on, func() { a.srv.settings.Update(flip) })
+		y += pitch
 	}
 	line("po_a", "Automatic calibration", "Before each print, only what is needed. You can skip it", st.AutoCalibrate, func(s *OpenS1Settings) { s.AutoCalibrate = !s.AutoCalibrate })
 	for i, o := range calSwitches(st) {
@@ -1381,6 +1383,12 @@ func (a *TouchApp) pagePrintOptions(f *touchFrame) {
 	}
 	line("po_3", "Timelapse", "Save a video of each print on the printer", st.TimelapseEnabled, func(s *OpenS1Settings) { s.TimelapseEnabled = !s.TimelapseEnabled })
 	line("po_4", "Pause when the print fails", "Needs Failure watch to be on", st.SpaghettiAutoPause, func(s *OpenS1Settings) { s.SpaghettiAutoPause = !s.SpaghettiAutoPause })
+	// The tune that greets a finished print: its switch, and its name, which steps to the next tune.
+	tuneY := y
+	line("po_5", "Tune when a print is done", "Played by the motors", st.FinishTune, func(s *OpenS1Settings) { s.FinishTune = !s.FinishTune })
+	a.btn(Rect{pageR - 76 - 18 - 150, tuneY + 3, 150, 44}, "po_tn", "", tuneShortTitle(st.FinishTuneName), btnPlain, func() {
+		a.srv.settings.Update(func(s *OpenS1Settings) { s.FinishTuneName = nextTuneKey(s.FinishTuneName) })
+	})
 }
 
 func (a *TouchApp) pageNetwork(f *touchFrame) {

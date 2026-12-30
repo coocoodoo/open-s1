@@ -238,6 +238,11 @@
                     <select id="idleHeat" onchange="saveIdleHeat()">
                       <option value="0">never</option><option value="30">30 min</option><option value="60">1 hour</option><option value="120">2 hours</option><option value="240">4 hours</option>
                     </select></label>
+                  <label class="muted" title="When a print ends well, the motors play a short tune by moving the print head left and right at the back. Never after a cancelled or failed print."><input type="checkbox" id="finishTune" onchange="saveFinishTune()"> Tune when done
+                    <select id="finishTuneName" onchange="saveFinishTune()">
+                      <option value="ode">Ode to Joy</option><option value="elise">Für Elise</option><option value="bells">Jingle Bells</option>
+                    </select></label>
+                  <button class="btn btn-sm btn-plain" onclick="playFinishTune()" title="Plays the chosen tune now. The print head moves.">Play</button>
                   <button class="btn btn-sm btn-plain" onclick="sendGcode('TURN_OFF_HEATERS')">Cool down</button>
                   <button class="btn btn-sm btn-plain" onclick="apiPost('/opens1/beep')">Beep</button>
                 </div>
@@ -608,6 +613,22 @@
               <button class="btn btn-plain" onclick="confirmReboot()">Reboot Printer</button>
               <button class="btn btn-danger-outline" onclick="confirmRestoreStock()">Restore Stock Firmware</button>
             </div>
+          </div>
+          <div class="card" id="engineCard">
+            <div class="card-head">
+              <h2>Motion engine <span class="mini-tag">Test</span></h2>
+              <button class="btn btn-sm btn-plain" onclick="loadEngine()">Refresh</button>
+            </div>
+            <div class="card-sep"></div>
+            <div id="engineStatus" class="audit-list">Loading…</div>
+            <div class="card-sep"></div>
+            <input type="file" id="engineFileInput" multiple style="display:none" onchange="uploadEngineFiles(this.files)" />
+            <div class="btn-row">
+              <button class="btn btn-plain" id="engineOpenBtn" onclick="useEngine('open')">Use open engine</button>
+              <button class="btn btn-plain" id="engineStockBtn" onclick="useEngine('stock')">Use stock engine</button>
+              <button class="btn btn-plain" onclick="document.getElementById('engineFileInput').click()">Put engine files on printer</button>
+            </div>
+            <div id="engineMsg" class="muted" style="margin-top:8px"></div>
           </div>
           <div class="card">
             <div class="card-head">
