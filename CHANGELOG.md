@@ -1,6 +1,6 @@
 # Changelog
 
-## Not released yet
+## 1.2.1 (2026-12-30)
 
 - **The tune's switch is on the touchscreen too.** Settings, then "Print options", has a line "Tune when a print is
   done" with its switch. The button next to the switch shows the chosen tune; a tap steps to the next one.

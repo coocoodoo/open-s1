@@ -4,14 +4,14 @@
 
 - Use an **Anycubic Kobra S1**. Other models are not supported.
 - Connect the printer to your Wi-Fi with the stock firmware first. Open S1 uses the same settings.
-- Download `OpenS1_v1.2.0_KS1.swu` **and** `Restore_Stock_KS1.swu` from the release page.
+- Download `OpenS1_v1.2.1_KS1.swu` **and** `Restore_Stock_KS1.swu` from the release page.
 - Do not install while something is printing.
 
 ## 2. Prepare the USB stick
 
 1. Format it as **FAT32** with an **MBR** partition table (not GPT). This erases the stick.
 2. Create a folder on it named exactly `aGVscF9zb3Nf`.
-3. Copy `OpenS1_v1.2.0_KS1.swu` into that folder and rename it to `update.swu`.
+3. Copy `OpenS1_v1.2.1_KS1.swu` into that folder and rename it to `update.swu`.
 
 The result is `aGVscF9zb3Nf/update.swu`.
 
@@ -117,7 +117,7 @@ change them or have a filament measured again.
 
 ## 7. Updates
 
-On the web page, open **System** and upload `opens1_wifi_ota_v1.2.0.tar.gz` of the new version. If a new version crashes
+On the web page, open **System** and upload `opens1_wifi_ota_v1.2.1.tar.gz` of the new version. If a new version crashes
 three times in a row, the printer goes back to the previous one by itself.
 
 ## 8. Back to the stock interface
