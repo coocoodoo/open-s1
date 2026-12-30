@@ -116,7 +116,38 @@ change them or have a filament measured again.
 - **After a power cut** both screens offer to continue. Check first that the part is still stuck to the plate.
 - **Boot logo:** tap the screen to skip it.
 
-## 7. Updates
+## 7. Messages to your phone
+
+Open S1 can send its messages to your phone: a print is done, stopped, or paused by itself, the camera sees a failed
+print, a calibration is over. It uses [ntfy](https://ntfy.sh), a small program that you run on a computer in your network
+that is always on. The printer sends to local addresses only and refuses the public server ntfy.sh.
+
+1. Start the server, for example with Docker:
+   `docker run -d --name ntfy --restart unless-stopped -p 2586:80 -e NTFY_BASE_URL=http://<server address>:2586 -e NTFY_ATTACHMENT_CACHE_DIR=/var/cache/ntfy binwiederhier/ntfy serve`
+2. In the ntfy app, subscribe to a topic such as `printer` and choose your own server, `http://<server address>:2586`.
+3. On the web page of the printer, open **System**, **Messages to your phone**, enter the same server and topic, tick
+   **Send messages** and press **Save and send a test**.
+
+- **The first layer begins** comes when the part itself is started, after heating, cleaning and leveling, so that you can
+  go and watch it. It has a switch of its own and also comes with **Only problems**. For a file whose 3D preview is not
+  ready yet it may come a little early, at the purge line.
+- **Pictures:** messages about a print bring a picture from the camera. The server keeps it for three hours, and whoever
+  can read the topic can see it. ntfy takes pictures only with `NTFY_ATTACHMENT_CACHE_DIR` and `NTFY_BASE_URL` set, as
+  above. Without them the text arrives alone. Pictures can be switched off.
+- **Tailscale or another VPN:** the printer is not part of it, so it needs the address of the server in your own network,
+  such as `http://192.168.1.20:2586`. The phone may use the address of the VPN, such as
+  `https://server.example.ts.net`, with the same topic. Set `NTFY_BASE_URL` to that one, or pictures do not open away
+  from home.
+- The **?** on the web page has the short version of all this.
+- Enter the address as a number. Names that end in `.local` are not found by the printer.
+- Without further settings, everybody in your network can read and write the topics of an ntfy server. If you give it
+  users, enter an access token that may write to the topic.
+- **Android:** the app gets the messages straight from your server. Away from home it needs a VPN to your network.
+- **iPhone:** Apple delivers messages only through its own servers. For messages at once, your ntfy server needs
+  `NTFY_UPSTREAM_BASE_URL=https://ntfy.sh`. It then tells ntfy.sh *that* there is a message, not what it says; the phone
+  fetches the text from your server. Without it a message can take hours.
+
+## 8. Updates
 
 **From GitHub.** On the touchscreen open **Settings, Firmware, Updates**, on the web page **System**. "Check now" looks for
 a new version and shows what it brings; "Install" installs it. To have this done for you, choose "Tell me" (a look
@@ -127,7 +158,7 @@ The printer needs the internet for this, and only for this.
 **From a file.** On the web page, open **System** and upload `opens1_wifi_ota_v....tar.gz` of the new version. If a new version crashes
 three times in a row, the printer goes back to the previous one by itself.
 
-## 8. Back to the stock interface
+## 9. Back to the stock interface
 
 - On the web page: **System**, **Restore Stock Firmware**.
 - With a USB stick: copy `Restore_Stock_KS1.swu` to `aGVscF9zb3Nf/update.swu` as in step 2 and plug it in. After three

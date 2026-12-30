@@ -590,6 +590,32 @@
               <button class="btn btn-primary" onclick="connectWifi()">Save &amp; Connect Wi-Fi</button>
             </div>
             </div>
+          <div class="card">
+            <div class="card-head">
+              <h2>Messages to your phone <button class="help-btn" onclick="openNotifyHelp()" aria-label="How to set this up" title="How to set this up">?</button></h2>
+              <label class="toggle-lbl"><input type="checkbox" id="notifyOn" /> Send messages</label>
+            </div>
+            <div class="card-sep"></div>
+            <p class="hint">Through your own ntfy server. It has to be on your network: the printer sends nothing to the internet.</p>
+            <div class="wifi-form">
+              <label for="notifyServer">Server</label>
+              <input type="text" id="notifyServer" placeholder="http://192.168.1.20:2586" autocomplete="off" />
+              <label for="notifyTopic">Topic</label>
+              <input type="text" id="notifyTopic" placeholder="printer" autocomplete="off" />
+              <label for="notifyToken">Access token</label>
+              <input type="password" id="notifyToken" autocomplete="new-password" />
+              <span id="notifyNoTokenRow" hidden><label class="toggle-lbl"><input type="checkbox" id="notifyNoToken" /> Remove the saved token</label></span>
+              <label for="notifyWhat">Send</label>
+              <select id="notifyWhat"><option value="all">Everything</option><option value="problems">Only problems</option></select>
+              <span><label class="toggle-lbl"><input type="checkbox" id="notifyFirstLayer" /> Also when the first layer begins, after heating and calibration</label></span>
+              <span><label class="toggle-lbl"><input type="checkbox" id="notifyPicture" /> With a picture from the camera when it is about a print</label></span>
+              <div class="btn-row">
+                <button class="btn btn-primary" onclick="saveNotify(false)">Save</button>
+                <button class="btn btn-plain" onclick="saveNotify(true)">Save and send a test</button>
+              </div>
+            </div>
+            <p class="muted" id="notifyNote"></p>
+          </div>
           <div class="card" id="screenCard"><div class="card-head"><h2>Printer screen</h2><button class="btn btn-sm btn-plain" onclick="loadScreen()">Refresh</button></div><div class="card-sep"></div>
             <img id="screenImg" class="screen-view" alt="What the printer's touchscreen shows" onclick="tapScreen(event)" />
             <p class="muted" id="screenNote">A click on the picture is a tap on the printer.</p>
@@ -718,6 +744,31 @@
         <button class="btn btn-plain" id="noticeGo" onclick="confirmNotice(true)" hidden>Choose now</button>
         <button class="btn btn-primary" onclick="confirmNotice(false)" autofocus>OK</button>
       </div>
+    </div>
+  </dialog>
+
+  <!-- Help: messages to a phone. The long version is in docs/INSTALL.md -->
+  <dialog id="notifyHelp" class="dialog dialog-small" aria-labelledby="notifyHelpTitle">
+    <div class="dialog-side help">
+      <h2 id="notifyHelpTitle">Messages through ntfy</h2>
+      <div id="notifyHelpNtfy">
+        <p>ntfy is a small program of your own. It runs on a computer in your network that is always on, and passes the messages on to the app on your phone.</p>
+        <ol>
+          <li>Start it on that computer, for example with Docker. Put the address of the computer in place of 192.168.1.20:
+            <pre id="notifyHelpDocker">docker run -d --name ntfy --restart unless-stopped \
+  -p 2586:80 \
+  -e NTFY_BASE_URL=http://192.168.1.20:2586 \
+  -e NTFY_ATTACHMENT_CACHE_DIR=/var/cache/ntfy \
+  binwiederhier/ntfy serve</pre>
+            <button class="btn btn-sm btn-plain" onclick="copyHelp('notifyHelpDocker', this)">Copy</button></li>
+          <li>In the ntfy app on your phone, subscribe to a topic, for example <b>printer</b>. Choose "Use another server" and enter the address of yours.</li>
+          <li>Enter the same address and topic here, tick <b>Send messages</b>, then press <b>Save and send a test</b>.</li>
+        </ol>
+        <p><b>Tailscale or another VPN:</b> the printer is not part of it and needs the address in your own network, as a number. The phone may use the address of the VPN. That one belongs in NTFY_BASE_URL then, or pictures do not open away from home.</p>
+        <p><b>No pictures?</b> ntfy takes them only with both settings that begin with NTFY_ above.</p>
+        <p><b>iPhone:</b> without one more setting, NTFY_UPSTREAM_BASE_URL, messages may take hours. The install guide has it.</p>
+      </div>
+      <div class="dialog-actions"><button class="btn btn-primary" onclick="document.getElementById('notifyHelp').close()" autofocus>Close</button></div>
     </div>
   </dialog>
 

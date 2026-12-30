@@ -663,7 +663,9 @@ func newTestServer(t *testing.T, status map[string]any) (*OpenS1Server, *fakeEng
 	srv := &OpenS1Server{
 		klipper: NewKlipperClient("tcp://" + ln.Addr().String()), camera: NewCameraService(), ota: NewOTAManager(dir),
 		settings: NewSettingsStore(dir), metaCache: NewGcodeMetaCache(), gcodeDir: eng.gcodeDir, printerCfg: cfg, startedAt: time.Now(),
+		notify: NewNotifier(dir),
 	}
+	srv.notices.onAdd = srv.notify.push
 	srv.ws = NewWSHub(srv)
 	srv.vision = NewVisionService(srv, dir)
 	srv.hms = NewHMSService(srv, dir)

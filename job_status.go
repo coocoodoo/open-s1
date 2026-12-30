@@ -251,10 +251,7 @@ func (s *OpenS1Server) tickZTrim() {
 	layer := int(toFloat(sd["current_layer"]))
 	// The engine sets its own Z offset during the start sequence, which would undo an earlier
 	// trim. Extruding inside the first layer means that sequence is over.
-	started := toFloat(ps["filament_used"]) > 0
-	if in, ok := s.preview.Info(s.preview.KeyFor(toString(ps["filename"]))); ok && in.Error == "" {
-		started = started && int64(toFloat(sd["file_position"])) >= in.FirstPos
-	}
+	started, _ := s.partStarted(ps, sd)
 
 	if len(st) == 0 {
 		return // not connected yet
@@ -315,6 +312,17 @@ func (s *OpenS1Server) tickZTrim() {
 			})
 		}
 	}
+}
+
+// partStarted reports that the start sequence is over and the part itself is being printed. exact
+// is false when the place where the part begins is not known, because the file has no 3D preview
+// yet: then the first filament counts, and that may be the purge line.
+func (s *OpenS1Server) partStarted(ps, sd map[string]any) (started, exact bool) {
+	started = toFloat(ps["filament_used"]) > 0
+	if in, ok := s.preview.Info(s.preview.KeyFor(toString(ps["filename"]))); ok && in.Error == "" {
+		return started && int64(toFloat(sd["file_position"])) >= in.FirstPos, true
+	}
+	return started, false
 }
 
 // AdjustZ moves the nozzle closer (negative) or farther away while printing.
@@ -406,6 +414,8 @@ func (s *OpenS1Server) everySecond(now time.Time) {
 	s.tickResume()
 	s.tickCalibration()
 	s.tickNotices()
+	s.tickPause(now)
+	s.tickFirstLayer()
 	s.tickSlack()
 	s.tickTune(now)
 	s.tickIdleHeat(now)

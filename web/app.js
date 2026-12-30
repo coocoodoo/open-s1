@@ -35,11 +35,13 @@ async function toggleTheme() {
   toast(next === 'light' ? 'Light Mode enabled (synced to printer)' : 'Dark Mode enabled (synced to printer)');
 }
 
+let toastTimer = 0;
 function toast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.classList.add('show');
-  setTimeout(() => el.classList.remove('show'), 2600);
+  clearTimeout(toastTimer); // the one of the message before would take this one away early
+  toastTimer = setTimeout(() => el.classList.remove('show'), Math.max(2600, msg.length * 70));
 }
 
 function switchTab(name, title) {
@@ -52,7 +54,7 @@ function switchTab(name, title) {
   if (name === 'health') loadHMS();
   if (name === 'files') loadFiles();
   if (name === 'console') loadConsole();
-  if (name === 'system') { loadStorage(); loadPrivacy(); loadUpdate(); loadOTA(); loadConfig(true); loadScreen(); loadEngine(); }
+  if (name === 'system') { loadStorage(); loadPrivacy(); loadUpdate(); loadOTA(); loadConfig(true); loadScreen(); loadEngine(); loadNotify(); }
   window.scrollTo(0, 0);
 }
 
@@ -682,6 +684,64 @@ async function connectWifi() {
   if (!ssid) { toast('Enter an SSID first'); return; }
   const r = await apiPost('/opens1/wifi/connect', { ssid, password });
   toast(r.error ? r.error.message : 'Connecting. If it fails, the printer returns to this network in a minute.');
+}
+
+// Messages to a phone. The token is never sent back by the printer; an empty field keeps it.
+function showNotify(d) {
+  const el = id => document.getElementById(id);
+  el('notifyOn').checked = !!d.enabled;
+  el('notifyServer').value = d.server || '';
+  el('notifyTopic').value = d.topic || '';
+  el('notifyToken').value = '';
+  el('notifyToken').placeholder = d.has_token ? 'Saved. Leave empty to keep it' : 'Only if your server asks for one';
+  el('notifyNoTokenRow').hidden = !d.has_token;
+  el('notifyNoToken').checked = false;
+  el('notifyFirstLayer').checked = !!d.first_layer;
+  el('notifyPicture').checked = !!d.picture;
+  el('notifyWhat').value = d.problems_only ? 'problems' : 'all';
+  el('notifyNote').textContent = d.last_error ? 'The last message did not arrive. ' + d.last_error : d.note || '';
+}
+
+async function loadNotify() {
+  try { showNotify(await apiGet('/opens1/notify')); } catch (e) { document.getElementById('notifyNote').textContent = 'The printer did not answer.'; }
+}
+
+async function saveNotify(test) {
+  const el = id => document.getElementById(id);
+  const body = { enabled: el('notifyOn').checked, server: el('notifyServer').value, topic: el('notifyTopic').value, problems_only: el('notifyWhat').value === 'problems', first_layer: el('notifyFirstLayer').checked, picture: el('notifyPicture').checked };
+  const token = el('notifyToken').value.trim();
+  if (token || el('notifyNoToken').checked) body.token = token;
+  const r = await apiPost('/opens1/notify', body);
+  if (r.error) { toast(r.error.message); return; }
+  showNotify(r);
+  if (!test) { toast(r.enabled ? 'Saved. Messages go to your phone' : 'Saved. No messages are sent'); return; }
+  toast('Sending a test message');
+  const t = await apiPost('/opens1/notify/test');
+  const how = t.error ? t.error.message : t.note || 'The server took the test message' + (r.picture && !t.picture ? ', but the camera gave no picture' : '. It should be on your phone now');
+  toast(how);
+  el('notifyNote').textContent = how; // stays to be read
+}
+
+function openNotifyHelp() {
+  const box = document.getElementById('notifyHelp');
+  box.showModal();
+  box.scrollTop = 0;
+}
+
+// Copies the text of an element. Browsers have navigator.clipboard only on pages with https or on
+// localhost, which the printer is not; there the text is selected and copied the old way.
+async function copyHelp(id, btn) {
+  const el = document.getElementById(id);
+  let done = false;
+  try {
+    await navigator.clipboard.writeText(el.textContent);
+    done = true;
+  } catch (e) {
+    getSelection().selectAllChildren(el);
+    done = document.execCommand('copy');
+  }
+  btn.textContent = done ? 'Copied' : 'Selected. Copy it with Ctrl+C';
+  setTimeout(() => { btn.textContent = 'Copy'; }, 2500);
 }
 
 // Changes in the editor that are not saved yet stay when the tab is opened again (keepEdits).

@@ -70,6 +70,8 @@ type KlipperClient struct {
 	heard   atomic.Int64 // when the engine last said anything, in nanoseconds
 	silent  atomic.Bool  // it has said nothing for engineQuiet
 
+	pauseAsked atomic.Int64 // when Open S1 last asked for a pause, in nanoseconds; see tickPause
+
 	logMu    sync.RWMutex
 	gcodeLog []GcodeLogEntry
 	temps    []TempSample
@@ -538,6 +540,9 @@ func (kc *KlipperClient) RunGcode(script string) error {
 		return nil
 	}
 	kc.appendGcodeLog(script, "command")
+	if strings.EqualFold(strings.Fields(script)[0], "PAUSE") {
+		kc.pauseAsked.Store(time.Now().UnixNano())
+	}
 	// Match official Moonraker: gcode/script can take minutes (G28 Z-homing,
 	// BED_MESH_CALIBRATE, M109/M190, PID_CALIBRATE, ACE filament load/unload).
 	// Wait until gklib completes the command or disconnects (timeout < 0).

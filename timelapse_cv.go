@@ -741,6 +741,11 @@ func (v *VisionService) RunSpaghettiScan(allowAutoPause bool) (map[string]any, e
 				v.anomalyScore, metrics.EdgeDensity, v.baselineEdge)
 			log.Printf("[cv] ALERT: %s", v.alertMessage)
 			TriggerBuzzer(350)
+			alert := Notice{Title: "The print may have failed", Text: "The camera sees something that does not look like the print. Have a look at it.", Print: true}
+			if allowAutoPause && cfg.SpaghettiAutoPause {
+				alert.Text = "The camera sees something that does not look like the print. It is being paused."
+			}
+			v.srv.notify.push(alert)
 			if allowAutoPause && cfg.SpaghettiAutoPause {
 				log.Printf("[cv] Auto-pausing print due to sustained spaghetti alert")
 				go func() { _ = v.srv.klipper.RunGcode("PAUSE") }()

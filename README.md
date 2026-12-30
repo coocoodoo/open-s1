@@ -49,6 +49,9 @@ Since 1.2.0 there is also an **open motion engine** to try in its place, built f
 - **Looks after itself:** keeps the logs in memory short, switches forgotten heaters off, reports a motion system
   that does not answer, and starts its own screen anew if it ever gets stuck. The web page shows the printer's screen,
   and a click there is a tap.
+- **Messages to your phone** through your own [ntfy](https://ntfy.sh) server, with a picture from the camera: the
+  first layer begins, a print is done, stopped or waits for you. Off until you set it up, and only to a server on your
+  own network. The **?** on the web page and the [install guide](docs/INSTALL.md#7-messages-to-your-phone) say how.
 - **Wi-Fi from the touchscreen:** choose a network from a list and type its password on a screen keyboard. If it does
   not connect, the printer goes back to the network from before.
 - **Updates from GitHub**, if you switch them on: a daily look for a new version, what it brings, and a signed
@@ -98,6 +101,10 @@ write to the bootloader, kernel or system partitions.
 The web page and its interfaces have no password, as is usual for Moonraker. Anyone on your network can control the
 printer. Do not forward its ports to the internet.
 
+The printer sends nothing on its own. If you switch on messages to your phone, it sends them, with pictures from the
+camera, to the one server you enter, and only when that has an address on your own network. The access token stays on
+the printer.
+
 ## Build it yourself
 
 You need Go 1.26 or newer, Python 3 and, for the USB files, 7-Zip.
@@ -123,6 +130,7 @@ python deploy_wifi.py --ip <printer address>
 | `calibrate_*.go`, `nozzle_clean.go`, `bed_area.go`, `bed_check.go` | automatic calibration, clean nozzle, bed leveling under the part, quick bed check, filament memory, flow calibration |
 | `flowtest.go`, `layertest.go`, `ghosttest.go` | test prints with seven pads or sections |
 | `tasks.go`, `idle_heat.go` | long jobs in the background and the messages at their end, forgotten heaters |
+| `notify.go` | messages to a phone, the first layer, a print that pauses by itself |
 | `saved_files.go`, `file_cache.go`, `log_cap.go` | saving settings safely, small files kept in memory, logs kept short |
 | `preview_*.go`, `web/viewer3d.js` | 3D previews |
 | `touch_*.go`, `boot_splash.go`, `fbui_linux.go`, `screen_routes.go` | touchscreen, and its picture for the web page |

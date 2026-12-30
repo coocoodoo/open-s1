@@ -15,6 +15,7 @@ opens1_wifi.conf
 printer.cfg
 printer.cfg.bak
 settings.json
+notify.json
 history.json
 *.gcode
 
