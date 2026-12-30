@@ -749,11 +749,11 @@ func TestAWifiChangeSurvivesAPowerCut(t *testing.T) {
 
 	// The power goes while the new network is tried: this is what is on the flash then.
 	var during, duringKept string
-	err := switchWifi(path, "new", func() {}, func() bool {
+	err := switchWifi(path, "new", func() {}, func() (bool, error) {
 		b, _ := os.ReadFile(path)
 		k, _ := os.ReadFile(kept)
 		during, duringKept = string(b), string(k)
-		return false
+		return false, nil
 	}, 30*time.Millisecond)
 	if err == nil || during != "new" || duringKept != "old" {
 		t.Fatalf("during the try the file holds %q and the kept one %q (%v)", during, duringKept, err)
@@ -776,7 +776,7 @@ func TestAWifiChangeSurvivesAPowerCut(t *testing.T) {
 	}
 
 	// A network that connects stays, and nothing is left to go back to.
-	if err := switchWifi(path, "new", func() {}, func() bool { return true }, time.Second); err != nil {
+	if err := switchWifi(path, "new", func() {}, func() (bool, error) { return true, nil }, time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(path); string(b) != "new" || fileExists(kept) {
@@ -788,7 +788,7 @@ func TestAWifiChangeSurvivesAPowerCut(t *testing.T) {
 
 	// The first network of a printer: nothing to keep, and nothing invented.
 	fresh := filepath.Join(t.TempDir(), "wpa.conf")
-	if err := switchWifi(fresh, "first", func() {}, func() bool { return false }, 20*time.Millisecond); err == nil || fileExists(fresh+wifiKept) {
+	if err := switchWifi(fresh, "first", func() {}, func() (bool, error) { return false, nil }, 20*time.Millisecond); err == nil || fileExists(fresh+wifiKept) {
 		t.Errorf("first network: %v, kept %v", err, fileExists(fresh+wifiKept))
 	}
 }
@@ -1026,7 +1026,7 @@ func TestOneWifiChangeAtATime(t *testing.T) {
 	if err := os.WriteFile(path, []byte("good"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	never := func() bool { return false }
+	never := func() (bool, error) { return false, nil }
 	if err := srv.changeWifi(path, "wrong", "Cafe", func() {}, never, 300*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
@@ -1039,7 +1039,7 @@ func TestOneWifiChangeAtATime(t *testing.T) {
 		t.Errorf("afterwards the printer has %q, kept file %v", b, fileExists(path+wifiKept))
 	}
 	// And then another try is welcome.
-	if err := srv.changeWifi(path, "better", "Home", func() {}, func() bool { return true }, time.Second); err != nil {
+	if err := srv.changeWifi(path, "better", "Home", func() {}, func() (bool, error) { return true, nil }, time.Second); err != nil {
 		t.Errorf("a change after the first is over: %v", err)
 	}
 	waitFor(t, "the second change", func() bool { return !srv.wifiBusy.Load() })

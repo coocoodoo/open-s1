@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const OpenS1Version = "1.2.1"
+const OpenS1Version = "1.3.0"
 
 //go:embed web/*
 var webFS embed.FS
@@ -67,6 +67,7 @@ type OpenS1Server struct {
 	testMu    sync.Mutex
 	importing atomic.Bool // a file is being copied from the USB drive
 	wifiBusy  atomic.Bool // a change of network is being tried
+	wifi      wifiState
 }
 
 func (s *OpenS1Server) registerAllRoutes(mux *http.ServeMux) {
@@ -109,7 +110,13 @@ func main() {
 	_ = os.MkdirAll(*gcodeDir, 0755)
 	if runtime.GOOS == "linux" && restoreWifi(wpaConfigPath) {
 		log.Printf("[wifi] a change of network was never finished: back on the one from before")
-		go wifiReconnect()
+		go func() {
+			// When the printer has just been switched on, start_opens1.sh is about to start
+			// wpa_supplicant itself, with the file as it is again now.
+			if supplicantAnswers() {
+				wifiReconnect()
+			}
+		}()
 	}
 	InitTheme(*otaDir)
 	saveInBackground = true
