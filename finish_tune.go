@@ -48,6 +48,26 @@ var finishTunes = []finishTune{
 		F4 F4 F4:1.5 F4:.5 F4 E4 E4 E4:.5 E4:.5 G4 G4 F4 D4 C4:3 R`},
 }
 
+// tuneShortTitle is a tune's title without its composer, for a narrow place.
+func tuneShortTitle(key string) string {
+	t, ok := tuneByKey(key)
+	if !ok {
+		t = finishTunes[0]
+	}
+	title, _, _ := strings.Cut(t.Title, " (")
+	return title
+}
+
+// nextTuneKey steps through the tunes, around from the last to the first.
+func nextTuneKey(key string) string {
+	for i, t := range finishTunes {
+		if t.Key == key {
+			return finishTunes[(i+1)%len(finishTunes)].Key
+		}
+	}
+	return finishTunes[0].Key
+}
+
 func tuneByKey(key string) (finishTune, bool) {
 	for _, t := range finishTunes {
 		if t.Key == key {

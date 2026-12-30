@@ -51,7 +51,7 @@ Since 1.2.0 there is also an **open motion engine** to try in its place, built f
   and a click there is a tap.
 - **Updates over Wi-Fi**, with a way back to the previous version, and a USB file that restores the stock interface.
 - **A tune when a print is done:** if you like, the motors play Ode to Joy, Für Elise or Jingle Bells after a print
-  that ended well.
+  that ended well. The switch is on the web page and on the touchscreen.
 
 ## The open engine
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## Not released yet
+
+- **The tune's switch is on the touchscreen too.** Settings, then "Print options", has a line "Tune when a print is
+  done" with its switch. The button next to the switch shows the chosen tune; a tap steps to the next one.
+
 ## 1.2.0 (2026-12-30)
 
 - **Open S1 is now under the GNU General Public License, version 3.** Versions up to 1.1.17 were published under the

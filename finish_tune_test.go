@@ -147,3 +147,21 @@ func TestTheHeightOfAPrintIgnoresHoming(t *testing.T) {
 		t.Fatalf("no position: top = %v, want 7", got)
 	}
 }
+
+// The touchscreen steps through the tunes by their short titles.
+func TestTheTouchscreenStepsThroughTheTunes(t *testing.T) {
+	key, seen := "ode", []string{}
+	for range finishTunes {
+		seen = append(seen, tuneShortTitle(key))
+		key = nextTuneKey(key)
+	}
+	if got, want := strings.Join(seen, ", "), "Ode to Joy, Für Elise, Jingle Bells"; got != want {
+		t.Errorf("titles = %q, want %q", got, want)
+	}
+	if key != "ode" {
+		t.Errorf("after the last tune comes %q, want the first", key)
+	}
+	if nextTuneKey("no such tune") != "ode" || tuneShortTitle("no such tune") != "Ode to Joy" {
+		t.Error("an unknown name must give the first tune")
+	}
+}
