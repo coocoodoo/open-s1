@@ -78,7 +78,7 @@ func printing(a *TouchApp, eng *fakeEngine) {
 
 var touchPages = []string{"home", "home/files", "home/file", "home/parts", "control", "control/fans", "control/speed", "control/motion",
 	"control/nozzle", "control/bed", "control/preheat", "control/height", "filament", "filament/dryer", "filament/options", "settings",
-	"settings/calibration", "settings/flowcal", "settings/flowtest", "settings/layertest", "settings/ghosttest", "settings/filaments", "settings/level", "settings/print", "settings/network", "settings/device", "health"}
+	"settings/calibration", "settings/flowcal", "settings/flowtest", "settings/layertest", "settings/ghosttest", "settings/filaments", "settings/level", "settings/print", "settings/network", "settings/wifi", "settings/wifikey", "settings/wifigo", "settings/device", "health"}
 
 func (a *TouchApp) show(page string) {
 	a.tab, a.sub, _ = strings.Cut(page, "/")

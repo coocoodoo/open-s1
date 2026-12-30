@@ -1399,11 +1399,13 @@ func (a *TouchApp) pageNetwork(f *touchFrame) {
 	c.DrawSVG(pageX+24, 96, 40, "wifi", th.Accent)
 	c.DrawTTF(pageX+84, 92, FontXL, ip, th.Text)
 	c.DrawTTF(pageX+84, 126, FontMD, "Everything stays on your own network. No cloud.", th.Muted)
-	for i, l := range [][2]string{{"In a browser", "http://" + ip}, {"In OrcaSlicer", ip + ":7125  (Klipper, Moonraker)"}, {"By name", "opens1.local"}} {
-		c.DrawTTF(pageX+84, 172+i*38, FontMD, l[0], th.Muted)
-		c.DrawTTF(pageX+220, 172+i*38, FontMDBold, l[1], th.Text)
+	for i, l := range [][2]string{{"Wi-Fi", a.wifiLabel()}, {"In a browser", "http://" + ip}, {"In OrcaSlicer", ip + ":7125  (Klipper, Moonraker)"}, {"By name", "opens1.local"}} {
+		c.DrawTTF(pageX+84, 166+i*32, FontMD, l[0], th.Muted)
+		c.DrawTTF(pageX+220, 166+i*32, FontMDBold, c.Fit(FontMDBold, l[1], pageW-240), th.Text)
 	}
-	a.btn(Rect{pageX, 320, pageW, 60}, "w_re", "refresh", "Reconnect Wi-Fi", btnPlain, func() {
+	half := pageW/2 - 6
+	a.btn(Rect{pageX, 320, half, 60}, "w_new", "wifi", "Choose a network", btnPrimary, a.openWifi)
+	a.btn(Rect{pageX + half + 12, 320, half, 60}, "w_re", "refresh", "Reconnect Wi-Fi", btnPlain, func() {
 		a.run("Reconnecting", func() error { return shellCommand(wifiReconnectScript) })
 	})
 }

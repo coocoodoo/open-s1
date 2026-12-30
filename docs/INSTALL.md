@@ -4,14 +4,14 @@
 
 - Use an **Anycubic Kobra S1**. Other models are not supported.
 - Connect the printer to your Wi-Fi with the stock firmware first. Open S1 uses the same settings.
-- Download `OpenS1_v1.2.1_KS1.swu` **and** `Restore_Stock_KS1.swu` from the release page.
+- Download the newest `OpenS1_v..._KS1.swu` **and** `Restore_Stock_KS1.swu` from the release page.
 - Do not install while something is printing.
 
 ## 2. Prepare the USB stick
 
 1. Format it as **FAT32** with an **MBR** partition table (not GPT). This erases the stick.
 2. Create a folder on it named exactly `aGVscF9zb3Nf`.
-3. Copy `OpenS1_v1.2.1_KS1.swu` into that folder and rename it to `update.swu`.
+3. Copy `OpenS1_v..._KS1.swu` into that folder and rename it to `update.swu`.
 
 The result is `aGVscF9zb3Nf/update.swu`.
 
@@ -24,7 +24,8 @@ The result is `aGVscF9zb3Nf/update.swu`.
 The installer keeps a copy of the stock start scripts in `/userdata/opens1/stock_backup`. It does not write to the
 bootloader, kernel or system partitions, so the first picture after switching on is still the original one.
 
-To change the Wi-Fi without the touchscreen or web page, put a file named `opens1_wifi.conf` on a FAT32 stick and
+To change the Wi-Fi, open **Settings, Network, Choose a network** on the touchscreen. The printer sees 2.4 GHz
+networks with a WPA2 password or none. To change it without the touchscreen or web page, put a file named `opens1_wifi.conf` on a FAT32 stick and
 switch the printer on. Use [opens1_wifi.conf.example](../opens1_wifi.conf.example) as a template.
 
 ## 4. Connect OrcaSlicer
@@ -203,7 +204,7 @@ actions:
 
 ## 8. Updates
 
-On the web page, open **System** and upload `opens1_wifi_ota_v1.2.1.tar.gz` of the new version. If a new version crashes
+On the web page, open **System** and upload `opens1_wifi_ota_v....tar.gz` of the new version. If a new version crashes
 three times in a row, the printer goes back to the previous one by itself.
 
 ## 9. Back to the stock interface

@@ -392,23 +392,13 @@ func (s *OpenS1Server) registerOpenS1Routes(mux *http.ServeMux) {
 	})
 	mux.HandleFunc("/opens1/wifi/scan", func(w http.ResponseWriter, r *http.Request) {
 		networks := []string{}
-		if runtime.GOOS == "linux" {
-			_ = exec.Command("wpa_cli", "-i", "wlan0", "scan").Run()
-			time.Sleep(1500 * time.Millisecond)
-			b, _ := exec.Command("wpa_cli", "-i", "wlan0", "scan_results").CombinedOutput()
-			seen := map[string]bool{}
-			for i, line := range strings.Split(string(b), "\n") {
-				if i == 0 {
-					continue
-				}
-				parts := strings.Split(line, "\t")
-				if len(parts) >= 5 {
-					ssid := strings.TrimSpace(parts[4])
-					if ssid != "" && !seen[ssid] {
-						seen[ssid] = true
-						networks = append(networks, ssid)
-					}
-				}
+		if wifiSys != nil {
+			if err := s.scanWifi(nil); err != nil {
+				s.writeError(w, http.StatusServiceUnavailable, err.Error())
+				return
+			}
+			for _, n := range s.wifi.view().Nets {
+				networks = append(networks, n.Name)
 			}
 		}
 		s.writeJSON(w, http.StatusOK, map[string]any{"networks": networks})
