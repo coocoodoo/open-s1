@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const OpenS1Version = "1.1.17"
+const OpenS1Version = "1.2.1"
 
 //go:embed web/*
 var webFS embed.FS
@@ -50,8 +50,10 @@ type OpenS1Server struct {
 	pause       pauseWatch
 	firstLayer  firstLayerWatch
 	slack       slackWatch
+	tune        tuneWatch
 	engineMu    sync.Mutex
 	engineReady time.Time                // when a wait for the engine last ended well; guarded by engineMu
+	engine      engineSwitch             // which motion engine runs, see engine_switch.go
 	touch       atomic.Pointer[TouchApp] // the touchscreen, when there is one
 	ioBusy      atomic.Int32             // files that are on their way in: uploads, copies from the stick, updates
 	idleHeat    idleHeat
@@ -71,10 +73,12 @@ func (s *OpenS1Server) registerAllRoutes(mux *http.ServeMux) {
 	s.registerMoonrakerRoutes(mux)
 	s.registerOpenS1Routes(mux)
 	s.registerObjectsAndMeshRoutes(mux)
+	s.registerTuneRoutes(mux)
 	s.registerCalibrationAndACERoutes(mux)
 	s.registerVisionRoutes(mux)
 	s.registerHMSRoutes(mux)
 	s.registerOTARoutes(mux)
+	s.registerEngineRoutes(mux)
 	s.registerPrintRoutes(mux)
 	s.registerPreviewRoutes(mux)
 	s.registerJobRoutes(mux)
@@ -168,6 +172,9 @@ func main() {
 	ota.MarkBootHealthy(func() error { return srv.selfCheck(*httpAddr) })
 	srv.noteUpdate(*otaDir)
 	srv.tellScreenRestart()
+	if runtime.GOOS == "linux" {
+		go srv.watchEngine(5 * time.Second)
+	}
 	if !*noFB {
 		StartFramebufferUI(ctx, srv, splash)
 	}

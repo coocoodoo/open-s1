@@ -29,6 +29,8 @@ type OpenS1Settings struct {
 	AceAutoRefill        bool    `json:"ace_auto_refill"`       // auto-switch to same color/material slot
 	AceFlushMultiplier   float64 `json:"ace_flush_multiplier"`  // 0.3..2.0 (stock 1.5 wastes filament!)
 	AceClogDetect        bool    `json:"ace_clog_detect"`       // optical filament encoder check
+	FinishTune           bool    `json:"finish_tune"`           // a tune on the motors after a print that ended well
+	FinishTuneName       string  `json:"finish_tune_name"`      // which one, see finishTunes
 	TightenSpool         bool    `json:"tighten_spool"`         // unload in short pieces, so that no loose turns form on the spool
 	TimelapseEnabled     bool    `json:"timelapse_enabled"`     // capture frames per layer
 	TimelapseMode        string  `json:"timelapse_mode"`        // smooth or park
@@ -63,6 +65,7 @@ func defaultSettings() OpenS1Settings {
 		AceFlushMultiplier:   1.0,
 		AceClogDetect:        true,
 		TightenSpool:         true,
+		FinishTuneName:       "ode",
 		TimelapseEnabled:     false,
 		TimelapseMode:        "smooth",
 		TimelapseFPS:         24,
@@ -88,6 +91,9 @@ func NewSettingsStore(otaDir string) *SettingsStore {
 			}
 			if loaded.AceFlushMultiplier <= 0 {
 				loaded.AceFlushMultiplier = 1.0
+			}
+			if _, ok := tuneByKey(loaded.FinishTuneName); !ok {
+				loaded.FinishTuneName = "ode"
 			}
 			if loaded.TimelapseMode == "" {
 				loaded.TimelapseMode = "smooth"

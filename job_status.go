@@ -417,6 +417,7 @@ func (s *OpenS1Server) everySecond(now time.Time) {
 	s.tickPause(now)
 	s.tickFirstLayer()
 	s.tickSlack()
+	s.tickTune(now)
 	s.tickIdleHeat(now)
 	s.history.tick()
 }

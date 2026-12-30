@@ -213,6 +213,19 @@ func (s *OpenS1Server) measureBed(stage, cmd string, residue, bed float64, fp *P
 			}
 		}
 		var st map[string]any
+		if byArea && s.whichEngine() == "open" {
+			// The open engine takes the area from the command itself, which the stock engine
+			// ignores. No helper job, and filament in the toolhead does not matter.
+			byArea = false
+			if s.settings.Get().AreaLeveling {
+				stage += " under the part"
+				log.Printf("[calibrate] measuring under the part, X%.0f Y%.0f to X%.0f Y%.0f, with the command itself (open engine)",
+					part.MinX, part.MinY, part.MaxX, part.MaxY)
+			} else {
+				cmd, _ = meshPlan(meshArea{probeSafeLo, probeSafeLo, probeSafeHi, probeSafeHi}, s.settings.Get().MeshGridSize)
+				log.Print("[calibrate] the whole bed is measured: measuring only under the part is switched off")
+			}
+		}
 		if byArea {
 			var err error
 			if _, why := s.areaPlan(*part); why != "" {
@@ -232,6 +245,10 @@ func (s *OpenS1Server) measureBed(stage, cmd string, residue, bed float64, fp *P
 			}
 			log.Printf("[calibrate] measuring: %s", cmd)
 			if err := s.klipper.RunGcode("G28\n" + cmd); err != nil {
+				// Stopped by the user (the open engine ends a measurement then): not a failure.
+				if stopped := s.prep.calStage(stage); stopped != nil {
+					return stopped
+				}
 				return fmt.Errorf("bed leveling failed: %s", ExplainEngineError(err))
 			}
 			st = s.poll()

@@ -54,7 +54,7 @@ function switchTab(name, title) {
   if (name === 'health') loadHMS();
   if (name === 'files') loadFiles();
   if (name === 'console') loadConsole();
-  if (name === 'system') { loadStorage(); loadPrivacy(); loadOTA(); loadConfig(true); loadScreen(); loadNotify(); }
+  if (name === 'system') { loadStorage(); loadPrivacy(); loadOTA(); loadConfig(true); loadScreen(); loadEngine(); loadNotify(); }
   window.scrollTo(0, 0);
 }
 
@@ -169,6 +169,18 @@ function jog(axis, dir) {
 function extrude(mm) {
   // Restore the extrusion mode: leaving M82 active would ruin a paused relative-E print.
   sendGcode(`SAVE_GCODE_STATE NAME=opens1_ui\nM83\nG1 E${mm} F300\nRESTORE_GCODE_STATE NAME=opens1_ui`);
+}
+
+async function saveFinishTune() {
+  const on = !!document.getElementById('finishTune').checked;
+  const name = document.getElementById('finishTuneName').value;
+  const r = await apiPost('/opens1/settings', { finish_tune: on, finish_tune_name: name });
+  toast(r.error ? r.error.message : on ? 'Saved. The motors play a tune after a finished print' : 'Saved. No tune after a print');
+}
+
+async function playFinishTune() {
+  const r = await apiPost('/opens1/tune/play', { name: document.getElementById('finishTuneName').value });
+  toast(r.error ? r.error.message : 'Playing. The print head moves');
 }
 
 async function saveIdleHeat() {
@@ -525,6 +537,10 @@ async function pollState() {
       const rsm = document.getElementById('railSpeedMode');
       if (rsm) rsm.textContent = sm === 'custom' ? job.speed + '%' : sm.charAt(0).toUpperCase() + sm.slice(1);
       if (data.settings.mesh_grid_size) updateMeshGridUI(data.settings.mesh_grid_size);
+      const ft = document.getElementById('finishTune');
+      if (ft) ft.checked = !!data.settings.finish_tune;
+      const fn = document.getElementById('finishTuneName');
+      if (fn && document.activeElement !== fn && data.settings.finish_tune_name) fn.value = data.settings.finish_tune_name;
       const ih = document.getElementById('idleHeat');
       if (ih && document.activeElement !== ih) ih.value = String(data.settings.idle_heat_minutes || 0);
     }
@@ -874,6 +890,65 @@ async function rollbackOTA() {
   if (r.cancelled) return;
   toast(r.error ? r.error.message : 'Rolling back & restarting...');
   setTimeout(() => { loadOTA(); pollState(); }, 4500);
+}
+
+// Motion engine: the one the printer came with, or the open one built from the published source.
+// The open one is started by hand and only until the printer restarts.
+async function loadEngine() {
+  const box = document.getElementById('engineStatus');
+  if (!box) return;
+  try {
+    const e = await apiGet('/opens1/engine/status');
+    const names = { open: 'Open engine', stock: 'Stock engine', none: 'None (starting)' };
+    const running = e.switching ? 'Switching…' : (names[e.running] || e.running);
+    box.innerHTML = `
+      <div class="audit-row"><span>Running now</span><span class="${e.running === 'none' || e.switching ? 'muted' : 'ok'}">${esc(running)}</span></div>
+      <div class="audit-row"><span>Open engine on the printer</span><span class="${e.installed ? 'ok' : 'muted'}">${e.installed ? esc(e.version || 'Yes') : 'Not yet'}</span></div>
+      <div class="audit-row"><span>After a restart of the printer</span><span class="muted">Stock engine</span></div>
+      ${e.last_error ? `<div class="audit-row"><span>Last switch</span><span class="muted">${esc(e.last_error)}</span></div>` : ''}
+    `;
+    document.getElementById('engineOpenBtn').disabled = !e.installed || e.switching || e.running === 'open';
+    document.getElementById('engineStockBtn').disabled = e.switching || e.running !== 'open';
+    if (e.switching) setTimeout(loadEngine, 2000);
+  } catch {
+    box.textContent = 'Engine status unavailable';
+  }
+}
+
+async function useEngine(which) {
+  const ask = which === 'open'
+    ? 'Start the open motion engine?\n\nThe printer must be idle. It homes again before the next move. A restart of the printer, or "Use stock engine", brings the stock engine back.'
+    : 'Go back to the stock motion engine?';
+  if (!confirm(ask)) return;
+  const msg = document.getElementById('engineMsg');
+  const r = await apiPost('/opens1/engine/use?engine=' + which);
+  msg.textContent = r.error ? r.error.message : (r.message || 'Switching…') + ' A message tells how it went.';
+  setTimeout(loadEngine, 1000);
+}
+
+async function uploadEngineFiles(files) {
+  const msg = document.getElementById('engineMsg');
+  const wanted = ['gklib', 'libc_helper.so', 'VERSION'];
+  const picked = Array.from(files || []);
+  document.getElementById('engineFileInput').value = '';
+  for (const f of picked) {
+    if (!wanted.includes(f.name)) { msg.textContent = `"${f.name}" is not a file of the open engine (gklib, libc_helper.so, VERSION).`; return; }
+  }
+  for (const f of picked) {
+    msg.textContent = `Putting ${f.name} on the printer…`;
+    const fd = new FormData();
+    fd.append('file', f);
+    try {
+      const r = await fetch('/opens1/engine/file?name=' + encodeURIComponent(f.name), { method: 'POST', body: fd });
+      const j = await r.json();
+      if (j.error) { msg.textContent = `${f.name}: ${j.error.message}`; loadEngine(); return; }
+    } catch (e) {
+      msg.textContent = `${f.name}: ${e.message}`;
+      return;
+    }
+  }
+  if (picked.length) msg.textContent = 'The files are on the printer. Nothing was started.';
+  loadEngine();
 }
 
 // Drag & drop support

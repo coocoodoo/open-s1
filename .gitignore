@@ -21,3 +21,8 @@ history.json
 # local tools
 /graphify-out/
 .claude/
+
+# the open engine: built files and local test material
+/engine/dist/
+/engine/local/
+/engine/graphify-out/
