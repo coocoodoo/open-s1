@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -771,8 +772,18 @@ func (s *OpenS1Server) registerOTARoutes(mux *http.ServeMux) {
 			logPath = "/tmp/usb_init.log"
 		case "faults": // stuck screens and faults in jobs; this one survives a power cut
 			logPath = filepath.Join(s.dataDir, freezeFile)
+		case "engine": // the open engine's own log
+			logPath = openEngineLog
+		case "engine-err": // what the open engine said when it fell over
+			logPath = openEngineErr
+		case "engine-reset": // the last restart of the chips on the way back to the stock engine
+			logPath = chipResetLog
 		}
-		b, err := readTail(logPath, 32768) // the last part only: the whole log can be megabytes
+		size := int64(32768) // the last part only: the whole log can be megabytes
+		if n, err := strconv.ParseInt(r.URL.Query().Get("bytes"), 10, 64); err == nil && n > 0 {
+			size = min(n, 1<<20)
+		}
+		b, err := readTail(logPath, size)
 		if err != nil {
 			s.writeJSON(w, http.StatusOK, map[string]any{"name": which, "path": logPath, "content": "(log not available yet)"})
 			return

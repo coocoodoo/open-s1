@@ -10,6 +10,8 @@ web interface. Print from OrcaSlicer over your own network, with a live 3D view 
 timelapses and calibration. No account and no cloud.
 
 It runs next to the printer's own motion software (`gklib`), which stays in place and is not part of this repository.
+Since 1.2.0 there is also an **open motion engine** to try in its place, built from the source Anycubic published: see
+[The open engine](#the-open-engine).
 
 > [!WARNING]
 > This is an unofficial project, not made or supported by Anycubic. Installing it is at your own risk and may
@@ -48,6 +50,32 @@ It runs next to the printer's own motion software (`gklib`), which stays in plac
   that does not answer, and starts its own screen anew if it ever gets stuck. The web page shows the printer's screen,
   and a click there is a tap.
 - **Updates over Wi-Fi**, with a way back to the previous version, and a USB file that restores the stock interface.
+- **A tune when a print is done:** if you like, the motors play Ode to Joy, Für Elise or Jingle Bells after a print
+  that ended well.
+
+## The open engine
+
+The printer's motion software, `gklib`, is closed. Anycubic published most of its source as
+[Klipper-go](https://github.com/ANYCUBIC-3D/Klipper-go) under the GPL. The folder [`engine/`](engine/) holds that
+source with the changes it needed to run a Kobra S1 by itself: the parts that were left out of the published code
+(homing in the printer's order, the touch of the nozzle on the bed, the ACE Pro) and the faults the real printer
+showed. [`engine/OPEN_S1_CHANGES.md`](engine/OPEN_S1_CHANGES.md) lists every change and why.
+
+**It is an experiment.** On the one printer it has run on, it homes, heats, loads from the ACE Pro, printed 20 mm
+cubes from start to end and pulled the filament back, with Open S1's nozzle clean and the bed measured only under the
+part before the print. Flow calibration with the force sensor, continuing after a power cut and the vibration
+measurement are not in it: switch "flow" and "vibration" off in the automatic calibration while it runs. A print in
+two colours has not been tried with it.
+
+- Nothing starts it by itself. Under **System → Motion engine** on the web page you upload the engine's files
+  (`open-s1-engine_arm.tar.gz` of the release holds them: `gklib`, `libc_helper.so`, `VERSION`) and switch.
+- The stock engine is never changed and always one step away: "Use stock engine", or switching the printer off and
+  on, brings it back. If the open engine stops for any reason, the stock engine starts again within seconds.
+- After an emergency stop the printer needs a full power cycle (off at the switch, 15 seconds, on): see
+  [Troubleshooting](docs/INSTALL.md#9-troubleshooting).
+- To build it: `engine/tools/build_wsl.sh arm` on Linux or in WSL (Go and a C cross compiler for ARM). It needs the
+  list of commands of the printer's chips to run against a pretend printer on a computer; that list comes from the
+  printer's firmware and is not in this repository.
 
 ## Install
 
@@ -55,7 +83,7 @@ You need a Kobra S1 that is already connected to your Wi-Fi, and a USB stick. Do
 [latest release](../../releases) and follow [docs/INSTALL.md](docs/INSTALL.md). Keep `Restore_Stock_KS1.swu` at hand:
 it brings the stock interface back, even without Wi-Fi.
 
-The current version is **1.1.17**, released on 2026-12-28. [CHANGELOG.md](CHANGELOG.md) lists every version with its
+The current version is **1.2.0**, released on 2026-12-30. [CHANGELOG.md](CHANGELOG.md) lists every version with its
 date and what changed.
 
 Developed against stock firmware 2.7.3.7. Other models and firmware versions are untested. The installer does not
@@ -96,11 +124,15 @@ python deploy_wifi.py --ip <printer address>
 | `touch_*.go`, `boot_splash.go`, `fbui_linux.go`, `screen_routes.go` | touchscreen, and its picture for the web page |
 | `web/` | web page |
 | `scripts/` | start, watchdog, installer and restore scripts on the printer |
+| `engine/` | the open motion engine: Klipper-go with our changes, a program of its own |
 | `tools/` | generators for the logo, the drawing of the printer and the OrcaSlicer presets |
 
 ## License
 
-Open S1 is available under the [MIT License](LICENSE). The libraries and the typeface it uses have their own licenses, see
+Open S1 is free software under the [GNU General Public License, version 3](LICENSE), from version 1.2.0 on (earlier
+versions were published under the MIT License). The engine in `engine/` is Klipper-go, which is Klipper translated
+to Go: copyright of their authors and of Anycubic, GPL-3.0, with our changes under the same licence. The libraries and
+the typeface Open S1 uses have their own licenses, see
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Credits

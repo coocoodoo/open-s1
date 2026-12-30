@@ -1,5 +1,51 @@
 # Changelog
 
+## 1.2.0 (2026-12-30)
+
+- **Open S1 is now under the GNU General Public License, version 3.** Versions up to 1.1.17 were published under the
+  MIT License and stay so. The reason is the next point: the open motion engine is built from GPL code, and one
+  licence for the whole project is easier for everyone than two.
+- **An open motion engine can be tried.** Anycubic published most of the source of the printer's motion software. An
+  engine of our own is built from it. Its source is the folder [`engine/`](engine/) of this repository, and
+  [`engine/OPEN_S1_CHANGES.md`](engine/OPEN_S1_CHANGES.md) lists every change to the published code. It stays a
+  program of its own: Open S1 takes the engine's files, starts it in place of the stock engine and talks to it the
+  same way. The box "Motion engine" under System on the web page shows which engine runs, takes the files and
+  switches.
+  - It is a test, switched by hand. Nothing starts the open engine by itself, and there is no switch during a print.
+  - The stock engine is always one stop away. When the open engine ends, for whatever reason, the stock engine starts
+    again within seconds, and Open S1 says so. After every restart of the printer the stock engine runs.
+  - On the way back the printer's two chips are restarted while no engine runs. A chip keeps the setup the last engine
+    gave it, and the stock engine does not get along with a setup that is not its own. The restart is done by the open
+    engine's program in a mode of its own; its log is at `/opens1/logs?name=engine-reset`.
+  - The open engine works on its own copies of the printer's settings, taken fresh at every switch. It never writes to
+    the stock engine's files.
+  - Its log can be read at `/opens1/logs?name=engine`, and what it says when it falls over at `name=engine-err`.
+    `/opens1/logs` takes `bytes=` for more than the last 32 KB.
+  - `/opens1/engine/settings` shows the settings files a switch would hand to the engine. It only reads.
+  - What it has done on the one printer it was tried on: homing, heating, loading from the ACE Pro, 20 mm cubes in
+    PLA from start to end, cutting the filament and pulling it back, and Open S1's preparation before a print: the
+    nozzle clean on the plate and the bed measured only under the part (20 points in 1:44, where the whole bed takes
+    almost six minutes). Not yet tried on it: a print in two colours, and a stop in the middle of a bed measurement
+    (that one ran on a simulated printer only). Not in it yet: flow calibration with the force sensor, continuing
+    after a power cut, the vibration measurement. Switch "flow" and "vibration" off in the automatic calibration
+    while it runs.
+  - Measuring the bed only under the part is simpler with it than with the stock engine: Open S1 names the area in
+    the command itself. No helper job, and filament in the print head does not matter. (The published code measured
+    the front left corner instead and ignored an area in the command; both are fixed, see the engine's change list.)
+  - Stop ends a bed measurement at its next point, with the nozzle lifted and the heaters off. With the stock engine
+    a measurement runs to its end. A stop while the printer homes takes effect when it has homed.
+  - After an emergency stop while the open engine ran, the stock engine did not come back until the printer's power
+    was switched off for 15 seconds: see Troubleshooting in `docs/INSTALL.md`.
+- **A tune when a print is done.** The motors can play half a minute of music after a print that ended well: the
+  print head moves left and right where the print left it, at the back, and the speed of each move is a note. Three tunes to choose
+  from: Ode to Joy, Für Elise, Jingle Bells. Off until you switch it on, next to "Forgotten heaters" on the web page,
+  where "Play" also plays it at once. Never after a cancelled or failed print, and only when the filament has been
+  pulled back and the printer has nothing else to do. The head plays 10 mm above the highest point of the
+  print and never moves down; when the printer is too low for 5 mm of room above the print, or the print was not
+  watched from its start, there is no tune. A tune that is cut short gives the printer its print acceleration
+  back. `/opens1/tune` lists the tunes, `POST /opens1/tune/play` plays.
+- **Fixed:** the engine's files (8 MB) were refused by the upload, which allowed 4 MB.
+
 ## 1.1.17 (2026-12-28)
 
 Found with the first print on 1.1.16.

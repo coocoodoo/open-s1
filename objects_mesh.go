@@ -431,6 +431,14 @@ func (s *OpenS1Server) registerObjectsAndMeshRoutes(mux *http.ServeMux) {
 			if v, ok := patch["print_auto_level"].(bool); ok {
 				cfg.PrintAutoLevel = v
 			}
+			if v, ok := patch["finish_tune"].(bool); ok {
+				cfg.FinishTune = v
+			}
+			if v, ok := patch["finish_tune_name"].(string); ok {
+				if _, known := tuneByKey(v); known {
+					cfg.FinishTuneName = v
+				}
+			}
 			if v, ok := patch["print_flow_cal"].(bool); ok {
 				cfg.PrintFlowCal = v
 			}

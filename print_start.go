@@ -566,6 +566,16 @@ func (s *OpenS1Server) launchPrint(clean string, a *GcodeAnalysis, spools map[in
 }
 
 func (s *OpenS1Server) cancelPrint() error {
+	// A bed measurement runs for minutes as one command, and a cancel queues behind it. The open
+	// engine takes a request that gets past the running command and ends the measurement at its
+	// next point. The stock engine has no such request, so it is not asked.
+	if s.whichEngine() == "open" {
+		go func() {
+			if _, err := s.klipper.Call("s1/abort", map[string]any{}, 3*time.Second); err != nil {
+				log.Printf("[print] cancel: the running measurement was not stopped: %v", err)
+			}
+		}()
+	}
 	if s.prep.requestCancel() {
 		// The goroutine behind it stops at its next step and turns the heaters off. A calibration
 		// job in the engine is cut short.
@@ -746,7 +756,8 @@ const maxRequestBody = 4 << 20 // the largest request is a printer.cfg, a few ki
 
 // largeBody names the routes that take a file.
 func largeBody(path string) bool {
-	return path == "/server/files/upload" || path == "/api/files/local" || strings.HasPrefix(path, "/opens1/ota/")
+	return path == "/server/files/upload" || path == "/api/files/local" || strings.HasPrefix(path, "/opens1/ota/") ||
+		path == "/opens1/engine/file" // the open engine's program is 8.6 MB; the first try on the printer was refused
 }
 
 func corsMiddleware(next http.Handler) http.Handler {
