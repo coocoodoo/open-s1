@@ -38,6 +38,7 @@ type OpenS1Settings struct {
 	SpaghettiEnabled     bool    `json:"spaghetti_enabled"`     // 100% local CV anomaly monitor
 	SpaghettiSensitivity int     `json:"spaghetti_sensitivity"` // 1..100 (default 60)
 	SpaghettiAutoPause   bool    `json:"spaghetti_auto_pause"`  // auto PAUSE on sustained anomaly
+	UpdateMode           string  `json:"update_mode"`           // off, tell or auto, see updates.go
 }
 
 type SettingsStore struct {
@@ -72,6 +73,7 @@ func defaultSettings() OpenS1Settings {
 		SpaghettiEnabled:     false,
 		SpaghettiSensitivity: 60,
 		SpaghettiAutoPause:   false,
+		UpdateMode:           updatesOff,
 	}
 }
 
@@ -104,6 +106,7 @@ func NewSettingsStore(otaDir string) *SettingsStore {
 			if loaded.SpaghettiSensitivity <= 0 {
 				loaded.SpaghettiSensitivity = 60
 			}
+			loaded.UpdateMode = updateMode(loaded.UpdateMode)
 			st.data = loaded
 		}
 	}

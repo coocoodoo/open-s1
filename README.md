@@ -51,6 +51,8 @@ Since 1.2.0 there is also an **open motion engine** to try in its place, built f
   and a click there is a tap.
 - **Wi-Fi from the touchscreen:** choose a network from a list and type its password on a screen keyboard. If it does
   not connect, the printer goes back to the network from before.
+- **Updates from GitHub**, if you switch them on: a daily look for a new version, what it brings, and a signed
+  update that installs itself when the printer is not in use. This is the only time Open S1 talks to the internet.
 - **Updates over Wi-Fi**, with a way back to the previous version, and a USB file that restores the stock interface.
 - **A tune when a print is done:** if you like, the motors play Ode to Joy, Für Elise or Jingle Bells after a print
   that ended well. The switch is on the web page and on the touchscreen.
@@ -85,7 +87,7 @@ You need a Kobra S1 that is already connected to your Wi-Fi, and a USB stick. Do
 [latest release](../../releases) and follow [docs/INSTALL.md](docs/INSTALL.md). Keep `Restore_Stock_KS1.swu` at hand:
 it brings the stock interface back, even without Wi-Fi.
 
-The current version is **1.3.0**, of 2026-12-30. [CHANGELOG.md](CHANGELOG.md) lists every version with its
+The current version is **1.4.0**, of 2026-12-30. [CHANGELOG.md](CHANGELOG.md) lists every version with its
 date and what changed.
 
 Developed against stock firmware 2.7.3.7. Other models and firmware versions are untested. The installer does not

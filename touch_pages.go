@@ -1222,6 +1222,10 @@ func (a *TouchApp) pageSettings(f *touchFrame) {
 		light = "Light"
 	}
 	saved := a.srv.settings.Get()
+	firmware := "Open S1 " + OpenS1Version
+	if r := a.srv.updates.offered(); r != nil {
+		firmware = r.Version + " is available"
+	}
 	tiles := []struct {
 		icon, name, detail string
 		act                func()
@@ -1236,7 +1240,7 @@ func (a *TouchApp) pageSettings(f *touchFrame) {
 		{map[bool]string{true: "sun", false: "moon"}[th.Name == "light"], "Display", light, func() {
 			SetThemeMode(map[string]string{"dark": "light", "light": "dark"}[th.Name])
 		}},
-		{"chip", "Firmware", "Open S1 " + OpenS1Version, func() { a.open("settings", "device") }},
+		{"chip", "Firmware", firmware, func() { a.open("settings", "device") }},
 		{"power", "Restart", "Printer or motion", func() { a.open("settings", "device") }},
 	}
 	const gw, gh, gap = 163, 218, 12
@@ -1432,7 +1436,11 @@ func (a *TouchApp) pageDevice(f *touchFrame) {
 	if _, free, ok := diskUsage(a.srv.gcodeDir); ok {
 		build += ", " + sizeText(free) + " free"
 	}
-	line(0, "Open S1 "+OpenS1Version, build, "", "", btnPlain, nil)
+	news, kind := "Updates", btnPlain
+	if a.srv.updates.offered() != nil {
+		news, kind = "Update", btnPrimary
+	}
+	line(0, "Open S1 "+OpenS1Version, build, "dv_up", news, kind, func() { a.open("settings", "update") })
 	line(1, "Save the configuration", "Writes calibration results to printer.cfg", "dv_sv", "Save", btnPrimary, func() {
 		a.gcode("SAVE_CONFIG", "Saving printer.cfg")
 	})

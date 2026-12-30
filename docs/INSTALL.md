@@ -118,7 +118,13 @@ change them or have a filament measured again.
 
 ## 7. Updates
 
-On the web page, open **System** and upload `opens1_wifi_ota_v....tar.gz` of the new version. If a new version crashes
+**From GitHub.** On the touchscreen open **Settings, Firmware, Updates**, on the web page **System**. "Check now" looks for
+a new version and shows what it brings; "Install" installs it. To have this done for you, choose "Tell me" (a look
+every day and a message) or "Install" (also installs it when nobody has used the printer for 30 minutes). Your settings
+stay. If the new version does not run well, the one from before comes back by itself, and "Go back" does it by hand.
+The printer needs the internet for this, and only for this.
+
+**From a file.** On the web page, open **System** and upload `opens1_wifi_ota_v....tar.gz` of the new version. If a new version crashes
 three times in a row, the printer goes back to the previous one by itself.
 
 ## 8. Back to the stock interface

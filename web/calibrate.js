@@ -106,6 +106,7 @@ function renderNotice(n) {
   $('noticeTitle').className = n.ok ? '' : 'warn';
   $('noticeText').textContent = n.text;
   $('noticeGo').hidden = !n.page;
+  $('noticeGo').textContent = n.page === 'update' ? 'Show it' : 'Choose now';
   if (!box.open) box.showModal();
   if ($('tab-calibration').classList.contains('active')) { loadCalibration(); loadFilaments(); }
 }
@@ -116,7 +117,8 @@ async function confirmNotice(go) {
   if (!n) return;
   confirmedNotice = n.id;
   shownNotice = null;
-  if (go) { switchTab('dashboard', 'Device'); $(n.page.replace('test', 'TestCard')).scrollIntoView({ behavior: 'smooth' }); }
+  if (go && n.page === 'update') switchTab('system', 'System');
+  else if (go) { switchTab('dashboard', 'Device'); $(n.page.replace('test', 'TestCard')).scrollIntoView({ behavior: 'smooth' }); }
   const r = await apiPost('/opens1/notice', { confirm: n.id }).catch(() => null);
   // Not confirmed on the printer: it comes up again, instead of staying hidden and holding
   // back every message after it.

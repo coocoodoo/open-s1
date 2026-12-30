@@ -1,3 +1,6 @@
+// The printer has no web certificates of its own, or old ones: those built in are used.
+//
+//go:debug x509usefallbackroots=1
 package main
 
 import (
@@ -17,7 +20,7 @@ import (
 	"time"
 )
 
-const OpenS1Version = "1.3.0"
+const OpenS1Version = "1.4.0"
 
 //go:embed web/*
 var webFS embed.FS
@@ -65,6 +68,7 @@ type OpenS1Server struct {
 	importing atomic.Bool // a file is being copied from the USB drive
 	wifiBusy  atomic.Bool // a change of network is being tried
 	wifi      wifiState
+	updates   *updateService
 }
 
 func (s *OpenS1Server) registerAllRoutes(mux *http.ServeMux) {
@@ -86,6 +90,7 @@ func (s *OpenS1Server) registerAllRoutes(mux *http.ServeMux) {
 	s.registerAutoCalibrationRoutes(mux)
 	s.registerNoticeRoutes(mux)
 	s.registerScreenRoutes(mux)
+	s.registerUpdateRoutes(mux)
 }
 
 func main() {
@@ -170,7 +175,9 @@ func main() {
 	StartMDNS(ctx)
 	ota.busy = func() bool { return !srv.idleForSure() }
 	ota.MarkBootHealthy(func() error { return srv.selfCheck(*httpAddr) })
+	srv.updates = newUpdateService(srv, *otaDir)
 	srv.noteUpdate(*otaDir)
+	go srv.updates.run(ctx)
 	srv.tellScreenRestart()
 	if runtime.GOOS == "linux" {
 		go srv.watchEngine(5 * time.Second)
@@ -193,7 +200,7 @@ func main() {
 	fileServer := http.FileServer(http.FS(subWeb))
 	mux.Handle("/", fileServer)
 
-	handler := corsMiddleware(mux)
+	handler := corsMiddleware(srv.noteUse(mux))
 	srv.web.setHandler(handler)
 
 	startHTTP := func(addr string, label string) *http.Server {

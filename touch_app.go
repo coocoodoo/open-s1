@@ -70,6 +70,9 @@ type TouchApp struct {
 	flowTemp   float64 // 0: the usual one
 	fineTest   bool
 	wizard     wifiWizard
+	newsPage   int // of the list of changes
+	newsKey    string
+	newsLines  []string
 
 	cacheMu      sync.RWMutex // guards everything below; goroutines write to it
 	toastMsg     string
@@ -732,7 +735,7 @@ func (a *TouchApp) render() {
 		"control/nozzle": a.pageNozzle, "control/bed": a.pageBed, "control/preheat": a.pagePreheat, "control/height": a.pageHeight,
 		"filament": a.pageFilament, "filament/dryer": a.pageDryer, "filament/options": a.pageFilamentOptions,
 		"settings": a.pageSettings, "settings/calibration": a.pageCalibration, "settings/flowcal": a.pageFlowCal, "settings/flowtest": a.pageFlowTest, "settings/layertest": a.pageLayerTest, "settings/ghosttest": a.pageGhostTest, "settings/filaments": a.pageFilaments, "settings/level": a.pageLevel,
-		"settings/print": a.pagePrintOptions, "settings/network": a.pageNetwork, "settings/wifi": a.pageWifi, "settings/wifikey": a.pageWifiKey, "settings/wifigo": a.pageWifiGo, "settings/device": a.pageDevice,
+		"settings/print": a.pagePrintOptions, "settings/network": a.pageNetwork, "settings/wifi": a.pageWifi, "settings/wifikey": a.pageWifiKey, "settings/wifigo": a.pageWifiGo, "settings/device": a.pageDevice, "settings/update": a.pageUpdate,
 		"health": a.pageHealth,
 	}
 	key := a.tab
@@ -787,7 +790,11 @@ func (a *TouchApp) renderNotice(th Theme, n Notice) {
 	if n.Page != "" {
 		half := (mw - 56 - 12) / 2
 		a.btn(Rect{ok.X, ok.Y, half, ok.H}, "n_ok", "", "Later", btnPlain, func() { a.srv.notices.confirm(n.ID) })
-		a.btn(Rect{ok.X + half + 12, ok.Y, half, ok.H}, "n_go", "", "Choose now", btnPrimary, func() {
+		label := "Choose now"
+		if n.Page == "update" {
+			label = "Show it"
+		}
+		a.btn(Rect{ok.X + half + 12, ok.Y, half, ok.H}, "n_go", "", label, btnPrimary, func() {
 			a.srv.notices.confirm(n.ID)
 			a.open("settings", n.Page)
 		})

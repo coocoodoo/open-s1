@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.4.0 (2026-12-30)
+
+- **Updates from GitHub.** Under Settings, Firmware, Updates on the touchscreen, or under System on the web page, Open
+  S1 can look for a new version every day, show what it brings and install it. There are three choices. "Off" is how
+  it comes: nothing is asked for. "Tell me" looks once a day and shows a message. "Install" also installs the version
+  when nothing is printing, the heaters are off, every message has been read and nobody has used the printer for 30
+  minutes.
+- **Every update is signed.** A printer takes nothing from the release page that was not signed with the key of this
+  project, so somebody who gets into the GitHub account cannot put a program on your printer. Nothing about the
+  printer is sent.
+- **The way back.** If a new version does not run well, the previous one comes back by itself, now together with its
+  start scripts, and the bad version is not installed by itself again. "Go back" does the same by hand, on the
+  touchscreen too, and says which version it leads to.
+
 ## 1.3.0 (2026-12-30)
 
 - **A Wi-Fi wizard on the touchscreen.** Settings, Network, "Choose a network" lists the networks nearby with their

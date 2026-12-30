@@ -434,6 +434,9 @@ func (s *OpenS1Server) registerObjectsAndMeshRoutes(mux *http.ServeMux) {
 			if v, ok := patch["finish_tune"].(bool); ok {
 				cfg.FinishTune = v
 			}
+			if v, ok := patch["update_mode"].(string); ok {
+				cfg.UpdateMode = updateMode(v)
+			}
 			if v, ok := patch["finish_tune_name"].(string); ok {
 				if _, known := tuneByKey(v); known {
 					cfg.FinishTuneName = v

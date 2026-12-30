@@ -35,6 +35,7 @@ type OTAManager struct {
 	lastUpdate  string
 	lastStatus  string
 	lastSHA256  string
+	canGoBack   bool // the program that is kept is another one than the running one
 	restartFunc func()
 	// working: an update or a way back is being installed. They share the files they prepare
 	// in, so two at once could leave a previous program with a hole in it, which nobody notices
@@ -63,6 +64,11 @@ func NewOTAManager(baseDir string) *OTAManager {
 		lastStatus:  "ready",
 	}
 	om.lastSHA256 = fileSHA256(binPath)
+	if now, err := os.Stat(binPath); err == nil {
+		if prev, err := os.Stat(om.prevBinPath); err == nil {
+			om.canGoBack = prev.Size() != now.Size() || fileSHA256(om.prevBinPath) != om.lastSHA256
+		}
+	}
 	om.restartFunc = func() {
 		if runtime.GOOS != "linux" {
 			om.end() // nothing restarts here
@@ -183,6 +189,7 @@ func (om *OTAManager) applyBinary(data []byte, expectedSHA string, skipELFCheck 
 	if err := om.stageBinary(data); err != nil {
 		return "", err
 	}
+	_ = os.RemoveAll(om.keptScripts()) // the scripts stay as they are, so a way back changes none
 	if err := om.commitBinary(gotSHA); err != nil {
 		return "", err
 	}
@@ -215,8 +222,100 @@ func (om *OTAManager) stageBinary(data []byte) error {
 			_ = os.Remove(newPath)
 			return fmt.Errorf("cannot keep the previous program for the way back: %w", err)
 		}
+		_ = writeFileAtomic(om.prevBinPath+".version", []byte(OpenS1Version+"\n"))
+		om.mu.Lock()
+		om.canGoBack = true
+		om.mu.Unlock()
 	}
 	return nil
+}
+
+// previous is the version the printer can go back to. ok is false when there is none; the name is
+// empty when it was installed before 1.4.0, which did not write it down.
+func (om *OTAManager) previous() (version string, ok bool) {
+	om.mu.RLock()
+	ok = om.canGoBack
+	om.mu.RUnlock()
+	if !ok || !fileExists(om.prevBinPath) {
+		return "", false
+	}
+	b, _ := os.ReadFile(om.prevBinPath + ".version")
+	return strings.TrimSpace(string(b)), true
+}
+
+// scriptPlaces says where the scripts of a bundle live.
+func (om *OTAManager) scriptPlaces() map[string][]string {
+	places := map[string][]string{
+		"start_opens1.sh":  {"/userdata/app/gk/start.sh"},
+		"watchdog.sh":      {filepath.Join(om.baseDir, "watchdog.sh")},
+		"restore_stock.sh": {filepath.Join(om.baseDir, "restore_stock.sh")},
+		"hosts.sinkhole":   {filepath.Join(om.baseDir, "hosts.sinkhole")},
+		"version":          {filepath.Join(om.baseDir, "version")},
+	}
+	if runtime.GOOS != "linux" { // tests keep everything in one folder
+		places["start_opens1.sh"] = []string{filepath.Join(om.baseDir, "start_opens1.sh")}
+	} else {
+		places["watchdog.sh"] = append(places["watchdog.sh"], "/userdata/app/gk/appCheck.sh") // a copy the printer starts
+	}
+	return places
+}
+
+func scriptMode(name string) os.FileMode {
+	if strings.HasSuffix(name, ".sh") {
+		return 0755
+	}
+	return 0644
+}
+
+// keptScripts holds the scripts that belong to the previous program.
+func (om *OTAManager) keptScripts() string { return filepath.Join(om.baseDir, "prev") }
+
+func (om *OTAManager) keepScripts() error {
+	if err := os.MkdirAll(om.keptScripts(), 0755); err != nil {
+		return err
+	}
+	for name, places := range om.scriptPlaces() {
+		kept := filepath.Join(om.keptScripts(), name)
+		b, err := os.ReadFile(places[0])
+		if err != nil {
+			_ = os.Remove(kept)
+			continue
+		}
+		if err := writeFileAtomic(kept, b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// restoreScripts puts the scripts of the previous program back. One that is damaged is left out:
+// the printer starts through them.
+func (om *OTAManager) restoreScripts() {
+	for name, places := range om.scriptPlaces() {
+		b, err := os.ReadFile(filepath.Join(om.keptScripts(), name))
+		if err != nil || checkBundleFile(name, b) != nil {
+			continue
+		}
+		for _, dest := range places {
+			if cur, err := os.ReadFile(dest); err == nil && bytes.Equal(cur, b) {
+				continue
+			}
+			tmp := dest + ".tmp"
+			if err := writeSynced(tmp, b, scriptMode(name)); err == nil {
+				err = os.Rename(tmp, dest)
+				if err == nil {
+					log.Printf("[ota] %s is the previous one again", name)
+				}
+			}
+		}
+	}
+}
+
+// cleanLeftovers takes away what an update that was cut short left behind.
+func (om *OTAManager) cleanLeftovers() {
+	for _, f := range []string{om.binPath + ".new", om.binPath + ".rollback", om.prevBinPath + ".tmp"} {
+		_ = os.Remove(f)
+	}
 }
 
 // commitBinary makes the staged program the one that starts next.
@@ -278,18 +377,7 @@ func (om *OTAManager) applyBundle(data []byte, expectedSHA string, skipELFCheck 
 	defer gzr.Close()
 
 	tr := tar.NewReader(gzr)
-	allowedFiles := map[string]struct {
-		dest  string
-		mode  os.FileMode
-		isBin bool
-	}{
-		"opens1-daemon":    {dest: om.binPath, mode: 0755, isBin: true},
-		"start_opens1.sh":  {dest: "/userdata/app/gk/start.sh", mode: 0755},
-		"watchdog.sh":      {dest: filepath.Join(om.baseDir, "watchdog.sh"), mode: 0755},
-		"restore_stock.sh": {dest: filepath.Join(om.baseDir, "restore_stock.sh"), mode: 0755},
-		"hosts.sinkhole":   {dest: filepath.Join(om.baseDir, "hosts.sinkhole"), mode: 0644},
-		"version":          {dest: filepath.Join(om.baseDir, "version"), mode: 0644},
-	}
+	places := om.scriptPlaces()
 
 	// Read all entries into memory first so a corrupt tar never leaves partial state
 	staged := make(map[string][]byte)
@@ -305,14 +393,15 @@ func (om *OTAManager) applyBundle(data []byte, expectedSHA string, skipELFCheck 
 			continue
 		}
 		base := filepath.Base(hdr.Name)
-		if _, ok := allowedFiles[base]; !ok {
+		isBin := base == "opens1-daemon"
+		if _, ok := places[base]; !ok && !isBin {
 			continue
 		}
 		content, err := io.ReadAll(io.LimitReader(tr, 64*1024*1024))
 		if err != nil {
 			return nil, "", fmt.Errorf("read %s failed: %w", base, err)
 		}
-		if allowedFiles[base].isBin {
+		if isBin {
 			if !skipELFCheck {
 				if err := isValidARMELF(content); err != nil {
 					return nil, "", fmt.Errorf("opens1-daemon validation failed: %w", err)
@@ -350,28 +439,16 @@ func (om *OTAManager) applyBundle(data []byte, expectedSHA string, skipELFCheck 
 	sort.Strings(names)
 	updated := []string{}
 	for _, name := range names {
-		spec, content := allowedFiles[name], staged[name]
+		content := staged[name]
 		updated = append(updated, name)
-		if spec.isBin {
-			continue
-		}
-		dests := []string{spec.dest}
-		// Keep appCheck.sh synced if watchdog.sh updated
-		if name == "watchdog.sh" && runtime.GOOS == "linux" {
-			dests = append(dests, "/userdata/app/gk/appCheck.sh")
-		}
-		for _, dest := range dests {
-			// When running tests outside Linux, keep scripts inside baseDir
-			if runtime.GOOS != "linux" && strings.HasPrefix(dest, "/userdata/") {
-				dest = filepath.Join(om.baseDir, name)
-			}
+		for _, dest := range places[name] { // none for the program itself
 			// A script that is already there as it should be is left alone.
 			if cur, err := os.ReadFile(dest); err == nil && bytes.Equal(cur, content) {
 				continue
 			}
 			_ = os.MkdirAll(filepath.Dir(dest), 0755)
 			tmp := dest + ".tmp"
-			if err := writeSynced(tmp, content, spec.mode); err != nil {
+			if err := writeSynced(tmp, content, scriptMode(name)); err != nil {
 				undo()
 				return nil, "", fmt.Errorf("write %s failed: %w", dest, err)
 			}
@@ -387,6 +464,10 @@ func (om *OTAManager) applyBundle(data []byte, expectedSHA string, skipELFCheck 
 		}
 		binSum := sha256.Sum256(bin)
 		binSHA = hex.EncodeToString(binSum[:])
+	}
+	if err := om.keepScripts(); err != nil {
+		undo()
+		return nil, "", fmt.Errorf("cannot keep the previous scripts for the way back: %w", err)
 	}
 	for i, sw := range swaps {
 		if err := os.Rename(sw.tmp, sw.dest); err != nil {
@@ -424,8 +505,10 @@ func (om *OTAManager) RollbackBinary() error {
 		_ = os.Remove(tmp)
 		return err
 	}
+	om.restoreScripts()
 	_ = os.Remove(filepath.Join(om.baseDir, ".ota_pending"))
 	om.mu.Lock()
+	om.canGoBack = false // the one that is kept is the one that runs now
 	om.lastStatus = "rolled_back"
 	om.lastUpdate = time.Now().Format(time.RFC3339)
 	om.mu.Unlock()
@@ -636,13 +719,15 @@ func readUploadPayload(r *http.Request) ([]byte, string, error) {
 
 func (s *OpenS1Server) registerOTARoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/opens1/ota/status", func(w http.ResponseWriter, r *http.Request) {
+		prevVersion, _ := s.ota.previous()
 		s.ota.mu.RLock()
 		res := map[string]any{
 			"version":          OpenS1Version,
 			"build_id":         BuildID,
 			"wifi_ota_enabled": true,
 			"binary_sha256":    s.ota.lastSHA256,
-			"has_prev_binary":  fileExists(s.ota.prevBinPath),
+			"has_prev_binary":  s.ota.canGoBack,
+			"prev_version":     prevVersion,
 			"ota_pending":      fileExists(filepath.Join(s.ota.baseDir, ".ota_pending")),
 			"last_update":      s.ota.lastUpdate,
 			"last_status":      s.ota.lastStatus,
@@ -743,20 +828,18 @@ func (s *OpenS1Server) registerOTARoutes(mux *http.ServeMux) {
 			s.writeError(w, http.StatusUnauthorized, "invalid X-OpenS1-Token")
 			return
 		}
-		if !s.ota.begin() {
-			s.writeError(w, http.StatusConflict, errUpdateRunning.Error())
-			return
-		}
-		if err := s.ota.RollbackBinary(); err != nil {
-			s.ota.end()
-			s.writeError(w, http.StatusBadRequest, err.Error())
+		if err := s.goBack(); err != nil {
+			code := http.StatusBadRequest
+			if errors.Is(err, errUpdateRunning) {
+				code = http.StatusConflict
+			}
+			s.writeError(w, code, err.Error())
 			return
 		}
 		s.writeJSON(w, http.StatusOK, map[string]any{
 			"ok":      true,
 			"message": "Rolled back to previous OpenS1 binary. Restarting daemon...",
 		})
-		s.ota.restartFunc()
 	})
 
 	// Live remote diagnostic logs over local Wi-Fi (super handy for iterative feature dev!)

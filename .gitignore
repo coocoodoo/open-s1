@@ -8,6 +8,7 @@ __pycache__/
 
 # never publish: the manufacturer's update password, keys, and files from a real printer
 swu_password.txt
+*.key
 ota.token
 wpa_supplicant.conf
 opens1_wifi.conf

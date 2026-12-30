@@ -6,6 +6,7 @@ Builds everything for a release into dist/:
     OpenS1_v<version>_KS1.swu            installer for a USB stick
     Restore_Stock_KS1.swu                goes back to the stock firmware
     opens1_wifi_ota_v<version>.tar.gz    update for a printer that already runs OpenS1
+    update.json                          tells printers about it; signed, see tools/signupdate
 
 The printer only accepts update files packed with the manufacturer's password. It is not part of
 this repository: put it in swu_password.txt next to this script or in the environment variable
@@ -100,6 +101,20 @@ def build_swu(swu_out_path: str, setup_entries: list[tuple[str, bytes, int]]):
     print(f"Built {swu_out_path} ({os.path.getsize(swu_out_path):,} bytes)")
 
 
+def sign_update(ver: str):
+    """update.json tells printers that look on GitHub about this version. Without the key there is
+    none, and printers do not see the release; everything else works."""
+    out = os.path.join(OUT_DIR, "update.json")
+    if os.path.exists(out):
+        os.remove(out)  # one of an older version would offer that one
+    key = os.environ.get("OPENS1_UPDATE_KEY") or os.path.join(OPENS1_DIR, "..", "keys", "open-s1-update.key")
+    if not os.path.exists(key):
+        print("No update key (see tools/signupdate): update.json was not made. Printers will not see this release.")
+        return
+    subprocess.run(["go", "run", "./tools/signupdate", "-key", os.path.abspath(key), "-version", ver,
+                    "-bundle", os.path.join(OUT_DIR, f"opens1_wifi_ota_v{ver}.tar.gz"), "-out", OUT_DIR], cwd=OPENS1_DIR, check=True)
+
+
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
     ver = version()
@@ -107,6 +122,7 @@ def main():
     bundle, _ = deploy_wifi.make_ota_bundle(arm_bin, include_scripts=True)
     with open(os.path.join(OUT_DIR, f"opens1_wifi_ota_v{ver}.tar.gz"), "wb") as f:
         f.write(bundle)
+    sign_update(ver)
     with zipfile.ZipFile(os.path.join(OUT_DIR, f"OrcaSlicer_presets_v{ver}.zip"), "w", zipfile.ZIP_DEFLATED) as z:
         for folder, _, names in os.walk(os.path.join(OPENS1_DIR, "profiles")):
             for name in sorted(names):

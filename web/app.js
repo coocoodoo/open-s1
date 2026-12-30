@@ -52,7 +52,7 @@ function switchTab(name, title) {
   if (name === 'health') loadHMS();
   if (name === 'files') loadFiles();
   if (name === 'console') loadConsole();
-  if (name === 'system') { loadStorage(); loadPrivacy(); loadOTA(); loadConfig(true); loadScreen(); loadEngine(); }
+  if (name === 'system') { loadStorage(); loadPrivacy(); loadUpdate(); loadOTA(); loadConfig(true); loadScreen(); loadEngine(); }
   window.scrollTo(0, 0);
 }
 
@@ -722,6 +722,63 @@ function confirmRestoreStock() {
   }
 }
 
+// Updates from the release page on GitHub
+let updTimer = 0;
+async function loadUpdate() {
+  const el = id => document.getElementById(id);
+  let u;
+  try { u = await apiGet('/opens1/update'); } catch { el('updState').textContent = 'Not available'; return; }
+  if (document.activeElement !== el('updMode')) el('updMode').value = u.mode;
+  const at = u.checked ? new Date(u.checked * 1000).toLocaleString() : '';
+  let text = 'Version ' + u.version + ' is running. ';
+  if (u.doing) text += u.doing + (u.percent ? ', ' + u.percent + '%' : '') + '…';
+  else if (u.new) text += 'Version ' + u.new + ' of ' + u.new_date + ' is available.' + (u.skipped ? ' It is not installed by itself: ' + u.skipped + '.' : '');
+  else if (at) text += 'It is the newest one. Last look: ' + at + '.';
+  else text += 'Nobody has looked for a newer one yet.';
+  el('updState').textContent = text;
+  el('updFailed').hidden = !u.failed || !!u.doing;
+  el('updFailed').textContent = u.failed || '';
+  el('updTag').hidden = !u.new;
+  el('updTag').textContent = u.new ? u.new + ' available' : '';
+  // The changes come from outside: they go in as text.
+  const news = el('updNews');
+  news.textContent = '';
+  for (const c of u.changes || []) {
+    const h = document.createElement('strong');
+    h.textContent = (u.new ? 'New in ' : 'What came with ') + c.version + ', ' + c.date;
+    const p = document.createElement('div');
+    p.className = 'muted';
+    p.style.cssText = 'white-space:pre-line;margin:4px 0 12px';
+    p.textContent = c.text;
+    news.append(h, p);
+  }
+  el('updGo').hidden = !u.new || !!u.doing;
+  el('updGo').textContent = 'Install ' + (u.new || '');
+  el('updCheck').disabled = !!u.doing;
+  el('updBack').hidden = !u.can_go_back || !!u.doing;
+  el('updBack').textContent = 'Go back to ' + (u.previous || 'the version before');
+  clearTimeout(updTimer);
+  if (u.doing) updTimer = setTimeout(loadUpdate, 1000);
+}
+
+async function saveUpdateMode() {
+  const r = await apiPost('/opens1/settings', { update_mode: document.getElementById('updMode').value });
+  toast(r.error ? r.error.message : 'Saved');
+}
+
+async function checkUpdate() {
+  const r = await apiPost('/opens1/update', { action: 'check' });
+  if (r.error) toast(r.error.message);
+  setTimeout(loadUpdate, 300);
+}
+
+async function installUpdate() {
+  if (!confirm('Install the new version now? Open S1 restarts, which takes a few seconds. If the new version does not run well, this one comes back by itself.')) return;
+  const r = await apiPost('/opens1/update', { action: 'install' });
+  toast(r.error ? r.error.message : 'Downloading the update');
+  setTimeout(loadUpdate, 300);
+}
+
 // Local Wi-Fi OTA
 let otaUploadKind = 'bundle';
 
@@ -774,8 +831,8 @@ async function rollbackOTA() {
   if (!confirm('Go back to the previous version of Open S1?')) return;
   const r = await apiPostGuarded('/opens1/ota/rollback');
   if (r.cancelled) return;
-  toast(r.error ? r.error.message : 'Rolling back & restarting...');
-  setTimeout(() => { loadOTA(); pollState(); }, 4500);
+  toast(r.error ? r.error.message : 'Going back. Open S1 restarts.');
+  setTimeout(() => { loadUpdate(); loadOTA(); pollState(); }, 6000);
 }
 
 // Motion engine: the one the printer came with, or the open one built from the published source.

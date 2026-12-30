@@ -68,6 +68,7 @@ func unsafeCommand(script string, paused bool) string {
 // RunUserGcode runs commands typed or tapped by a person. During a job it refuses the ones
 // that would ruin it; the emergency stop, pause, cancel and live tuning always work.
 func (s *OpenS1Server) RunUserGcode(script string) error {
+	s.updates.used()
 	s.klipper.RefreshPrintState()
 	if st := s.activePrintState(); st != "" {
 		paused := st == "paused"

@@ -144,6 +144,7 @@ func (a *TouchApp) flush(out screenOut) {
 }
 
 func (a *TouchApp) touch(ev TouchEvent) (acted bool) {
+	a.srv.updates.used()
 	a.health.begin(fmt.Sprintf("a touch at %d,%d on %s", ev.X, ev.Y, a.pageKey()))
 	acted = a.handleTouch(ev)
 	a.health.end(false)

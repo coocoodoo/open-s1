@@ -544,6 +544,23 @@
         <div class="grid-2">
           <div class="card">
             <div class="card-head">
+              <h2>Updates from GitHub <span class="mini-tag" id="updTag" hidden></span></h2>
+              <select id="updMode" onchange="saveUpdateMode()" title="The only connection Open S1 makes to the internet. Nothing about the printer is sent.">
+                <option value="off">Do not look</option><option value="tell">Look every day and tell me</option><option value="auto">Install when the printer is unused</option>
+              </select>
+            </div>
+            <div class="card-sep"></div>
+            <div id="updState">Loading…</div>
+            <div id="updFailed" class="warn" style="margin-top:6px" hidden></div>
+            <div id="updNews" style="margin-top:10px;max-height:260px;overflow:auto"></div>
+            <div class="btn-row" style="margin-top:12px">
+              <button class="btn btn-primary" id="updGo" onclick="installUpdate()" hidden>Install</button>
+              <button class="btn btn-plain" id="updCheck" onclick="checkUpdate()">Check now</button>
+              <button class="btn btn-plain" id="updBack" onclick="rollbackOTA()" hidden>Go back</button>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head">
               <h2>Local Wi-Fi OTA Updates <span class="mini-tag">Auto-Rollback</span></h2>
               <button class="btn btn-sm btn-plain" onclick="loadOTA()">Refresh</button>
             </div>

@@ -500,6 +500,7 @@ func (s *OpenS1Server) printEnded(state, file, message string, seconds int) {
 
 // noteUpdate tells that another version is running than last time.
 func (s *OpenS1Server) noteUpdate(dir string) {
+	told := s.updates != nil && s.updates.settle()
 	path := filepath.Join(dir, "last_build")
 	before, _ := os.ReadFile(path)
 	if strings.TrimSpace(string(before)) == BuildID {
@@ -507,6 +508,9 @@ func (s *OpenS1Server) noteUpdate(dir string) {
 	}
 	if err := writeFileAtomic(path, []byte(BuildID+"\n")); err != nil {
 		return // or the message would come back at every start
+	}
+	if told {
+		return
 	}
 	s.notices.add(Notice{Title: "Open S1 is updated", Text: "Version " + OpenS1Version + " is running now.", OK: true})
 }
