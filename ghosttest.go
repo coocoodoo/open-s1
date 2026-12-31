@@ -41,7 +41,7 @@ const (
 func ghostSpeed(kind string, w, h float64) float64 {
 	melt := 15.0 // mm³/s
 	switch k := strings.ToUpper(kind); {
-	case strings.Contains(k, "PETG"), strings.Contains(k, "PA"), strings.Contains(k, "PC"):
+	case strings.Contains(k, "PETG"), madeOf(k, "PA"), madeOf(k, "PC"):
 		melt = 10
 	}
 	return math.Min(120, math.Floor(melt/(w*h)))
@@ -54,9 +54,9 @@ func GhostTestGcode(t GhostTest, bed float64) string {
 	each := int(math.Round(ghostSection / h))
 	fan := 255
 	switch k := strings.ToUpper(t.Type); {
-	case strings.Contains(k, "ABS"), strings.Contains(k, "ASA"), strings.Contains(k, "PC"):
+	case strings.Contains(k, "ABS"), strings.Contains(k, "ASA"), madeOf(k, "PC"):
 		fan = 0
-	case strings.Contains(k, "PETG"), strings.Contains(k, "PA"):
+	case strings.Contains(k, "PETG"), madeOf(k, "PA"):
 		fan = 100
 	}
 	g.line("; opens1 ghosting test: %s, %.2g mm nozzle", nonEmpty(t.Type, "filament"), t.Nozzle)

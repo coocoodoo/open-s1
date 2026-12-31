@@ -16,8 +16,12 @@ import (
 //
 // A stepper motor hums at the rate of its steps, so a move at the right speed
 // is a note: speed (mm/s) = pitch (Hz) x the distance of one full step. The
-// head plays by going left and right where it parked at the end of the print,
-// lifted a little more, never down.
+// head plays by going left and right at the very front, above the print, and
+// then goes back to where it parked. It never goes down.
+//
+// It does not play where it parks: that is the waste chute at the back, and
+// the brush and the lever that clears the filament away stand right beside it
+// (seen by the user: the head ran into the lever on every note).
 //
 // The melodies are old enough to belong to everyone; the note lists are ours.
 
@@ -134,6 +138,8 @@ const (
 	tuneClearMin = 5.0   // mm: with less room than this above the print there is no tune
 	tuneXMin     = 40.0  // the strip the head plays in
 	tuneXMax     = 225.0 //
+	tuneFront    = 5.0   // mm: Y where it plays. The cutter's stop is at the front too, but from X 259 on
+	tuneOutOfWay = 240.0 // mm: Y in front of the chute, the brush and the lever
 	tuneAccel    = 20000 // mm/s2: a note has to be at its speed at once
 	tuneMinSpeed = 4.0   // mm/s
 	tuneMaxSpeed = 300.0 // mm/s
@@ -179,9 +185,10 @@ func tuneMoves(notes []tuneNote, x, mmPerCycle float64) []string {
 var errTuneNoRoom = errors.New("there is not enough room above the print for a tune")
 
 // tuneScript is the whole tune as one script for the engine, from where the
-// head stands. It ends with the settings it found. top is the highest point
-// the nozzle reached in the print that may still stand on the bed: the head
-// plays tuneClear above it, and not at all when the printer is too low for
+// head stands. It ends where it began, except for the height, and with the
+// settings it found. top is the highest point the nozzle reached in the print
+// that may still stand on the bed: the head crosses the plate and plays
+// tuneClear above it, and not at all when the printer is too low for
 // tuneClearMin. It never goes down.
 func tuneScript(t finishTune, st map[string]any, mmPerCycle, top float64) (string, error) {
 	th, _ := st["toolhead"].(map[string]any)
@@ -195,7 +202,8 @@ func tuneScript(t finishTune, st map[string]any, mmPerCycle, top float64) (strin
 	if err != nil {
 		return "", err
 	}
-	x, z := clampF(toFloat(pos[0]), tuneXMin, tuneXMax), toFloat(pos[2])
+	fromX, fromY, z := toFloat(pos[0]), toFloat(pos[1]), toFloat(pos[2])
+	x := clampF(fromX, tuneXMin, tuneXMax)
 	accel := toFloat(th["max_accel"])
 	if accel <= 0 {
 		accel = 5000
@@ -208,9 +216,21 @@ func tuneScript(t finishTune, st map[string]any, mmPerCycle, top float64) (strin
 	if play > z+0.05 {
 		lines = append(lines, fmt.Sprintf("G1 Z%.2f F900", play))
 	}
-	lines = append(lines, fmt.Sprintf("G1 X%.2f F6000", x), "M400", fmt.Sprintf("M204 S%d", tuneAccel))
+	// Up is done before anything goes sideways. Out of the chute and back into it the way is
+	// straight along Y, as in the printer's own macros: sideways there are the brush and the lever.
+	lines = append(lines, "M400")
+	behind := fromY > tuneOutOfWay
+	if behind {
+		lines = append(lines, fmt.Sprintf("G1 Y%.2f F6000", tuneOutOfWay))
+	}
+	lines = append(lines, fmt.Sprintf("G1 X%.2f Y%.2f F9000", x, tuneFront), "M400", fmt.Sprintf("M204 S%d", tuneAccel))
 	lines = append(lines, tuneMoves(notes, x, mmPerCycle)...)
-	lines = append(lines, "M400", fmt.Sprintf("M204 S%.0f", accel), "RESTORE_GCODE_STATE NAME=opens1_tune")
+	lines = append(lines, "M400", fmt.Sprintf("M204 S%.0f", accel))
+	if behind {
+		lines = append(lines, fmt.Sprintf("G1 X%.2f Y%.2f F9000", fromX, tuneOutOfWay))
+	}
+	lines = append(lines, fmt.Sprintf("G1 X%.2f Y%.2f F6000", fromX, fromY), "M400")
+	lines = append(lines, fmt.Sprintf("M204 S%.0f", accel), "RESTORE_GCODE_STATE NAME=opens1_tune")
 	return strings.Join(lines, "\n"), nil
 }
 
@@ -250,10 +270,10 @@ func (s *OpenS1Server) playTune(key string, mmPerCycle float64) error {
 	w.mu.Lock()
 	top := w.top // of the last print, which may still stand on the bed
 	w.mu.Unlock()
-	if top == 0 { // nothing known: play a little above where the head stands, at 20 mm at least
+	if top == 0 { // nothing known: something tall may stand on the plate that has to be crossed
 		th, _ := st["toolhead"].(map[string]any)
-		if pos, _ := th["position"].([]any); len(pos) >= 3 {
-			top = math.Max(toFloat(pos[2]), 20) - tuneClear
+		if limit, _ := th["axis_maximum"].([]any); len(limit) >= 3 {
+			top = toFloat(limit[2]) - 5 - tuneClear // as high as it goes
 		}
 	}
 	script, err := tuneScript(t, st, mmPerCycle, top)

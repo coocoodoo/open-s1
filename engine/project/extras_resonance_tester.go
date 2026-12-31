@@ -42,11 +42,11 @@ func NewTestAxis(axis string, vib_dir []float64) *TestAxis {
 			sum += val * val
 		}
 		s := math.Sqrt(sum)
-		vib_dir := []float64{}
+		unit := make([]float64, len(vib_dir))
 		for idx, val := range vib_dir {
-			vib_dir[idx] = val / s
+			unit[idx] = val / s
 		}
-		self.vib_dir = vib_dir
+		self.vib_dir = unit
 	}
 	return self
 }
@@ -157,6 +157,7 @@ func (self *VibrationPulseTest) Run_test(axis TestAxis, gcmd *GCodeCommand) {
 		"SET_VELOCITY_LIMIT ACCEL=%.3f ACCEL_TO_DECEL=%.3f",
 		max_accel, max_accel))
 
+	started := time.Now().UnixNano()
 	input_shaper := self.printer.Lookup_object("input_shaper", value.None)
 	if value.IsNotNone(input_shaper) && value.Not(gcmd.Get_int("INPUT_SHAPING", 0, nil, nil)) {
 		input_shaper.(*InputShaper).Disable_shaping()
@@ -164,9 +165,25 @@ func (self *VibrationPulseTest) Run_test(axis TestAxis, gcmd *GCodeCommand) {
 	} else {
 		input_shaper = nil
 	}
+	// Whatever ends the test, also a stop: the printer's own limits and its
+	// vibration correction come back.
+	defer func() {
+		self.gcode.Run_script_from_command(fmt.Sprintf(
+			"SET_VELOCITY_LIMIT ACCEL=%.3f ACCEL_TO_DECEL=%.3f",
+			old_max_accel, old_max_accel_to_decel))
+		if input_shaper != nil {
+			input_shaper.(*InputShaper).Enable_shaping()
+			gcmd.Respond_info("Re-enabled [input_shaper]", true)
+		}
+	}()
 
 	gcmd.Respond_info(fmt.Sprintf("Testing frequency %.0f Hz", freq), true)
 	for freq <= self.freq_end+0.000001 {
+		// The moves wait in line for a second or two, so a stop that is
+		// asked for ends the shaking that much later.
+		if s1_abort_requested(s1_abort_since(started)) {
+			panic(errors.New("The measurement was stopped"))
+		}
 		t_seg := .25 / freq
 		accel := self.accel_per_hz * freq
 		max_v := accel * t_seg
@@ -183,16 +200,6 @@ func (self *VibrationPulseTest) Run_test(axis TestAxis, gcmd *GCodeCommand) {
 		if math.Floor(freq) > math.Floor(old_freq) {
 			gcmd.Respond_info(fmt.Sprintf("Testing frequency %.0f Hz", freq), true)
 		}
-	}
-
-	// Restore the original acceleration values
-	self.gcode.Run_script_from_command(fmt.Sprintf(
-		"SET_VELOCITY_LIMIT ACCEL=%.3f ACCEL_TO_DECEL=%.3f",
-		old_max_accel, old_max_accel_to_decel))
-	// Restore input shaper if it was disabled for resonance testing
-	if input_shaper != nil {
-		input_shaper.(*InputShaper).Enable_shaping()
-		gcmd.Respond_info("Re-enabled [input_shaper]", true)
 	}
 }
 
@@ -325,7 +332,24 @@ func (self *ResonanceTester) _run_test(gcmd *GCodeCommand, axes []*TestAxis, hel
 			}
 
 			// Generate moves
-			self.test.Run_test(*axis, gcmd)
+			func() {
+				// A test that is stopped or fails must not leave the
+				// sensor sending for ever.
+				done := false
+				defer func() {
+					for i := range raw_values {
+						if done {
+							break
+						}
+						func() {
+							defer func() { recover() }() // the first fault is the one that counts
+							raw_values[i].Aclient.Finish_measurements()
+						}()
+					}
+				}()
+				self.test.Run_test(*axis, gcmd)
+				done = true
+			}()
 
 			for _, rv := range raw_values {
 				rv.Aclient.Finish_measurements()
@@ -493,6 +517,13 @@ func (self *ResonanceTester) cmd_SHAPER_CALIBRATE(argv interface{}) error {
 		if is_save == 1 {
 			helper.Save_params(configfile, axis_name,
 				best_shaper.name, best_shaper.freq)
+			// The value is put to use at once, as the printer's own program
+			// does; SAVE_CONFIG only keeps it for the next start.
+			if self.printer.Lookup_object("input_shaper", nil) != nil {
+				up := strings.ToUpper(axis_name)
+				self.gcode.Run_script_from_command(fmt.Sprintf("SET_INPUT_SHAPER SHAPER_TYPE_%s=%s SHAPER_FREQ_%s=%.1f",
+					up, best_shaper.name, up, best_shaper.freq))
+			}
 		}
 
 		csv_name := self.save_calibration_data(

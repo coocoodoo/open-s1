@@ -41,6 +41,7 @@ type GcodeAnalysis struct {
 	NozzleDiameter float64        `json:"nozzle_diameter,omitempty"`
 	FilamentTypes  []string       `json:"filament_types,omitempty"`
 	FilamentColors [][3]int       `json:"filament_colors,omitempty"`
+	FilamentNames  []string       `json:"filament_names,omitempty"` // of the slicer's presets: "Generic PLA Silk"
 	Tools          []int          `json:"tools"`
 	NativeStart    bool           `json:"native_start"`
 	StartMacro     string         `json:"start_macro,omitempty"`
@@ -410,6 +411,11 @@ func (a *GcodeAnalysis) readComment(line string) {
 		for _, p := range strings.Split(val, ";") {
 			a.FilamentTypes = append(a.FilamentTypes, strings.Trim(strings.TrimSpace(p), `"`))
 		}
+	case "filament_settings_id":
+		a.FilamentNames = nil
+		for _, p := range strings.Split(val, ";") {
+			a.FilamentNames = append(a.FilamentNames, strings.Trim(strings.TrimSpace(p), `"`))
+		}
 	case "filament_colour":
 		a.FilamentColors = parseHexColors(val)
 	case "filament_flow_ratio":
@@ -615,6 +621,7 @@ type AceSlot struct {
 	Type   string `json:"type"`
 	Color  [3]int `json:"color"`
 	Loaded bool   `json:"loaded"`
+	Tagged bool   `json:"tagged"` // the ACE has read what it is from the spool
 }
 
 func (s AceSlot) label() string {
@@ -685,8 +692,10 @@ func aceSlots(status map[string]any) ([]AceSlot, bool) {
 			s := AceSlot{
 				Index:  hubID*4 + idx,
 				Status: strings.ToLower(toString(m["status"])),
-				Type:   strings.TrimSpace(toString(m["type"])),
+				Tagged: int(toFloat(m["rfid"])) == 2,
 			}
+			k, _ := kindOf(toString(m["type"]))
+			s.Type = k.Name
 			if c, ok := m["color"].([]any); ok && len(c) >= 3 {
 				s.Color = [3]int{int(toFloat(c[0])), int(toFloat(c[1])), int(toFloat(c[2]))}
 			}
@@ -779,11 +788,19 @@ func MapToolsToSlots(a *GcodeAnalysis, slots []AceSlot, chosen map[int]int) (map
 			switch {
 			case want != have:
 				cost += 190 // material not set on this slot
-			case t < len(a.FilamentTypes) && filler(a.FilamentTypes[t]) != filler(s.Type):
+			case a.filler(t) != filler(s.Type):
 				cost += 120 // ABS-GF for ABS: only when there is no ABS, whatever the color and what is loaded
+			case a.finish(t) != finish(s.Type):
+				cost += 115 // silk for plain PLA: only when there is no plain one
 			}
 			if t < len(a.FilamentColors) && have != "" {
-				cost += colorDistance(a.FilamentColors[t], s.Color) / 441 * 50
+				far := colorDistance(a.FilamentColors[t], s.Color)
+				cost += far / 441 * 50
+				if far < 6 && want == have && a.filler(t) == filler(s.Type) {
+					// The very colour of this slot: OrcaSlicer took it from the printer, or somebody
+					// chose it. That counts more than saving a change of filament.
+					cost -= 180
+				}
 			}
 			if s.Loaded && len(tools) == 1 {
 				cost -= 60 // avoid a needless filament swap
@@ -806,6 +823,27 @@ func MapToolsToSlots(a *GcodeAnalysis, slots []AceSlot, chosen map[int]int) (map
 		used[best] = true
 	}
 	return out, nil
+}
+
+func (a *GcodeAnalysis) filler(tool int) string {
+	if tool < len(a.FilamentTypes) {
+		return filler(a.FilamentTypes[tool])
+	}
+	return ""
+}
+
+// finish is "SILK" for a file sliced for silk. Its material is plain "PLA", only the name of the
+// preset says so.
+func (a *GcodeAnalysis) finish(tool int) string {
+	if tool < len(a.FilamentNames) {
+		if f := finish(a.FilamentNames[tool]); f != "" {
+			return f
+		}
+	}
+	if tool < len(a.FilamentTypes) {
+		return finish(a.FilamentTypes[tool])
+	}
+	return ""
 }
 
 // SlotMismatchError lets the UI offer a manual slot choice instead of a dead end.

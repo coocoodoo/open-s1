@@ -158,6 +158,9 @@ func (e *fakeEngine) serve(c net.Conn) {
 		var result any = map[string]any{}
 		failure := ""
 		switch req.Method {
+		case "filament_hub/set_filament_info": // the engine keeps it and shows it from then on
+			c, _ := req.Params["color"].(map[string]any)
+			e.changeSlotLocked(int(toFloat(req.Params["index"])), map[string]any{"type": req.Params["type"], "color": []any{c["R"], c["G"], c["B"]}})
 		case "info":
 			if e.hung && e.silent {
 				e.mu.Unlock()
@@ -575,6 +578,10 @@ func (e *fakeEngine) kill() error {
 
 // setSlotLocked changes what a slot of the ACE does; the caller holds the lock.
 func (e *fakeEngine) setSlotLocked(slot int, status string) {
+	e.changeSlotLocked(slot, map[string]any{"status": status})
+}
+
+func (e *fakeEngine) changeSlotLocked(slot int, change map[string]any) {
 	hub := e.status["filament_hub"].(map[string]any)["filament_hubs"].([]any)[0].(map[string]any)
 	var list []any
 	for i, raw := range hub["slots"].([]any) {
@@ -583,7 +590,9 @@ func (e *fakeEngine) setSlotLocked(slot int, status string) {
 			m[k] = v
 		}
 		if i == slot {
-			m["status"] = status
+			for k, v := range change {
+				m[k] = v
+			}
 		}
 		list = append(list, m)
 	}
@@ -892,7 +901,7 @@ func TestNozzleMismatchAndNozzleSetting(t *testing.T) {
 }
 
 func TestEngineCallsUseTheParametersGklibReads(t *testing.T) {
-	srv, eng, ts := newTestServer(t, aceStatus("0-0", [2]string{"ready", "PLA"}))
+	srv, eng, ts := newTestServer(t, aceStatus("0-0", [2]string{"ready", "PLA"}, [2]string{"ready", "ABS"}))
 	post(t, ts.URL+"/opens1/led", `{"on":true}`)
 	if p := eng.lastParams("led/set_led"); p["S"] != 1.0 {
 		t.Errorf("light: engine reads S, got %v", p)

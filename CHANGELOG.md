@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.4.1 (2026-12-30)
+
+- **Say what is in each ACE slot, on the printer.** On the filament page every slot has a pencil: choose the material
+  and one of 24 colours, make it lighter or darker, save. The web page has the same under **Change**, with any colour
+  you like. A spool with a tag can go back to what the tag says.
+- **OrcaSlicer's sync button works.** It takes over the material and colour of all four slots. With a 0.6 mm nozzle it
+  takes the presets that come with Open S1, so silk gets the silk one. For that, set "Printer Agent" to Moonraker in
+  the printer preset and import the filament presets again. The guide says how (docs/INSTALL.md, part 4).
+- **A print finds its slot better.** A file sliced for silk goes to the silk spool, not to a plain one of the same
+  material. A colour that is exactly the one of a slot goes before the spool that is already loaded: before, a pink
+  part was printed in green when the green spool happened to be in the nozzle.
+- **Fixed:** a name like "PLA Sparkle" was taken for nylon, because there is a "PA" in it, and heated to 270 °C for the
+  test prints and for loading.
+- **The motion engine on the touchscreen.** Settings, Print options has a second page: Anycubic's engine and the open
+  one side by side, which of them runs, and a button to change over. It asks first, and it refuses while a print is
+  running. A message says how it went. Until now this was on the web page only.
+- **The open engine has a flow test and a vibration test now.** For the flow it pushes filament slowly and quickly in
+  turns over the waste chute and feels with the force sensor in the head how late the pressure follows: that is the
+  pressure advance, with no table and no factor for a nozzle. For the vibration it shakes the head and listens with
+  the sensor in it, as Anycubic's engine does. Both are new and have only run against a pretend printer on a computer
+  so far. Update the engine's files on the web page to get them.
+- **Open S1 asks the engine that runs which tests it has.** With an older open engine the flow and vibration tests are
+  left out by themselves. Before, they had to be switched off by hand.
+- **Vibration values the open engine measured are kept for both engines.** The open engine works with a copy of the
+  settings, and its values would have been gone after the next switch.
+- **Fixed:** the dryer of the ACE showed a time left that was sixty times too long, and "Drying finished" could be left
+  out.
+- **Fixed:** the tune after a print was played where the head parks at the back, and there the head ran into the lever
+  that clears the filament away. It is played at the very front now, above the print, and the head goes back to its
+  place afterwards. When Open S1 does not know how tall the print on the plate is, it lifts the head all the way
+  before it crosses the plate.
+
 ## 1.4.0 (2026-12-30)
 
 - **Updates from GitHub.** Under Settings, Firmware, Updates on the touchscreen, or under System on the web page, Open
@@ -24,6 +56,8 @@
   does anything else with them. The help on the web page has the automation ready to copy.
 - **A server with a certificate of its own** can be accepted. The printer remembers that one certificate and refuses any
   other.
+- **The privacy check names what you switched on.** The line "Switched on by you" on the web page lists the daily look
+  for updates and the messages to your own server, or says "Nothing".
 
 ## 1.3.0 (2026-12-30)
 

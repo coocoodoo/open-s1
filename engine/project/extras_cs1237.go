@@ -8,6 +8,7 @@ import (
 	"k3c/common/utils/maths"
 	"k3c/common/utils/object"
 	"k3c/project/chelper"
+	"sync"
 )
 
 type cs1237 struct {
@@ -41,6 +42,36 @@ type cs1237 struct {
 	drip_timer   *ReactorTimer
 	drip_polls   int
 	drip_old_pos int
+	// every reading of the flow test, with the moment it came in
+	stream_lock sync.Mutex
+	streaming   bool
+	stream      []cs1237_reading
+}
+
+type cs1237_reading struct {
+	came float64 // the host's clock
+	raw  int64   // a single reading, not an average
+}
+
+// stream_begin has the chip send a reading every so many seconds.  It says
+// how far apart they are on the clock the moves are planned with.
+func (c *cs1237) stream_begin(period float64) float64 {
+	c.stream_lock.Lock()
+	c.stream, c.streaming = make([]cs1237_reading, 0, 6000), true
+	c.stream_lock.Unlock()
+	ticks := c.mcu.Seconds_to_clock(period)
+	c.cs_report_cmd.Send([]int64{int64(c.oid), 1, ticks, 0, 0}, 0, 0)
+	now := c.mcu.Print_time_to_clock(c.mcu.Estimated_print_time(c.printer.Get_reactor().Monotonic()))
+	return (c.mcu.Clock_to_print_time(now+10000*ticks) - c.mcu.Clock_to_print_time(now)) / 10000
+}
+
+func (c *cs1237) stream_end() []cs1237_reading {
+	c.cs1237_check_stop(0)
+	c.stream_lock.Lock()
+	defer c.stream_lock.Unlock()
+	out := c.stream
+	c.stream, c.streaming = nil, false
+	return out
 }
 
 func NewCs1237(config *ConfigWrapper) *cs1237 {
@@ -109,6 +140,13 @@ func (c *cs1237) cs1237_query_handle(params map[string]interface{}) error {
 	c.adc_value = maths.Int64_conversion(params["adc"].(int64))
 	c.raw_value = maths.Int64_conversion(params["raw"].(int64))
 	c.sensor_state = params["state"].(int64)
+	c.stream_lock.Lock()
+	if c.streaming {
+		c.stream = append(c.stream, cs1237_reading{chelper.CdoubleTofloat64(params["#receive_time"]), c.raw_value})
+		c.stream_lock.Unlock()
+		return nil
+	}
+	c.stream_lock.Unlock()
 	logger.Debug("params ", params, c.raw_value, c.adc_value)
 	return nil
 }

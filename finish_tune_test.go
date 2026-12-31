@@ -53,8 +53,8 @@ func TestATuneStaysInItsStripAndNeverGoesDown(t *testing.T) {
 			t.Errorf("%s: begins %q, ends %q", tune.Key, lines[:2], lines[len(lines)-2:])
 		}
 		for _, l := range lines {
-			if strings.Contains(l, "Y") || strings.Contains(l, "E") && strings.HasPrefix(l, "G1") {
-				t.Errorf("%s: %q moves more than X and Z", tune.Key, l)
+			if strings.Contains(l, "E") && strings.HasPrefix(l, "G1") {
+				t.Errorf("%s: %q moves the filament", tune.Key, l)
 			}
 			var x, f, z float64
 			if n, _ := fmt.Sscanf(l, "G1 X%f F%f", &x, &f); n == 2 && (x < tuneXMin-0.01 || x > tuneXMax+0.01 || f > tuneMaxSpeed*60) {
@@ -68,6 +68,57 @@ func TestATuneStaysInItsStripAndNeverGoesDown(t *testing.T) {
 	st["toolhead"].(map[string]any)["homed_axes"] = ""
 	if _, err := tuneScript(finishTunes[0], st, tuneFullStep, 20); err == nil {
 		t.Error("a tune was written for a printer that is not homed")
+	}
+}
+
+// Beside the waste chute at the back stand the brush and the lever that clears the filament away.
+// The head must go out of the chute and back into it straight, and play at the front.
+func TestATuneKeepsAwayFromTheLeverAtTheBack(t *testing.T) {
+	for _, from := range [][2]float64{{47, 276}, {81, 273}, {125, 125}, {250, 10}} {
+		st := map[string]any{"toolhead": map[string]any{"homed_axes": "xyz", "position": []any{from[0], from[1], 26.0, 0.0},
+			"axis_maximum": []any{265.0, 277.0, 253.0, 0.0}, "max_accel": 2000.0}}
+		for _, tune := range finishTunes {
+			script, err := tuneScript(tune, st, tuneFullStep, 20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			x, y, notes := from[0], from[1], 0
+			fast := false
+			for i, l := range strings.Split(script, "\n") {
+				if strings.HasPrefix(l, "M204") {
+					fast = l == fmt.Sprintf("M204 S%d", tuneAccel)
+				}
+				if !strings.HasPrefix(l, "G1 ") {
+					continue
+				}
+				nx, ny := x, y
+				for _, w := range strings.Fields(l)[1:] {
+					switch w[0] {
+					case 'X':
+						fmt.Sscanf(w[1:], "%f", &nx)
+					case 'Y':
+						fmt.Sscanf(w[1:], "%f", &ny)
+					case 'Z':
+						if i > 3 {
+							t.Errorf("%s: line %d, %q: the lift comes too late", tune.Key, i, l)
+						}
+					}
+				}
+				if nx != x && (y > tuneOutOfWay || ny > tuneOutOfWay) {
+					t.Errorf("%s from %v: %q goes sideways at the back, from X%.0f Y%.0f", tune.Key, from, l, x, y)
+				}
+				if fast {
+					notes++
+					if ny != tuneFront {
+						t.Errorf("%s: a note is played at Y%.0f", tune.Key, ny)
+					}
+				}
+				x, y = nx, ny
+			}
+			if notes < 20 || x != from[0] || y != from[1] {
+				t.Errorf("%s from %v: %d notes, and the head ends at X%.1f Y%.1f", tune.Key, from, notes, x, y)
+			}
+		}
 	}
 }
 
@@ -98,7 +149,7 @@ func TestATuneNeverGoesDownAndIsSkippedWithoutRoomAboveThePrint(t *testing.T) {
 		if strings.HasPrefix(l, "G1 Z60.00") && zAt < 0 {
 			zAt = i
 		}
-		if strings.HasPrefix(l, "G1 X") && xAt < 0 {
+		if (strings.HasPrefix(l, "G1 X") || strings.HasPrefix(l, "G1 Y")) && xAt < 0 {
 			xAt = i
 		}
 	}

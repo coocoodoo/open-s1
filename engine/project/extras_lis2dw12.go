@@ -43,8 +43,27 @@ var LIS2DW12_INFO = map[string]interface{}{
 	"SCALE_Z":          0.000244140625 * 9.80665 * 1000, // 1 / 4096 (at 3.3V) mg/LSB,
 }
 
+// Heads of this printer carry one of two sensors on the same wires.  The
+// second one is an SC7A20: other registers, another range, and the head's
+// chip has to be told which of the two it reads.
+const (
+	lis2dw12_dev_id   = 0x44
+	sc7a20_dev_id     = 0x11
+	accel_type_lis2dw = 0
+	accel_type_sc7a20 = 2
+	// 16 g over 15 bits, in mm/s^2 for one count of the 16 bit value
+	sc7a20_scale = 9.80665 * 1000. / 2048.
+)
+
+// The registers that start the SC7A20, in this order: high pass filter
+// off, range 16 g with all bits, queue on, and all three axes at its
+// highest rate.
+var sc7a20_start = [][2]int{{0x1F, 0x10}, {0x23, 0x30}, {0x24, 0x40}, {0x20, 0x87}}
+
 // Printer class that controls LIS2DW12 chip
 type LIS2DW12 struct {
+	chip_type               int
+	set_chip_type_cmd       *CommandWrapper
 	printer                 *Printer
 	query_rate              int
 	axes_map                [][]float64
@@ -138,7 +157,11 @@ func (self *LIS2DW12) Build_config() {
 		"query_lis2dw12_status oid=%c",
 		"lis2dw12_status oid=%c clock=%u query_ticks=%u next_sequence=%hu"+
 			" buffered=%c fifo=%c limit_count=%hu", self.oid, cmdqueue, false)
-
+	// Only chip programs that know the second sensor have this command.
+	self.set_chip_type_cmd = nil
+	if cmd, err := self.mcu.Lookup_command("set_lis2dw12_chip_type oid=%c lis_chip_type=%c", cmdqueue); err == nil {
+		self.set_chip_type_cmd = cmd
+	}
 }
 
 func (self *LIS2DW12) Read_reg(reg int) byte {
@@ -211,6 +234,10 @@ func (self *LIS2DW12) Extract_samples(raw_samples []map[string]interface{}) [][]
 			x := maths.Round(float64(raw_xyz[int(x_pos)])*x_scale/4, 6)
 			y := maths.Round(float64(raw_xyz[int(y_pos)])*y_scale/4, 6)
 			z := maths.Round(float64(raw_xyz[int(z_pos)])*z_scale/4, 6)
+			if self.chip_type == accel_type_sc7a20 {
+				k := sc7a20_scale / (LIS2DW12_INFO["SCALE_XY"].(float64) / 4)
+				x, y, z = x*k, y*k, z*k
+			}
 			ptime := maths.Round(time_base+(msg_cdiff+float64(i))*inv_freq, 6)
 			samples[count] = []float64{ptime, x, y, z}
 			count += 1
@@ -277,18 +304,21 @@ func (self *LIS2DW12) _start_measurements() error {
 	// In case of miswiring, testing LIS2DW12 device ID prevents treating
 	// noise or wrong signal as a correctly initialized device
 	dev_id := self.Read_reg(LIS2DW12_REGISTERS["REG_DEVID"])
-	if dev_id != byte(LIS2DW12_INFO["DEV_ID"].(int)) {
+	if dev_id == sc7a20_dev_id {
+		self.start_sc7a20()
+	} else if dev_id != lis2dw12_dev_id {
 		panic(fmt.Errorf("Invalid lis2dw12 id (got %x vs %x).\n"+
 			"This is generally indicative of connection problems\n"+
 			"(e.g. faulty wiring) or a faulty lis2dw12 chip.",
 			dev_id, byte(LIS2DW12_INFO["DEV_ID"].(int))))
+	} else {
+		self.chip_type = accel_type_lis2dw
+		// Setup chip in requested query rate
+		self.Set_reg(LIS2DW12_REGISTERS["REG_CTRL1"], LIS2DW12_QUERY_RATES[self.data_rate]<<4|LIS2DW12_INFO["SET_CTRL1_MODE"].(int), 0)
+		self.Set_reg(LIS2DW12_REGISTERS["REG_FIFO_CTRL"], 0x00, 0)
+		self.Set_reg(LIS2DW12_REGISTERS["REG_CTRL6"], LIS2DW12_INFO["SET_CTRL6_ODR_FS"].(int), 0)
+		self.Set_reg(LIS2DW12_REGISTERS["REG_FIFO_CTRL"], LIS2DW12_INFO["SET_FIFO_CTL"].(int), 0)
 	}
-
-	// Setup chip in requested query rate
-	self.Set_reg(LIS2DW12_REGISTERS["REG_CTRL1"], LIS2DW12_QUERY_RATES[self.data_rate]<<4|LIS2DW12_INFO["SET_CTRL1_MODE"].(int), 0)
-	self.Set_reg(LIS2DW12_REGISTERS["REG_FIFO_CTRL"], 0x00, 0)
-	self.Set_reg(LIS2DW12_REGISTERS["REG_CTRL6"], LIS2DW12_INFO["SET_CTRL6_ODR_FS"].(int), 0)
-	self.Set_reg(LIS2DW12_REGISTERS["REG_FIFO_CTRL"], LIS2DW12_INFO["SET_FIFO_CTL"].(int), 0)
 
 	// Setup samples
 	self.lock.Lock()
@@ -310,6 +340,18 @@ func (self *LIS2DW12) _start_measurements() error {
 	self._update_clock(reqclock)
 	self.max_query_duration = 1 << 31
 	return nil
+}
+
+// start_sc7a20 sets up the second kind of sensor.
+func (self *LIS2DW12) start_sc7a20() {
+	if self.set_chip_type_cmd == nil {
+		panic(errors.New("The vibration sensor is an SC7A20, and the program of the head's chip does not know it"))
+	}
+	self.chip_type = accel_type_sc7a20
+	self.set_chip_type_cmd.Send([]int64{int64(self.oid), accel_type_sc7a20}, 0, 0)
+	for _, r := range sc7a20_start {
+		self.Set_reg(r[0], r[1], 0)
+	}
 }
 
 func (self *LIS2DW12) _finish_measurements() {

@@ -70,7 +70,8 @@ type TouchApp struct {
 	flowTemp   float64 // 0: the usual one
 	fineTest   bool
 	wizard     wifiWizard
-	newsPage   int // of the list of changes
+	edit       *slotEdit // what is being chosen for a slot; nil outside that page
+	newsPage   int       // of the list of changes
 	newsKey    string
 	newsLines  []string
 
@@ -727,15 +728,18 @@ func (a *TouchApp) render() {
 	if !a.inWifiWizard() { // a password that was typed is not kept
 		a.wizard = wifiWizard{}
 	}
+	if a.tab != "filament" || a.sub != "slot" {
+		a.edit = nil
+	}
 
 	a.renderSidebar(f)
 	pages := map[string]func(*touchFrame){
 		"home": a.pageHome, "home/files": a.pageFiles, "home/file": a.pageFile, "home/parts": a.pageParts,
 		"control": a.pageControl, "control/fans": a.pageFans, "control/speed": a.pageSpeed, "control/motion": a.pageMotion,
 		"control/nozzle": a.pageNozzle, "control/bed": a.pageBed, "control/preheat": a.pagePreheat, "control/height": a.pageHeight,
-		"filament": a.pageFilament, "filament/dryer": a.pageDryer, "filament/options": a.pageFilamentOptions,
+		"filament": a.pageFilament, "filament/dryer": a.pageDryer, "filament/options": a.pageFilamentOptions, "filament/slot": a.pageSlot,
 		"settings": a.pageSettings, "settings/calibration": a.pageCalibration, "settings/flowcal": a.pageFlowCal, "settings/flowtest": a.pageFlowTest, "settings/layertest": a.pageLayerTest, "settings/ghosttest": a.pageGhostTest, "settings/filaments": a.pageFilaments, "settings/level": a.pageLevel,
-		"settings/print": a.pagePrintOptions, "settings/network": a.pageNetwork, "settings/wifi": a.pageWifi, "settings/wifikey": a.pageWifiKey, "settings/wifigo": a.pageWifiGo, "settings/device": a.pageDevice, "settings/update": a.pageUpdate,
+		"settings/print": a.pagePrintOptions, "settings/engine": a.pageEngine, "settings/network": a.pageNetwork, "settings/wifi": a.pageWifi, "settings/wifikey": a.pageWifiKey, "settings/wifigo": a.pageWifiGo, "settings/device": a.pageDevice, "settings/update": a.pageUpdate,
 		"health": a.pageHealth,
 	}
 	key := a.tab

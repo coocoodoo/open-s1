@@ -63,6 +63,81 @@ type engineSwitch struct {
 	switching bool
 	lastError string
 	lastAt    time.Time
+	seen      engineView // what engineNow found last
+	seenAt    time.Time
+	tests     map[string]bool // what the open engine that runs can measure; nil until it was asked
+}
+
+// engineView is what the touchscreen shows about the engines.
+type engineView struct {
+	Running   string // "open", "stock" or "none"
+	Installed bool   // the open engine's files are on the printer
+	Switching bool
+	// what the engine that runs can measure
+	CanFlow, CanVibration bool
+}
+
+const engineSeenFor = 2 * time.Second
+
+// enginePart is the part of the open engine that gets a print ready. It goes by the name of its
+// section in the printer's settings, spelled as Anycubic spells it.
+const enginePart = "printer_marco"
+
+// engineNow is whichEngine for the touchscreen. Looking through all processes for every picture
+// would take the printer too long, so the answer is kept for a moment.
+func (s *OpenS1Server) engineNow() engineView {
+	s.engine.mu.Lock()
+	defer s.engine.mu.Unlock()
+	if s.engine.seenAt.IsZero() || time.Since(s.engine.seenAt) > engineSeenFor {
+		s.engine.seen = engineView{Running: s.whichEngine(), Installed: s.openEngineInstalled()}
+		s.engine.seenAt = time.Now()
+	}
+	v := s.engine.seen
+	v.Switching = s.engine.switching
+	v.CanFlow, v.CanVibration = true, true
+	if v.Running == "open" {
+		v.CanFlow, v.CanVibration = s.engine.tests["flow"], s.engine.tests["vibration"]
+	}
+	return v
+}
+
+// askEngineTests asks the open engine which measurements it has: the first ones that came out had
+// neither the flow test nor the vibration test. Not to be called where a picture waits for it.
+func (s *OpenS1Server) askEngineTests() map[string]bool {
+	raw, err := s.klipper.Call("objects/query", map[string]any{"objects": map[string]any{enginePart: []string{"tests"}}}, 3*time.Second)
+	if err != nil {
+		return nil // an engine that is busy; it is asked again
+	}
+	var out struct {
+		Status map[string]struct {
+			Tests []string `json:"tests"`
+		} `json:"status"`
+	}
+	if json.Unmarshal(raw, &out) != nil {
+		return nil
+	}
+	tests := map[string]bool{}
+	for _, t := range out.Status[enginePart].Tests {
+		tests[t] = true
+	}
+	s.engine.mu.Lock()
+	s.engine.tests = tests
+	s.engine.mu.Unlock()
+	return tests
+}
+
+// engineCan says whether the engine that runs has the "flow" or the "vibration" test.
+func (s *OpenS1Server) engineCan(test string) bool {
+	if s.whichEngine() != "open" {
+		return true
+	}
+	s.engine.mu.Lock()
+	tests := s.engine.tests
+	s.engine.mu.Unlock()
+	if tests == nil {
+		tests = s.askEngineTests()
+	}
+	return tests[test]
 }
 
 func (s *OpenS1Server) openEngineDir() string { return filepath.Join(s.ota.baseDir, "engine") }
@@ -298,6 +373,14 @@ func (s *OpenS1Server) watchEngine(every time.Duration) {
 		if was, missed, stopped = s.engineChanged(was, missed); stopped {
 			s.afterOpenEngineStopped()
 		}
+		if was == "open" { // Open S1 itself started anew while the open engine ran
+			s.engine.mu.Lock()
+			ask := s.engine.tests == nil && !s.engine.switching
+			s.engine.mu.Unlock()
+			if ask {
+				s.askEngineTests()
+			}
+		}
 	}
 }
 
@@ -340,6 +423,7 @@ func (s *OpenS1Server) afterOpenEngineStopped() {
 	err := s.bringStockBack()
 	s.engine.mu.Lock()
 	s.engine.switching, s.engine.lastAt, s.engine.lastError = false, time.Now(), ""
+	s.engine.seenAt = time.Time{}
 	if err != nil {
 		s.engine.lastError = err.Error()
 	}
@@ -348,6 +432,54 @@ func (s *OpenS1Server) afterOpenEngineStopped() {
 		log.Printf("[engine] the stock engine did not come back cleanly: %v", err)
 		s.notices.add(Notice{Title: "The stock engine did not start cleanly", Text: sentence(err.Error())})
 	}
+}
+
+// beginEngineSwitch starts the switch to the "open" or the "stock" engine in the background; a
+// message on the screens says how it went. When it is not started, the answer is not
+// http.StatusAccepted, and the text says why.
+func (s *OpenS1Server) beginEngineSwitch(want string) (int, string) {
+	if why := s.printAtRisk(); why != "" {
+		return http.StatusConflict, "Not now: " + why + "."
+	}
+	if want == "open" && !s.openEngineInstalled() {
+		return http.StatusBadRequest, "The open engine is not on the printer yet."
+	}
+	s.engine.mu.Lock()
+	if s.engine.switching {
+		s.engine.mu.Unlock()
+		return http.StatusConflict, "A switch is already under way."
+	}
+	s.engine.switching, s.engine.lastError, s.engine.tests = true, "", nil
+	s.engine.mu.Unlock()
+	go func() {
+		var err error
+		if want == "open" {
+			err = s.useOpenEngine()
+		} else {
+			err = s.useStockEngine()
+		}
+		if err == nil && want == "open" {
+			s.askEngineTests()
+		}
+		s.engine.mu.Lock()
+		s.engine.switching, s.engine.lastAt = false, time.Now()
+		s.engine.seenAt = time.Time{}
+		if err != nil {
+			s.engine.lastError = err.Error()
+		}
+		s.engine.mu.Unlock()
+		if err != nil {
+			log.Printf("[engine] switch to the %s engine failed: %v", want, err)
+			s.notices.add(Notice{Title: "The engine was not switched", Text: sentence(err.Error())})
+			return
+		}
+		text := "The printer runs on Anycubic's engine again."
+		if want == "open" {
+			text = "The printer runs on the open engine. It homes before the next move. After switching the printer off and on, Anycubic's engine runs again."
+		}
+		s.notices.add(Notice{Title: "Engine switched", Text: text, OK: true})
+	}()
+	return http.StatusAccepted, "Switching to the " + want + " engine."
 }
 
 func (s *OpenS1Server) registerEngineRoutes(mux *http.ServeMux) {
@@ -439,46 +571,11 @@ func (s *OpenS1Server) registerEngineRoutes(mux *http.ServeMux) {
 			s.writeError(w, http.StatusBadRequest, "engine must be 'open' or 'stock'")
 			return
 		}
-		if why := s.printAtRisk(); why != "" {
-			s.writeError(w, http.StatusConflict, "Not now: "+why+".")
+		code, text := s.beginEngineSwitch(want)
+		if code != http.StatusAccepted {
+			s.writeError(w, code, text)
 			return
 		}
-		if want == "open" && !s.openEngineInstalled() {
-			s.writeError(w, http.StatusBadRequest, "The open engine is not on the printer yet.")
-			return
-		}
-		s.engine.mu.Lock()
-		if s.engine.switching {
-			s.engine.mu.Unlock()
-			s.writeError(w, http.StatusConflict, "A switch is already under way.")
-			return
-		}
-		s.engine.switching, s.engine.lastError = true, ""
-		s.engine.mu.Unlock()
-		go func() {
-			var err error
-			if want == "open" {
-				err = s.useOpenEngine()
-			} else {
-				err = s.useStockEngine()
-			}
-			s.engine.mu.Lock()
-			s.engine.switching, s.engine.lastAt = false, time.Now()
-			if err != nil {
-				s.engine.lastError = err.Error()
-			}
-			s.engine.mu.Unlock()
-			if err != nil {
-				log.Printf("[engine] switch to the %s engine failed: %v", want, err)
-				s.notices.add(Notice{Title: "The engine was not switched", Text: sentence(err.Error())})
-				return
-			}
-			text := "The printer runs on the stock engine again."
-			if want == "open" {
-				text = "The printer runs on the open engine. It homes before the next move. Restarting the printer brings the stock engine back."
-			}
-			s.notices.add(Notice{Title: "Engine switched", Text: text, OK: true})
-		}()
-		s.writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "message": "Switching to the " + want + " engine."})
+		s.writeJSON(w, code, map[string]any{"ok": true, "message": text})
 	})
 }

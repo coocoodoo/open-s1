@@ -12,7 +12,6 @@ import (
 	math "k3c/common/cmath"
 	"k3c/common/logger"
 	"k3c/common/utils/maths"
-	"k3c/common/utils/object"
 	"math/bits"
 	"os"
 	"reflect"
@@ -121,60 +120,14 @@ func NewShaperCalibrate(printer *Printer) *ShaperCalibrate {
 	return self
 }
 
+// Background_process_exec runs a long calculation next to the program, which
+// goes on looking after heaters and chips meanwhile.
 func (self *ShaperCalibrate) Background_process_exec(method interface{}, args []reflect.Value) interface{} {
+	call := func() interface{} { return reflect.ValueOf(method).Call(args)[0].Interface() }
 	if self.printer == nil {
-		return reflect.ValueOf(method).Call(args)
+		return call()
 	}
-
-	res_chan := make(chan []interface{})
-	is_live_chan := make(chan bool)
-	defer close(res_chan)
-	defer close(is_live_chan)
-	wrapper := func() {
-		var res interface{}
-		erro := func() (err error) {
-			res = reflect.ValueOf(method).Call(args)[0].Interface()
-			defer func() {
-				if r := recover(); r != nil {
-					err = fmt.Errorf("error: %v", r)
-				}
-			}()
-			return nil
-		}()
-		if erro != nil {
-			res_chan <- []interface{}{true, erro}
-		}
-		is_live_chan <- false
-		res_chan <- []interface{}{false, res}
-
-	}
-
-	// Start a process to perform the calculation
-	go wrapper()
-	// Wait for the process to finish
-	reactor := self.printer.Get_reactor()
-	gcode := self.printer.Lookup_object("gcode", object.Sentinel{}).(*GCodeDispatch)
-	eventtime := reactor.Monotonic()
-	last_report_time := eventtime
-	is_live := true
-	for is_live {
-		select {
-		case is_live = <-is_live_chan:
-		default:
-			if eventtime > last_report_time+5. {
-				last_report_time = eventtime
-				gcode.Respond_info("Wait for calculations..", true)
-			}
-			eventtime = reactor.Pause(eventtime + .1)
-		}
-
-	}
-	// Return results
-	res := <-res_chan
-	if res[0].(bool) {
-		panic(fmt.Errorf("Error in remote calculation: %v", res))
-	}
-	return res[1]
+	return s1_background(self.printer, call)
 }
 
 func (self *ShaperCalibrate) _split_into_windows(x *maths.Ndarray, window_size, overlap int) *maths.Ndarray {

@@ -236,11 +236,73 @@ function renderSpools(hub, status) {
     const i = Number(s.index), empty = !s.status || s.status === 'empty';
     const loaded = !Number(status.ext_spool) && cur === `${hub.id || 0}-${i}`;
     const rgb = !empty && s.color && s.color.length >= 3 ? s.color.slice(0, 3) : null;
-    return `<button class="ace-slot-card${loaded ? ' current' : ''}" onclick="aceSlotSwitch(${i})" title="Load slot ${i + 1}">
-      <span class="ace-slot-mat">${esc(empty ? 'Empty' : s.type || 'Unknown')}</span>${spoolSVG(rgb, loaded)}
-      <span class="ace-slot-top">${i + 1}</span><span class="ace-slot-st">${loaded ? 'In the nozzle' : esc(s.status || 'standby')}</span></button>`;
+    return `<div class="ace-slot"><button class="ace-slot-card${loaded ? ' current' : ''}" onclick="aceSlotSwitch(${i})" title="Load slot ${i + 1}">
+      <span class="ace-slot-mat">${esc(empty ? 'Empty' : kindName(s.type) || 'Unknown')}</span>${spoolSVG(rgb, loaded)}
+      <span class="ace-slot-top">${i + 1}</span><span class="ace-slot-st">${loaded ? 'In the nozzle' : esc(s.status || 'standby')}</span></button>
+      <button class="btn btn-sm btn-plain" onclick="openSlot(${i})"${empty ? ' disabled' : ''} aria-label="Change what is in slot ${i + 1}">Change</button></div>`;
   }).join('');
+  aceHub = hub;
   if (html !== spoolHTML) { spoolHTML = html; $('aceSlotsBar').innerHTML = html; }
+}
+
+// ---------------------------------------------------------------------------
+// What is in a slot: material and colour
+// ---------------------------------------------------------------------------
+
+let aceHub = {}, slotKinds = null, slotNow = 0;
+const sameKind = s => String(s || '').trim().replace(/[\s-]+/g, ' ').toUpperCase();
+const allKinds = () => (slotKinds ? slotKinds.groups : []).flatMap(g => g.kinds);
+const kindName = t => (allKinds().find(k => sameKind(k.name) === sameKind(t)) || { name: t }).name; // the ACE writes "PLA SILK"
+const hexOf = c => '#' + c.slice(0, 3).map(v => Number(v).toString(16).padStart(2, '0')).join('');
+
+async function loadKinds() {
+  if (slotKinds) return true;
+  const r = await apiGet('/opens1/ace/kinds').catch(() => null);
+  if (r && r.groups) { slotKinds = r; spoolHTML = ''; }
+  return !!slotKinds;
+}
+
+async function openSlot(i) {
+  const s = (aceHub.slots || []).find(x => Number(x.index) === i);
+  if (!s) return;
+  if (!await loadKinds()) { toast('The printer does not answer. Try again'); return; }
+  slotNow = i;
+  $('slotTitle').textContent = `What is in slot ${i + 1}`;
+  const now = kindName(s.type), known = allKinds().some(k => k.name === now);
+  $('slotKind').innerHTML = (known ? '' : `<option value="${esc(now || '')}">${esc(now || 'Choose one')}</option>`)
+    + slotKinds.groups.map(g => `<optgroup label="${esc(g.name)}">${g.kinds.map(k => `<option>${esc(k.name)}</option>`).join('')}</optgroup>`).join('');
+  $('slotKind').value = now || '';
+  $('slotColors').innerHTML = slotKinds.colors.map(c =>
+    `<button class="swatch" style="background:${hexOf(c.rgb)}" data-hex="${hexOf(c.rgb)}" title="${esc(c.name)}" aria-label="${esc(c.name)}" onclick="pickSlotColor('${hexOf(c.rgb)}')"></button>`).join('');
+  $('slotTag').hidden = Number(s.rfid) !== 2;
+  pickSlotColor(hexOf(s.color && s.color.length >= 3 ? s.color : [255, 255, 255]));
+  slotLook();
+  if (!$('slotDialog').open) $('slotDialog').showModal();
+}
+
+function pickSlotColor(hex) {
+  $('slotColor').value = hex;
+  document.querySelectorAll('#slotColors .swatch').forEach(b => b.classList.toggle('active', b.dataset.hex === hex.toLowerCase()));
+}
+
+function slotLook() {
+  const k = allKinds().find(x => x.name === $('slotKind').value);
+  $('slotOrca').textContent = k ? `When you press the sync button in OrcaSlicer, it takes ${k.preset}.` : '';
+}
+
+async function saveSlot(tag) {
+  const h = $('slotColor').value, body = { id: aceHub.id || 0, index: slotNow };
+  if (tag) body.tag = true;
+  else {
+    if (!$('slotKind').value) { toast('Choose the material'); return; }
+    body.type = $('slotKind').value;
+    body.color = [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+  }
+  const r = await apiPost('/opens1/ace/slot/info', body);
+  if (r.error) { toast(r.error.message); return; }
+  $('slotDialog').close();
+  toast(`Slot ${slotNow + 1} is now ${r.slot.type || 'unknown'}`);
+  pollState();
 }
 
 // ---------------------------------------------------------------------------

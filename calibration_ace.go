@@ -454,44 +454,7 @@ func (s *OpenS1Server) registerCalibrationAndACERoutes(mux *http.ServeMux) {
 		})
 	})
 
-	// Customize ACE Pro Slot Material & RGB Color (for non-RFID third-party spools!)
-	mux.HandleFunc("/opens1/ace/slot/info", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			s.writeError(w, http.StatusMethodNotAllowed, "POST required")
-			return
-		}
-		var body struct {
-			ID    int    `json:"id"`
-			Index int    `json:"index"`
-			Type  string `json:"type"`
-			Color []int  `json:"color"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			s.writeError(w, http.StatusBadRequest, "invalid JSON")
-			return
-		}
-		if body.Index < 0 || body.Index > 3 {
-			s.writeError(w, http.StatusBadRequest, "slot index must be 0..3")
-			return
-		}
-		if len(body.Color) < 3 {
-			body.Color = []int{255, 255, 255}
-		}
-		if body.Type == "" {
-			body.Type = "PLA"
-		}
-		_, err := s.klipper.Call("filament_hub/set_filament_info", map[string]any{
-			"id":    body.ID,
-			"index": body.Index,
-			"type":  strings.ToUpper(body.Type),
-			"color": map[string]int{"R": body.Color[0], "G": body.Color[1], "B": body.Color[2]},
-		}, 5*time.Second)
-		if err != nil {
-			s.writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		s.writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-	})
+	s.registerFilamentRoutes(mux)
 
 	// 1-tap ACE Pro mechanical actions (cut, extrude, clean_pipe, feed, unwind, unwind_all)
 	mux.HandleFunc("/opens1/ace/action", func(w http.ResponseWriter, r *http.Request) {

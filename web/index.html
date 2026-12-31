@@ -238,7 +238,7 @@
                     <select id="idleHeat" onchange="saveIdleHeat()">
                       <option value="0">never</option><option value="30">30 min</option><option value="60">1 hour</option><option value="120">2 hours</option><option value="240">4 hours</option>
                     </select></label>
-                  <label class="muted" title="When a print ends well, the motors play a short tune by moving the print head left and right at the back. Never after a cancelled or failed print."><input type="checkbox" id="finishTune" onchange="saveFinishTune()"> Tune when done
+                  <label class="muted" title="When a print ends well, the motors play a short tune by moving the print head left and right at the front, above the print. Never after a cancelled or failed print."><input type="checkbox" id="finishTune" onchange="saveFinishTune()"> Tune when done
                     <select id="finishTuneName" onchange="saveFinishTune()">
                       <option value="ode">Ode to Joy</option><option value="elise">Für Elise</option><option value="bells">Jingle Bells</option>
                     </select></label>
@@ -735,6 +735,23 @@
       <div class="dialog-actions">
         <button class="btn btn-plain" onclick="document.getElementById('flowDialog').close()">Cancel</button>
         <button class="btn btn-primary" id="flowStart" onclick="startFlowCal()">Start</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- What is in a slot of the ACE -->
+  <dialog id="slotDialog" class="dialog dialog-small" aria-labelledby="slotTitle">
+    <div class="dialog-side">
+      <h2 id="slotTitle">What is in this slot</h2>
+      <p class="hint">The ACE only knows spools that have a tag it can read. For every other spool, choose it here.</p>
+      <label class="line"><span>Material</span><select id="slotKind" onchange="slotLook()"></select></label>
+      <div class="swatches" id="slotColors"></div>
+      <label class="line"><span>Exact colour</span><input type="color" id="slotColor" oninput="pickSlotColor(this.value)" /></label>
+      <div class="muted" id="slotOrca"></div>
+      <div class="dialog-actions">
+        <button class="btn btn-plain" onclick="document.getElementById('slotDialog').close()">Cancel</button>
+        <button class="btn btn-plain" id="slotTag" onclick="saveSlot(true)" hidden>Read the tag</button>
+        <button class="btn btn-primary" onclick="saveSlot(false)">Save</button>
       </div>
     </div>
   </dialog>

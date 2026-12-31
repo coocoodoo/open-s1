@@ -2,10 +2,12 @@
 
 This folder is Anycubic's published Klipper-go source (GPL-3.0, commit `02d4164`) with the changes
 below, made in December 2026 so that it can drive an Anycubic Kobra S1 on its own. It stays under
-the GPL-3.0. It is a separate program from Open S1 (MIT), which only starts it and talks to it
-over a socket.
+the GPL-3.0, like Open S1 itself since its version 1.2.0. It is a program of its own: Open S1 only
+starts it and talks to it over a socket.
 
-Status: runs on the PC against a pretend printer. **Not yet run on a real printer.**
+Status: it has run on one Kobra S1, where it homed, heated, measured the bed, loaded from the ACE Pro
+and printed 20 mm cubes. The flow test and the vibration test (see below) have so far **only run
+against the pretend printer**.
 
 ## Why changes were needed
 
@@ -24,7 +26,11 @@ printer behaves, or brings a published part in line with it.
 | `project/Webhooks.go` | `objects/list` no longer comes back empty | Front ends ask it first |
 | `project/configfile.go` | Saved values can live in `printer_mutable.cfg` (see below); repeated options are tolerated | The printer keeps its calibration there, and its config repeats options |
 | `project/extras_probe.go` | `weighted` way of combining touches | In the printer's config |
-| `project/extras_resonance_tester.go` | `hz_per_sec` may be up to 4 | In the printer's config |
+| `project/extras_resonance_tester.go` | `hz_per_sec` may be up to 4; a result is put to use at once; a stop ends the test within a second or two, and whatever ends it, the printer's limits and its vibration correction come back; a slanted axis no longer comes out empty | In the printer's config; as the printer's own program does; nothing could end the test |
+| `project/extras_lis2dw12.go` | Knows the second vibration sensor that is built into some heads (SC7A20): its own registers and range, and the head's chip is told which one it reads | The published code refuses it |
+| `project/extras_input_shaper.go` | `SET_INPUT_SHAPER` works: it had a form the program cannot call, refused a command that names no type, and took over a new value only when type, strengths and times all changed | A measured value was never used |
+| `project/extras_shaper_calibrate.go`, `project/s1_background.go` | A calculation that fails ends its command. Before, it ended the whole program or left it waiting for ever | Long calculations run beside the program |
+| `project/extras_cs1237.go` | Can pass on every single reading of the force gauge with its moment | For the flow test |
 | `project/extras_fan_generic.go`, `project/importlib.go` | Rewritten: speed table, status | Chamber and filter fans of this printer |
 | `project/extras_filament_tracker.go` | Takes the pin names of the printer's config | Would not load |
 | `project/extras_ota.go` | Chip firmware updates are off unless `allow_update` is set; chip name read correctly | An engine under test must not flash chips |
@@ -58,16 +64,17 @@ printer behaves, or brings a published part in line with it.
 | `project/extras_last_z.go` | Remembers the last bed height in the same file and form as the printer's own program |
 | `project/extras_s1_print.go` (+ test) | Print start `G9111`, brush `G9112`, `M900`, `M117`, `SNAPSHOT`, `SDCARD_RESUME_PRINT`, the web requests a front end sends before a print, and the chamber light (`led/set_led`, `M1011`). After a cancelled or failed job: heaters and part fan off, nozzle lifted 5 mm. `TOUCH_CHECK` watches the nozzle's touch sensor without moving, to prove it before the first touch. Loaded for the config sections `[printer_marco]` and `[led_pin]` |
 | `project/extras_s1_hub.go` (+ test) | The ACE Pro as the printer's own program runs it, for the config section `[filament_hub]`: finds and opens the hub's port, status object `filament_hub`, web requests `filament_hub/*`, loading and unloading (`FEED_FILAMENT`, `UNWIND_FILAMENT`, `UNWIND_ALL_FILAMENT`), the cut (`CUT_FILAMENT`), purging (`EXTRUDE_FILAMENT`, `CLEAN_PIPE`), `TEST_HUB ACTION=14/15`, drying, tool changes `T0`..`T15` inside a print with the slot choice from `<file>.acm`, feed assist while printing, pull-back at the end of a job. Uses the port, checksum and frame marks of the published `extras_ace_commun.go`; the published `[ace]` object is untouched. Saved hub settings are read from the printer's file but only written to `ams_config.cfg` in the engine's own folder |
+| `project/extras_s1_flow.go` (+ test) | The flow test, `PA_AUTO_CALIBRATE`: finds pressure advance with the force gauge in the head. Over the waste chute the extruder changes between a slow and a fast speed with pressure advance off, the gauge is read 250 times a second, and the time constant is looked for with which the steps the extruder really made explain the readings. A second way to work it out must agree, or the result is refused. No table and no factor for a nozzle is needed. The method is our own; that the gauge can do this was shown by the printer's own program and by [Jupsi/flow_calibration](https://github.com/Jupsi/flow_calibration). The last measurement stays in `/tmp/open-s1-flow.csv`. Asked for with `flow/flow_cali`, it runs at the start of a print once the nozzle is full |
+| `project/extras_vibration_test.go` | Unit tests of the vibration test with a frame that rings at a known frequency |
 | `project/tmc_uart_test.go` | Unit tests for TMC UART mutex unlock on panic, transient `IFCNT` recovery and 5-failure panic/reset, deterministic `_init_registers` order, `_do_enable` `toff` restore/revert, `Invoke_shutdown` message-type handling, and homing zero-movement / string-panic handling |
-| `tools/` | Build scripts for WSL (`build_wsl.sh`), the pretend printer (`pretend_printer.py` with opt-in TMC UART fault/overlap injection, `pretend_run_wsl.sh`), the pretend ACE Pro with its model of where the filament is (`pretend_ace.py`, switched on with `ACE=1`), test clients and config checkers |
+| `tools/` | Build scripts for WSL (`build_wsl.sh`), the pretend printer (`pretend_printer.py` with opt-in TMC UART fault/overlap injection, `pretend_run_wsl.sh`), the pretend ACE Pro with its model of where the filament is (`pretend_ace.py`, switched on with `ACE=1`), a vibration sensor on a frame that rings and a nozzle whose pressure lags behind the extruder (`RING_X`, `ACCEL`, `PA_TRUE` ...), test clients and config checkers |
 
 ## Not in this program yet
 
 - Of the ACE Pro: runout handling and automatic refill, the stuck and tangle checks, slot
-  recalibration, switching the tag reader, flow calibration inside a change, the slicer's own
+  recalibration, switching the tag reader, the slicer's own
   flush table (a simple rule by colour distance decides how much is pushed out after a change),
   a second-generation ACE, more than one ACE. Each refuses or is skipped with one line.
-- Flow calibration with the force sensor (`PA_AUTO_CALIBRATE` answers with a clear refusal).
 - Power loss recovery, time lapse, object detection.
 - A separately measured Z offset after the touch: zero is where the nozzle touches the bed.
 

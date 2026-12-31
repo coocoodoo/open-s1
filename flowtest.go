@@ -144,9 +144,9 @@ func FlowTestGcode(t FlowTest, bed float64) string {
 	fast := math.Min(100, 9/(g.w*g.h)) // stays well below what a hot end can melt
 	fan := 255
 	switch k := strings.ToUpper(t.Type); {
-	case strings.Contains(k, "ABS"), strings.Contains(k, "ASA"), strings.Contains(k, "PC"):
+	case strings.Contains(k, "ABS"), strings.Contains(k, "ASA"), madeOf(k, "PC"):
 		fan = 0
-	case strings.Contains(k, "PETG"), strings.Contains(k, "PA"):
+	case strings.Contains(k, "PETG"), madeOf(k, "PA"):
 		fan = 100
 	}
 	g.line("%s: %s, %.1f mm nozzle", flowTestMarker, nonEmpty(t.Type, "filament"), t.Nozzle)
@@ -219,15 +219,30 @@ func FlowTestGcode(t FlowTest, bed float64) string {
 var flowTestTemps = []struct {
 	kind        string
 	nozzle, bed float64
-}{{"PETG", 240, 70}, {"ABS", 255, 105}, {"ASA", 260, 105}, {"TPU", 215, 55}, {"PA", 270, 90}, {"PC", 270, 100}, {"SILK", 230, 60}, {"PLA", 220, 60}}
+}{{"PETG", 240, 70}, {"ABS", 255, 105}, {"ASA", 260, 105}, {"TPU", 215, 55}, {"PA", 270, 90}, {"PC", 270, 100}, {"PCTG", 250, 80}, {"HIPS", 240, 90}, {"SILK", 230, 60}, {"PLA", 220, 60}}
 
 func usualTemps(kind string) (nozzle, bed float64) {
 	for _, t := range flowTestTemps {
-		if strings.Contains(strings.ToUpper(kind), t.kind) {
+		if madeOf(kind, t.kind) {
 			return t.nozzle, t.bed
 		}
 	}
 	return 220, 60
+}
+
+// madeOf says whether a filament is of this material: "PETG-CF" is PETG and "PA6" is PA. The short
+// names must stand alone: there is a "PA" in "PLA Sparkle" too.
+func madeOf(name, material string) bool {
+	name = strings.ToUpper(name)
+	if len(material) > 2 {
+		return strings.Contains(name, material)
+	}
+	for _, w := range strings.FieldsFunc(name, func(r rune) bool { return strings.ContainsRune(" +-_/", r) }) {
+		if rest, ok := strings.CutPrefix(w, material); ok && (rest == "" || rest == "HT" || rest[0] <= '9') {
+			return true
+		}
+	}
+	return false
 }
 
 // StartFlowTest writes and prints the test for a slot; -1 is the external spool.

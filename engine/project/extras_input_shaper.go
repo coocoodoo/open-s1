@@ -50,7 +50,7 @@ func (self *InputShaperParams) Update(gcmd *GCodeCommand) {
 	self.shaper_freq = gcmd.Get_float("SHAPER_FREQ_"+axis,
 		self.shaper_freq, cast.Float64P(0.), nil, nil, nil)
 	shaper_type := gcmd.Get("SHAPER_TYPE", value.None, nil, nil, nil, nil, nil)
-	if value.IsNone(shaper_type) {
+	if shaper_type == "" { // not given: the type of this axis, or the one it has
 		shaper_type = gcmd.Get("SHAPER_TYPE_"+axis, self.shaper_type, value.None, nil, nil, nil, nil)
 	}
 
@@ -120,8 +120,9 @@ func (self *AxisInputShaper) Update(gcmd *GCodeCommand) bool {
 	old_n, old_A, old_T := self.n, self.A, self.T
 	self.n, self.A, self.T = self.params.Get_shaper()
 
-	return old_n != self.n &&
-		!reflect.DeepEqual(old_A, self.A) &&
+	// Any difference counts: a new frequency alone changes only the times.
+	return old_n != self.n ||
+		!reflect.DeepEqual(old_A, self.A) ||
 		!reflect.DeepEqual(old_T, self.T)
 }
 
@@ -296,7 +297,7 @@ func (self *InputShaper) Enable_shaping() {
 
 const Cmd_SET_INPUT_SHAPER_help = "Set cartesian parameters for input shaper"
 
-func (self *InputShaper) Cmd_SET_INPUT_SHAPER(argv interface{}) {
+func (self *InputShaper) Cmd_SET_INPUT_SHAPER(argv interface{}) error {
 	gcmd := argv.(*GCodeCommand)
 	var updated = false
 	for _, shaper := range self.shapers {
@@ -312,6 +313,7 @@ func (self *InputShaper) Cmd_SET_INPUT_SHAPER(argv interface{}) {
 	for _, shaper := range self.shapers {
 		shaper.Report(gcmd)
 	}
+	return nil
 }
 
 func Load_config_InputShaper(config *ConfigWrapper) interface{} {

@@ -1054,7 +1054,6 @@ func (a *TouchApp) pageFilament(f *touchFrame) {
 			c.FillRect(cx, y, 1, 3, th.Muted)
 		}
 		c.DrawSpool(float64(cx), spoolY, 118, fill, th, i == a.slot)
-		c.DrawTTFCentered(Rect{cx - 24, 240, 48, 26}, FontMDBold, fmt.Sprint(i+1), th.Text)
 		// Tube from the slot to the toolhead, in the filament's colour when loaded.
 		col, wide := th.SurfaceHover, 2.0
 		if s.Loaded && !external && fill != nil {
@@ -1065,7 +1064,25 @@ func (a *TouchApp) pageFilament(f *touchFrame) {
 			c.DrawLine(float64(cx), float64(busY), float64(headX), float64(busY), wide, col, 255)
 		}
 		n := i
-		a.hit(Rect{cx - step/2, 50, step, 226}, fmt.Sprintf("a_%d", i), func() { a.slot = n })
+		a.hit(Rect{cx - step/2, 50, step, 176}, fmt.Sprintf("a_%d", i), func() {
+			if a.slot == n { // the chosen one again
+				a.editSlot(s)
+				return
+			}
+			a.slot = n
+		})
+		// The number of the slot, and the way to say what is in it.
+		id, pill := fmt.Sprintf("a_e%d", i), th.SurfaceAlt
+		if a.pressedID == id {
+			pill = th.SurfaceHover
+		}
+		c.FillRoundRect(cx-42, 236, 84, 34, 17, pill)
+		c.DrawTTFCentered(Rect{cx - 38, 236, 40, 34}, FontMDBold, fmt.Sprint(i+1), th.Text)
+		c.DrawSVG(cx+6, 243, 20, "edit", th.Accent)
+		a.hit(Rect{cx - step/2, 226, step, 54}, id, func() {
+			a.slot = n
+			a.editSlot(s)
+		})
 	}
 	ex := pageR - 90
 	c.DrawTTFCentered(Rect{ex - 60, 56, 120, 24}, FontMDBold, "External", th.Text)
@@ -1232,7 +1249,7 @@ func (a *TouchApp) pageSettings(f *touchFrame) {
 	}{
 		{"nav_control", "Calibration", "Flow, vibration, test", func() { a.open("settings", "calibration") }},
 		{"grid", "Leveling", meshText(f.st), func() { a.open("settings", "level") }},
-		{"play", "Print options", "Before every print", func() { a.open("settings", "print") }},
+		{"play", "Print options", "Prints and engine", func() { a.open("settings", "print") }},
 		{"wifi", "Network", nonEmpty(a.ip(), "Not connected"), func() { a.open("settings", "network") }},
 		{"camera", "Failure watch", map[bool]string{true: "On", false: "Off"}[saved.SpaghettiEnabled], func() {
 			a.srv.settings.Update(func(s *OpenS1Settings) { s.SpaghettiEnabled = !s.SpaghettiEnabled })
@@ -1372,7 +1389,8 @@ func (a *TouchApp) pageLevel(f *touchFrame) {
 
 func (a *TouchApp) pagePrintOptions(f *touchFrame) {
 	a.header("Print options", a.toSettings)
-	st := a.srv.settings.Get()
+	a.optionPager(1)
+	st, eng := a.srv.settings.Get(), a.srv.engineNow()
 	y := 72
 	// Seven lines share the height of the page: 51 px each, 6 px apart.
 	const rowH, pitch = 51, 57
@@ -1383,6 +1401,9 @@ func (a *TouchApp) pagePrintOptions(f *touchFrame) {
 	}
 	line("po_a", "Automatic calibration", "Before each print, only what is needed. You can skip it", st.AutoCalibrate, func(s *OpenS1Settings) { s.AutoCalibrate = !s.AutoCalibrate })
 	for i, o := range calSwitches(st) {
+		if i == 1 && !eng.CanFlow || i == 2 && !eng.CanVibration {
+			o.detail = "Not in this version of the open engine"
+		}
 		line(fmt.Sprintf("po_%d", i), o.title, o.detail, o.on, o.flip)
 	}
 	line("po_3", "Timelapse", "Save a video of each print on the printer", st.TimelapseEnabled, func(s *OpenS1Settings) { s.TimelapseEnabled = !s.TimelapseEnabled })

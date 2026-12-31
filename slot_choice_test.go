@@ -22,7 +22,8 @@ func TestTheExactMaterialWinsOverColorAndLoadedSlot(t *testing.T) {
 		{"exact before an unknown loaded one", "ABS", dark, []AceSlot{slot(0, "?", dark, true), slot(1, "abs", white, false)}, 1},
 		{"PLA+ is as good as PLA", "PLA", red, []AceSlot{slot(0, "PLA", dark, false), slot(1, "PLA+", red, false)}, 1},
 		{"PLA-CF is not", "PLA", dark, []AceSlot{slot(0, "PLA", white, false), slot(1, "PLA-CF", dark, true)}, 0},
-		{"two of the same: the loaded one", "PLA", red, []AceSlot{slot(0, "PLA", red, false), slot(3, "PLA", dark, true)}, 3},
+		{"two of the same: the loaded one", "PLA", [3]int{200, 40, 60}, []AceSlot{slot(0, "PLA", red, false), slot(3, "PLA", dark, true)}, 3},
+		{"the very colour of a slot before the loaded one", "PLA", red, []AceSlot{slot(0, "PLA", red, false), slot(3, "PLA", dark, true)}, 0},
 		{"two of the same: the color", "PLA", red, []AceSlot{slot(0, "PLA", dark, false), slot(3, "PLA", red, false)}, 3},
 	} {
 		m, err := MapToolsToSlots(&GcodeAnalysis{FilamentTypes: []string{c.kind}, FilamentColors: [][3]int{c.color}}, c.slots, nil)

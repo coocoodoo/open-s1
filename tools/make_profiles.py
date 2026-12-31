@@ -4,30 +4,63 @@ OrcaSlicer has official Kobra S1 presets for the 0.4 mm nozzle only. These start
 values and from the 0.6 mm ones of the Kobra S1 Max, with speeds a 0.6 mm nozzle can really melt.
 Pressure advance is left off on purpose: Open S1 measures it for each filament, and a value in the
 sliced file would take precedence.
+
+The filament presets are complete ones with an id of their own (ID below, the same as in
+filament_kinds.go). OrcaSlicer only takes such a preset when it synchronises its filaments with the
+printer; for one that builds on a "Generic" preset it takes the generic one. The generic values come
+from the OrcaSlicer version ORCA, over the internet.
 """
 import json
 import math
 import pathlib
+import urllib.parse
+import urllib.request
 
 OUT = pathlib.Path(__file__).resolve().parent.parent / "profiles" / "0.6_nozzle"
 PRINTER = "Kobra S1 0.6 nozzle (OpenS1)"
 PARENT = "MyKlipper 0.6 nozzle"  # comes with every OrcaSlicer
 VERSION = "2.4.0.9"
 WIDTH = 0.62
+ORCA = "v2.5.5"
+LIBRARY = "https://raw.githubusercontent.com/OrcaSlicer/OrcaSlicer/" + ORCA + "/resources/profiles/OrcaFilamentLibrary/filament/"
+ID = {"PLA": "POS1PLA", "PLA High Speed": "POS1PLH", "PLA Silk": "POS1PLS", "PETG": "POS1PET", "ABS": "POS1ABS", "ASA": "POS1ASA", "TPU": "POS1TPU"}
 
 
 # The same bed temperature for every plate type. Otherwise a wrong choice in OrcaSlicer prints on a cold bed.
 PLATES = ["hot_plate_temp", "textured_plate_temp", "cool_plate_temp", "eng_plate_temp", "textured_cool_plate_temp", "supertack_plate_temp"]
 
 
+def generic(name, seen={}):
+    """All the values of a preset of OrcaSlicer's library, with those of the presets it builds on."""
+    if name not in seen:
+        folder = "" if name.startswith("Generic ") else "base/"
+        with urllib.request.urlopen(LIBRARY + urllib.parse.quote(folder + name + ".json"), timeout=30) as r:
+            own = json.load(r)
+        seen[name] = {**(generic(own["inherits"]) if own.get("inherits") else {}), **own}
+    return dict(seen[name])
+
+
+def filament(name, parent, **values):
+    base = generic(parent)
+    for key in ("name", "inherits", "from", "type", "setting_id", "filament_id", "instantiation", "renamed_from", "version", "description"):
+        base.pop(key, None)
+    full = f"{name} @OpenS1 0.6"
+    # One nozzle: the generic presets have a value for each kind of extruder there is.
+    base = {k: v[:1] if isinstance(v, list) and len(v) == 6 else v for k, v in base.items()}
+    base.update({k: [str(v)] for k, v in values.items()})
+    base.update(type="filament", instantiation="true", version=VERSION, name=full, inherits="", filament_id=ID[name],
+                filament_settings_id=[full], compatible_printers=[PRINTER, PARENT])
+    base["from"] = "User"
+    (OUT / f"{full}.json").write_text(json.dumps(dict(sorted(base.items())), indent=4) + "\n", encoding="utf-8")
+
+
 def preset(kind, name, inherits, **values):
-    id_key = {"process": "print_settings_id", "filament": "filament_settings_id"}[kind]
     head = {
         "type": kind, "from": "User", "instantiation": "true", "version": VERSION, "name": name,
-        "inherits": inherits, id_key: [name] if kind == "filament" else name,
+        "inherits": inherits, "print_settings_id": name,
         "compatible_printers": [PRINTER, PARENT],
     }
-    body = {k: [str(v)] if kind == "filament" else str(v) for k, v in values.items()}
+    body = {k: str(v) for k, v in values.items()}
     (OUT / f"{name}.json").write_text(json.dumps({**head, **body}, indent=4) + "\n", encoding="utf-8")
 
 
@@ -79,8 +112,8 @@ def main():
             exclude_object=1, gcode_label_objects=1, resolution=0.012,
         )
     for name, parent, nozzle, bed, ratio, volume, fan_min, fan_max, slow, fan_time, no_fan, side in FILAMENTS:
-        preset(
-            "filament", f"{name} @OpenS1 0.6", parent,
+        filament(
+            name, parent,
             nozzle_temperature_initial_layer=nozzle + (5 if name in ("ABS", "ASA") else 0), nozzle_temperature=nozzle,
             **{plate + end: bed for plate in PLATES for end in ("", "_initial_layer")},
             filament_flow_ratio=ratio, filament_max_volumetric_speed=volume, enable_pressure_advance=0,

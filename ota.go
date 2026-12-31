@@ -861,6 +861,8 @@ func (s *OpenS1Server) registerOTARoutes(mux *http.ServeMux) {
 			logPath = openEngineErr
 		case "engine-reset": // the last restart of the chips on the way back to the stock engine
 			logPath = chipResetLog
+		case "flow": // the last flow test of the open engine: the extruder and every reading of the gauge
+			logPath = "/tmp/open-s1-flow.csv"
 		}
 		size := int64(32768) // the last part only: the whole log can be megabytes
 		if n, err := strconv.ParseInt(r.URL.Query().Get("bytes"), 10, 64); err == nil && n > 0 {

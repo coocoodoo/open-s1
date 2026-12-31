@@ -16,7 +16,7 @@ Since 1.2.0 there is also an **open motion engine** to try in its place, built f
 > [!WARNING]
 > This is an unofficial project, not made or supported by Anycubic. Installing it is at your own risk and may
 > affect your warranty. It is developed and used on one Kobra S1, with automated tests behind every change, and
-> **no other printer has run it yet**. Stay near the printer for the first prints.
+> **only one other printer is known to run it so far**. Stay near the printer for the first prints.
 
 ![Web page while printing](docs/images/web_printing.jpg)
 
@@ -30,8 +30,9 @@ Since 1.2.0 there is also an **open motion engine** to try in its place, built f
   flow calibration, ACE Pro slots and dryer, files, health.
 - **3D view** of the part in the colour of the loaded spool. It fills in layer by layer while printing.
 - **OrcaSlicer** connects as an Octo/Klipper printer (Moonraker and OctoPrint interfaces). Presets for it are in
-  [profiles](profiles) and in every release.
-- **ACE Pro:** picks the slot by material and colour, or lets you choose. Prints with several filaments, each at its
+  [profiles](profiles) and in every release. Its sync button takes over the material and colour of every ACE slot.
+- **ACE Pro:** say what is in each slot, on the printer or on the web page. A print gets its slot by material and
+  colour, or you choose. Prints with several filaments, each at its
   own temperature and flow value. Unloads without leaving loose loops on the spools.
 - **Automatic calibration:** each print starts with what it needs and nothing else. The nozzle is cleaned
   every time. The bed is measured only under the part and its purge line: about a minute for a small part, where the
@@ -71,12 +72,13 @@ showed. [`engine/OPEN_S1_CHANGES.md`](engine/OPEN_S1_CHANGES.md) lists every cha
 
 **It is an experiment.** On the one printer it has run on, it homes, heats, loads from the ACE Pro, printed 20 mm
 cubes from start to end and pulled the filament back, with Open S1's nozzle clean and the bed measured only under the
-part before the print. Flow calibration with the force sensor, continuing after a power cut and the vibration
-measurement are not in it: switch "flow" and "vibration" off in the automatic calibration while it runs. A print in
-two colours has not been tried with it.
+part before the print. Since 2026-12-30 it also has a flow test with the force sensor in the head and a vibration
+test, which so far have only run against a pretend printer. Continuing after a power cut is not in it. A print in two
+colours has not been tried with it.
 
 - Nothing starts it by itself. Under **System → Motion engine** on the web page you upload the engine's files
-  (`open-s1-engine_arm.tar.gz` of the release holds them: `gklib`, `libc_helper.so`, `VERSION`) and switch.
+  (`open-s1-engine_arm.tar.gz` of the release holds them: `gklib`, `libc_helper.so`, `VERSION`) and switch. Once the
+  files are there, the touchscreen can switch, too: **Settings → Print options**, second page.
 - The stock engine is never changed and always one step away: "Use stock engine", or switching the printer off and
   on, brings it back. If the open engine stops for any reason, the stock engine starts again within seconds.
 - After an emergency stop the printer needs a full power cycle (off at the switch, 15 seconds, on): see
@@ -91,7 +93,7 @@ You need a Kobra S1 that is already connected to your Wi-Fi, and a USB stick. Do
 [latest release](../../releases) and follow [docs/INSTALL.md](docs/INSTALL.md). Keep `Restore_Stock_KS1.swu` at hand:
 it brings the stock interface back, even without Wi-Fi.
 
-The current version is **1.4.0**, of 2026-12-30. [CHANGELOG.md](CHANGELOG.md) lists every version with its
+The current version is **1.4.1**, of 2026-12-30. [CHANGELOG.md](CHANGELOG.md) lists every version with its
 date and what changed.
 
 Developed against stock firmware 2.7.3.7. Other models and firmware versions are untested. The installer does not
@@ -153,7 +155,7 @@ the typeface Open S1 uses have their own licenses, see
 ## Credits
 
 The 0.6 mm presets start from the values of the official Kobra S1 and Kobra S1 Max profiles in
-[OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer).
+[OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer), the filament presets also from its generic ones.
 
 Built with [oksvg](https://github.com/srwiley/oksvg), [rasterx](https://github.com/srwiley/rasterx) and the Go
 project's libraries, and the Roboto typeface. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

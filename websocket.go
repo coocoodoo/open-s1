@@ -304,6 +304,17 @@ func (h *WSHub) handleRPC(c *WSClient, payload []byte) {
 		reply(s.buildWebcamsList(), "")
 	case "server.files.roots":
 		reply(s.buildFileRoots(), "")
+	case "server.database.list":
+		reply(map[string]any{"namespaces": s.databaseNamespaces(), "backups": []string{}}, "")
+	case "server.database.get_item":
+		ns, _ := req.Params["namespace"].(string)
+		key, _ := req.Params["key"].(string)
+		item, err := s.databaseItem(ns, key)
+		if err != nil {
+			reply(nil, err.Error())
+			break
+		}
+		reply(item, "")
 	case "server.files.list":
 		reply(s.listGcodeFiles(), "")
 	case "printer.info":

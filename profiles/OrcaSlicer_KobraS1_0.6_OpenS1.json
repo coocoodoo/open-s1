@@ -7,6 +7,7 @@
   "name": "Kobra S1 0.6 nozzle (OpenS1)",
   "printer_settings_id": "Kobra S1 0.6 nozzle (OpenS1)",
   "host_type": "octoprint",
+  "printer_agent": "moonraker",
   "print_host": "opens1.local:7125",
   "print_host_webui": "http://opens1.local",
   "gcode_flavor": "klipper",

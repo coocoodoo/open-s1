@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"os"
 	"strings"
@@ -58,6 +59,8 @@ type KlipperClient struct {
 	objects    []string
 	aceInfo    map[string]any
 	aceSlots   map[string]any
+
+	dryerSeconds map[int]bool // the ACEs that count the rest of the drying in seconds; guarded by mu
 
 	pendingMu sync.Mutex
 	pending   map[int64]chan KlipperResponse
@@ -499,7 +502,36 @@ func (kc *KlipperClient) mergeStatus(st map[string]any) {
 	kc.mu.Lock()
 	defer kc.mu.Unlock()
 	for k, v := range st {
+		if k == "filament_hub" {
+			kc.dryerMinutes(v)
+		}
 		kc.status[k] = v
+	}
+}
+
+// dryerMinutes makes minutes of the time the dryer has left. The ACE gives the length of the drying
+// in minutes and what is left of it in seconds, so more left than the whole can only be seconds.
+// Near the end that cannot be told any more, so it is remembered until the dryer stops.
+func (kc *KlipperClient) dryerMinutes(hub any) {
+	fh, _ := hub.(map[string]any)
+	hubs, _ := fh["filament_hubs"].([]any)
+	for i, h := range hubs {
+		m, _ := h.(map[string]any)
+		d, _ := m["dryer_status"].(map[string]any)
+		left, whole := toFloat(d["remain_time"]), toFloat(d["duration"])
+		if left <= 0 {
+			delete(kc.dryerSeconds, i)
+			continue
+		}
+		if whole > 0 && left > whole {
+			if kc.dryerSeconds == nil {
+				kc.dryerSeconds = map[int]bool{}
+			}
+			kc.dryerSeconds[i] = true
+		}
+		if kc.dryerSeconds[i] {
+			d["remain_time"] = math.Ceil(left / 60)
+		}
 	}
 }
 

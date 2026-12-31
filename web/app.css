@@ -284,8 +284,9 @@ canvas { width: 100%; background: var(--canvas-bg); border-radius: 8px; display:
 .legend-dot i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 
 .ace-slots-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.ace-slot { display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 0; }
 .ace-slot-card {
-  display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 10px 6px; min-width: 0;
+  width: 100%; display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 10px 6px; min-width: 0;
   border: none; border-radius: 10px; background: transparent; color: var(--text); font: inherit; cursor: pointer;
 }
 .ace-slot-card:hover, .ace-slot-card.current { background: var(--surface-alt); }
@@ -444,6 +445,10 @@ canvas { width: 100%; background: var(--canvas-bg); border-radius: 8px; display:
 .filament-row input { width: 72px; }
 .filament-row .swatch { width: 22px; height: 22px; border-radius: 50%; }
 .dialog-small { width: min(620px, calc(100vw - 32px)); }
+.swatches { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 8px; margin: 8px 0; }
+.swatches .swatch { width: 100%; height: 38px; margin: 0; border: 1px solid var(--border); border-radius: 9px; box-shadow: none; cursor: pointer; padding: 0; }
+.swatch.active { outline: 3px solid var(--accent); outline-offset: 2px; }
+.dialog-small input[type="color"] { width: 84px; height: 40px; padding: 3px; }
 .dialog-small p { margin: 0 0 6px; line-height: 1.5; }
 .dialog-small input { background: var(--input-bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font: inherit; }
 .flow-picks { display: grid; grid-template-columns: repeat(auto-fit, minmax(98px, 1fr)); gap: 8px; margin: 4px 0 10px; }

@@ -72,6 +72,8 @@ type S1Print struct {
 	auto_level int
 	resonance  int
 	flow       int
+	// the flow test waits for filament in the nozzle
+	flow_pending bool
 	// what the front end said is mounted
 	nozzle_diameter float64
 	material        string
@@ -113,7 +115,7 @@ func NewS1Print(config *ConfigWrapper) *S1Print {
 	self.gcode.Register_command("SDCARD_RESUME_PRINT", self.Cmd_SDCARD_RESUME_PRINT, false,
 		"Continue (enable=1) or drop (enable=0) a print that lost power")
 	self.gcode.Register_command("PA_AUTO_CALIBRATE", self.Cmd_PA_AUTO_CALIBRATE, false,
-		"Not part of this program yet")
+		"Measure pressure advance with the force gauge, over the waste chute")
 	self.gcode.Register_command("TOUCH_CHECK", self.Cmd_TOUCH_CHECK, false,
 		"Watch the nozzle's touch sensor for SECONDS (10) without moving: a tap on the nozzle must show")
 
@@ -130,6 +132,10 @@ func NewS1Print(config *ConfigWrapper) *S1Print {
 		s1_note_abort()
 		web_request.Send(map[string]interface{}{"aborting": true})
 		return nil, nil
+	})
+	self.printer.Register_event_handler("s1_hub:nozzle_filled", func([]interface{}) error {
+		self.flow_in_print()
+		return nil
 	})
 	self.printer.Register_event_handler("project:pre_cancel", func([]interface{}) error {
 		s1_note_abort()
@@ -152,6 +158,7 @@ func NewS1Print(config *ConfigWrapper) *S1Print {
 // Heaters and part fan go off, and a homed nozzle is lifted off the part.
 // Nothing in here may stop the program, so every failure is only noted.
 func (self *S1Print) handle_job_stopped([]interface{}) error {
+	self.flow_pending = false
 	step := func(what string, do func()) {
 		defer func() {
 			if err := recover(); err != nil {
@@ -197,7 +204,21 @@ func (self *S1Print) Get_status(eventtime float64) map[string]interface{} {
 		"flow":            self.flow,
 		"nozzle_diameter": self.nozzle_diameter,
 		"material":        self.material,
+		"tests":           self.tests(),
 	}
+}
+
+// tests names the measurements this program and this printer can do, for a
+// front end that also works with programs that cannot.
+func (self *S1Print) tests() []string {
+	out := []string{}
+	if gauge, _ := self.printer.Lookup_object("cs1237", nil).(*cs1237); gauge != nil {
+		out = append(out, "flow")
+	}
+	if self.has("SHAPER_CALIBRATE") {
+		out = append(out, "vibration")
+	}
+	return out
 }
 
 // ---- small helpers -------------------------------------------------------
@@ -286,7 +307,8 @@ func (self *S1Print) wait(name string, target float64, how int) bool {
 	toolhead := MustLookupToolhead(self.printer)
 	reactor := self.printer.Get_reactor()
 	eventtime := reactor.Monotonic()
-	for !self.printer.Is_shutdown() && !self.cancelled {
+	since := s1_abort_since(time.Now().UnixNano())
+	for !self.printer.Is_shutdown() && !self.cancelled && !s1_abort_requested(since) {
 		temp, _ := heater.Get_temp(eventtime)
 		if how == s1_wait_cool && temp <= target+s1_cool_margin {
 			break
@@ -300,7 +322,7 @@ func (self *S1Print) wait(name string, target float64, how int) bool {
 		toolhead.Get_last_move_time()
 		eventtime = reactor.Pause(eventtime + 0.5)
 	}
-	return !self.cancelled
+	return !self.cancelled && !s1_abort_requested(since)
 }
 
 func (self *S1Print) can_brush() bool {
@@ -385,6 +407,7 @@ func (self *S1Print) Cmd_G9111(argv interface{}) error {
 	brush := math.Max(touch, math.Min(s1_number(line, "wipeTemp", self.wipe_temp), nozzle))
 
 	self.cancelled = false
+	self.flow_pending = self.flow != 0
 	defer func() {
 		self.stage = ""
 		self.auto_level, self.resonance, self.flow = 0, 0, 0
@@ -434,9 +457,6 @@ func (self *S1Print) Cmd_G9111(argv interface{}) error {
 			self.gcode.Respond_info("Print start: no vibration sensor set up, skipped", true)
 		}
 	}
-	if self.flow != 0 {
-		self.gcode.Respond_info("Print start: flow calibration is not part of this program yet, skipped", true)
-	}
 	if self.auto_level != 0 && self.has("BED_MESH_CALIBRATE") {
 		self.say("measuring the bed")
 		self.run("BED_MESH_CALIBRATE")
@@ -455,6 +475,11 @@ func (self *S1Print) Cmd_G9111(argv interface{}) error {
 		self.run("M104 S%.0f", nozzle)
 		if !self.wait("extruder", nozzle, s1_wait_settle) {
 			return nil
+		}
+		// With an ACE the file's T command fills the nozzle, and the test
+		// comes after that (see handle_nozzle_filled).
+		if hub, _ := self.printer.Lookup_object("filament_hub", nil).(*S1Hub); hub == nil || !hub.connected() {
+			self.flow_in_print()
 		}
 		if self.can_brush() {
 			self.run("WIPE_ENTER\nWIPE_NOZZLE\nWIPE_EXIT")
@@ -511,10 +536,6 @@ func (self *S1Print) Cmd_SDCARD_RESUME_PRINT(argv interface{}) error {
 		panic("There is no interrupted print to continue: this program keeps no power loss record yet")
 	}
 	return nil
-}
-
-func (self *S1Print) Cmd_PA_AUTO_CALIBRATE(argv interface{}) error {
-	panic("PA_AUTO_CALIBRATE: flow calibration with the force sensor is not part of this program yet")
 }
 
 // Cmd_TOUCH_CHECK proves the nozzle's touch sensor without moving

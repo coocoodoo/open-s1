@@ -56,9 +56,29 @@ which this printer does not have.
 On the web page, under **Calibrate**, check that the fitted nozzle is the one in the printer. Files sliced for another
 size are refused.
 
+### What is in each ACE slot, and OrcaSlicer's sync button
+
+The ACE only knows spools that have a tag it can read. For every other spool, say what it is:
+
+- **On the printer:** the spool symbol on the left, then the pencil under the slot. Choose the material and the
+  colour, and press **Save**. *Darker* and *Lighter* change the colour a little at a time.
+- **On the web page:** **Device**, ACE Pro, **Change** under the slot.
+
+OrcaSlicer takes both over from the printer with the sync button next to **Filament** (tested with OrcaSlicer 2.5.5).
+The button is only there when the printer preset has **Printer Agent** set to *Moonraker*. The profiles of version
+1.4.1 and later have it. With an older one, either import it again and enter the address again, or set it yourself:
+printer settings, **Basic information**, with the settings of the *Advanced* mode shown.
+
+With a 0.6 mm nozzle OrcaSlicer takes the filament presets of [profiles/0.6_nozzle](../profiles/0.6_nozzle), for
+example *PLA Silk @OpenS1 0.6*. Import those of version 1.4.1 or later: the ones before have no id that OrcaSlicer
+could find them by, and it takes its own *Generic* ones then and says so. Materials that have no preset there, and all
+of them with another nozzle, get the *Generic* one.
+
 ### Which ACE slot is used?
 
-The slot is chosen by material, then by colour. If a slot has no material set, it cannot be checked: a print with one
+The slot is chosen by material, then by colour. Silk and matte count as well when the name of the filament preset says
+so. A colour that is exactly the one of a slot, as after the sync button, goes before the spool that is already loaded.
+If a slot has no material set, it cannot be checked: a print with one
 colour then uses the spool that is already loaded, otherwise the first filled slot. You can choose another slot in the
 print dialog.
 
@@ -75,6 +95,8 @@ Before each print the printer does what is needed and nothing else:
 - **Skip calibration** appears on both screens while it runs. The step in progress is finished, the rest is left out.
 - In the print dialog, choose **Skip** for one print, or **My choice** to decide yourself what runs before every print.
 - Single steps can be turned off under **Print options**.
+- **Print options** on the touchscreen has a second page to change between Anycubic's motion engine and the open one.
+  With an open engine from before 2026-12-30, flow and vibration are left out by themselves.
 
 Before leveling the printer cleans the nozzle: it wipes it hot over the brush, moves quickly to the back of the plate,
 presses it down lightly and lets it cool there with a few slow strokes. That place is in the middle, between the area for prints and the purge line. Marks

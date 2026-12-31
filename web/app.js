@@ -495,7 +495,7 @@ async function pollState() {
       const h0 = hubs[0];
       const ds = h0.dryer_status || {};
       const drying = !!(ds.status && ds.status !== 'stop');
-      const dryTxt = drying ? `Drying ${ds.target_temp}°C (${ds.remain_time || 0}m left)` : 'Dryer Standby';
+      const dryTxt = drying ? `Drying ${ds.target_temp}°C (${Math.floor((ds.remain_time || 0) / 60)}h ${Math.round(ds.remain_time || 0) % 60}m left)` : 'Dryer Standby';
       const slotsTxt = (h0.slots || []).map(s => `S${s.index + 1}: ${s.type || '?'} (${s.status})`).join(' · ');
       aceEl.textContent = `${h0.filament_model || 'ACE Pro'} — ${dryTxt}${h0.temp ? ' · Chamber ' + h0.temp + '°C' : ''}`;
       if (railAce) railAce.textContent = drying ? `Drying ${ds.target_temp}°C` : 'ACE Pro · 4 Slots';
@@ -504,6 +504,7 @@ async function pollState() {
         db.textContent = drying ? `Drying ${ds.target_temp}°C` : 'Dryer Standby';
         db.className = 'pill ' + (drying ? 'pill-green' : 'pill-neutral');
       }
+      loadKinds();
       renderSpools(h0, data.ace.hub_status);
     } else if (data.ace && data.ace.connected !== false && Object.keys(data.ace).length > 0) {
       aceEl.textContent = 'ACE Pro Connected (4 Slots Ready)';

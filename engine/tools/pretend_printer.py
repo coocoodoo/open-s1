@@ -30,6 +30,16 @@ Like the real chips it shuts down on a heater left on without refresh, a
 temperature reading out of range, or a move scheduled in the past.  That
 is the point: an engine that would trip the real chips trips here first.
 
+The head carries two sensors that follow the motor steps the engine sends:
+
+  * the vibration sensor sits on a frame that rings (RING_X=44.2 and
+    RING_Y=39.8 Hz, RING_DAMPING=0.08).  ACCEL=sc7a20 plugs in the other
+    kind of sensor, ACCEL=none one that does not answer.
+  * the gauge also feels the pressure in the nozzle, which follows the
+    extruder with a delay (PA_TRUE=0.030 s between 1 and 6 mm/s of
+    filament, PA_THIN=0.6 for plastic that thins, 1 for a plain liquid;
+    PA_NOISE=300 counts).  Without filament in the head there is none.
+
 Nothing here comes from Anycubic's firmware: the wire format is Klipper's
 (GPLv3, https://www.klipper3d.org/Protocol.html) and the rest is a model.
 """
@@ -269,6 +279,82 @@ class Gauge:
         self.pin = d < self.sens or d > -self.sens
 
 
+class Trace:
+    """What the motors did, in slices of half a millisecond."""
+    SLICE = 0.0005
+
+    def __init__(self):
+        self.on, self.mm = False, {}
+
+    def add(self, t, mm):
+        k = int(t / self.SLICE)
+        self.mm[k] = self.mm.get(k, 0.0) + mm
+
+    def take(self, k):
+        return self.mm.pop(k, 0.0)
+
+
+class Ringing:
+    """The head on a frame that gives way: one spring for X, one for Y."""
+
+    def __init__(self):
+        env = os.environ.get
+        d = float(env("RING_DAMPING") or 0.08)
+        self.axes = [[2 * math.pi * float(env("RING_X") or 44.2), d, 0.0, 0.0, 0.0, 0.0],
+                     [2 * math.pi * float(env("RING_Y") or 39.8), d, 0.0, 0.0, 0.0, 0.0]]
+        self.k = None
+
+    def start(self, now):
+        self.k = int(now / Trace.SLICE)
+        for ax in self.axes:
+            ax[2:] = [0.0, 0.0, 0.0, 0.0]  # head, its speed, motor, its speed
+
+    def until(self, t, traces):
+        """Go on to the time t; says how the head is accelerated there."""
+        acc = [0.0, 0.0]
+        dt, end = Trace.SLICE, int(t / Trace.SLICE)
+        while self.k < end:
+            a, b = traces["a"].take(self.k), traces["b"].take(self.k)
+            for i, moved in ((0, (a + b) / 2), (1, (a - b) / 2)):
+                ax = self.axes[i]
+                ax[4] += moved
+                ax[5] += (moved / dt - ax[5]) * dt / 0.002
+                acc[i] = ax[0] ** 2 * (ax[4] - ax[2]) + 2 * ax[1] * ax[0] * (ax[5] - ax[3])
+                ax[3] += acc[i] * dt
+                ax[2] += ax[3] * dt
+            self.k += 1
+        return acc
+
+
+class Melt:
+    """The pressure in the nozzle, as the length of filament it holds back."""
+
+    def __init__(self):
+        env = os.environ.get
+        self.n = float(env("PA_THIN") or 0.6)
+        k = float(env("PA_TRUE") or 0.030)
+        self.stiff = k * 5.0 / (6.0 ** self.n - 1.0)
+        self.counts = 60000.0 / (self.stiff * 6.0 ** self.n)
+        self.noise = float(env("PA_NOISE") or 300.0)
+        self.held, self.k = 0.0, None
+
+    def until(self, t, trace, filament):
+        dt, end = Trace.SLICE, int(t / Trace.SLICE)
+        if self.k is None or end - self.k > 20000:
+            self.k = end - 1
+        while self.k < end:
+            mm = trace.take(self.k)
+            if filament:
+                self.held += mm
+                for _ in range(4):
+                    out = (max(self.held, 0.0) / self.stiff) ** (1.0 / self.n)
+                    self.held = max(0.0, self.held - out * dt / 4)
+            else:
+                self.held = 0.0
+            self.k += 1
+        return self.held * self.counts + random.gauss(0.0, self.noise)
+
+
 class World:
     """The parts of the printer the chips are wired to."""
 
@@ -286,6 +372,8 @@ class World:
         self.events, self.touches = [], []
         self.deepest_press = 0.0
         self.path = None  # the filament model of the pretend ACE, if there is one
+        self.trace = {"a": Trace(), "b": Trace(), "e": Trace()}
+        self.ringing, self.melt = Ringing(), Melt()
         self.cutter_down, self.cutter_presses, self.cutter_low_y = False, 0, None
 
     def bed_z(self, x=None, y=None):
@@ -465,7 +553,9 @@ class Chip:
         self.tmc_tx_count = 0
         self.tmc_faults = {"tx": 0, "injected": 0, "overlap": 0}
         self.gauge_oid = None
+        self.gauge_report = None  # [ticks between two, clock of the next]
         self.resets = []
+        self.accel = None
 
     # ---- clock ---------------------------------------------------------
     def clock(self, now):
@@ -739,6 +829,11 @@ class Chip:
         move = s.queue[0]
         sign = 1 if move[3] else -1
         s.pos += sign * n
+        trace = self.world.trace.get(s.role)
+        if trace and trace.on:
+            mm = (-sign if s.invert else sign) * s.mm
+            for k in range(s.done + 1, s.done + n + 1):
+                trace.add(self.t0 + s.step_time(k) / self.freq, mm)
         if s.role:
             self.world.move(s.role, (-sign if s.invert else sign) * n * s.mm)
         s.done += n
@@ -976,23 +1071,105 @@ class Chip:
         del self.resets[:-12]
 
     def cmd_start_cs1237_report(self, a, now, now64):
-        pass
+        trace = self.world.trace["e"]
+        trace.on, trace.mm = bool(a["enable"]), {}
+        self.world.melt.k = None
+        self.gauge_report = [a["ticks"], now64 + a["ticks"]] if a["enable"] else None
+
+    def run_gauge_report(self, now, now64):
+        while self.gauge_report and self.gauge_report[1] <= now64:
+            t = self.t0 + self.gauge_report[1] / self.freq
+            self.gauge_report[1] += self.gauge_report[0]
+            w = self.world
+            raw = 0
+            if w.gauge.on:
+                raw = int(-250000 - Gauge.STIFF * w.press() - w.melt.until(t, w.trace["e"], w.button("switch")))
+            self.send("cs1237_state", oid=self.gauge_oid, adc=raw & 0xFFFFFFFF, raw=raw & 0xFFFFFFFF, state=0)
 
     def cmd_query_cs1237_diff(self, a, now, now64):
         self.send("cs1237_diff", oid=a["oid"], diff=0, raw=0)
 
+    # The vibration sensor hangs on the SPI wires of the head's chip.
+    def cmd_config_lis2dw12(self, a, now, now64):
+        kind = os.environ.get("ACCEL") or "lis2dw12"
+        # who it says it is, samples a second (never quite the round number),
+        # mm/s^2 for one count, the bits that carry something, the kind the
+        # chip's program has to be told
+        spec = {"lis2dw12": (0x44, 396.0, 9806.65 / 16384, ~3, 0),
+                "sc7a20": (0x11, 1466.0, 9806.65 / 2048, ~15, 2), "none": (0xFF, 400.0, 1.0, ~0, 0)}[kind]
+        self.accel = {"oid": a["oid"], "spi": a["spi_oid"], "spec": spec, "regs": {0x0F: spec[0]}, "kind": 0,
+                      "start": None, "n": 0, "seq": 0, "data": bytearray()}
+
+    def cmd_set_lis2dw12_chip_type(self, a, now, now64):
+        self.accel["kind"] = a["lis_chip_type"]
+
     def cmd_spi_transfer(self, a, now, now64):
-        self.send("spi_transfer_response", oid=a["oid"], response=bytes(len(a["data"])))
+        data, back = bytes(a["data"]), bytes(len(a["data"]))
+        ax = self.accel
+        if ax and ax["spi"] == a["oid"] and data[0] & 0x80:
+            back = bytes([0]) + bytes(ax["regs"].get((data[0] & 0x3F) + i, 0) for i in range(len(data) - 1))
+        self.send("spi_transfer_response", oid=a["oid"], response=back)
 
     def cmd_spi_send(self, a, now, now64):
-        pass
+        data, ax = bytes(a["data"]), self.accel
+        if ax and ax["spi"] == a["oid"] and len(data) == 2 and data[0] != 0x0F:
+            ax["regs"][data[0] & 0x3F] = data[1]
+
+    def accel_ready(self):
+        """Do the registers say what the sensor needs to run?"""
+        g, kind = self.accel["regs"].get, self.accel["spec"][4]
+        if self.accel["kind"] != kind:
+            return False
+        if kind == 2:
+            return g(0x20) == 0x87 and g(0x24) == 0x40 and g(0x23) == 0x30
+        return g(0x20, 0) >> 4 == 7 and g(0x2E, 0) & 0xE0 == 0xC0
 
     def cmd_query_lis2dw12(self, a, now, now64):
-        pass
+        ax = self.accel
+        if not a["rest_ticks"]:
+            self.run_accel(now)
+            if ax["start"] is not None and ax["data"]:
+                self.accel_block()
+            ax["start"] = None
+            for role in ("a", "b"):
+                self.world.trace[role].on, self.world.trace[role].mm = False, {}
+            self.cmd_query_lis2dw12_status(a, now, now64)
+            return
+        if not self.accel_ready():
+            self.log(f"{self.name}: the vibration sensor was started without its settings: {ax['regs']}, kind {ax['kind']}")
+        ax["start"], ax["n"], ax["seq"], ax["data"] = now, 0, 0, bytearray()
+        for role in ("a", "b"):
+            self.world.trace[role].on, self.world.trace[role].mm = True, {}
+        self.world.ringing.start(now)
+
+    def accel_block(self):
+        ax = self.accel
+        self.send("lis2dw12_data", oid=ax["oid"], sequence=ax["seq"] & 0xFFFF, data=bytes(ax["data"]))
+        ax["data"], ax["seq"] = bytearray(), ax["seq"] + 1
+
+    def run_accel(self, now):
+        ax = self.accel
+        if not ax or ax["start"] is None or not self.accel_ready():
+            return
+        _, rate, scale, bits, _ = ax["spec"]
+        # 20 ms behind: the other chip's steps of that moment are in by then
+        while ax["start"] + (ax["n"] + 1) / rate <= now - 0.02:
+            ax["n"] += 1
+            x, y = self.world.ringing.until(ax["start"] + ax["n"] / rate, self.world.trace)
+            # the sensor lies on its side: its Y is the printer's Z
+            raw = [max(-32768, min(32767, int((v + random.gauss(0, 40)) / scale))) & bits & 0xFFFF
+                   for v in (x, 9806.65, y)]
+            ax["data"] += bytes([v & 0xFF for v in raw] + [v >> 8 for v in raw])
+            if len(ax["data"]) == 48:
+                self.accel_block()
 
     def cmd_query_lis2dw12_status(self, a, now, now64):
-        self.send("lis2dw12_status", oid=a["oid"], clock=now64 & 0xFFFFFFFF, query_ticks=0,
-                  next_sequence=0, buffered=0, fifo=0, limit_count=0)
+        ax = self.accel
+        waiting = 0
+        if ax["start"] is not None:
+            waiting = max(0, int((now - ax["start"]) * ax["spec"][1]) - ax["n"])
+        self.send("lis2dw12_status", oid=a["oid"], clock=now64 & 0xFFFFFFFF, query_ticks=1500,
+                  next_sequence=ax["seq"] & 0xFFFF, buffered=len(ax["data"]), fifo=min(waiting, 31), limit_count=0)
 
     def cmd_query_ota_local_info(self, a, now, now64):
         self.send("ota_local_info", oid=a["oid"], flag=0, crc32=0, version_major=1, version_minor=4,
@@ -1046,6 +1223,8 @@ class Chip:
             self.run_trsyncs(now, now64)
             self.run_outs(now, now64)
             self.run_buttons(now)
+            self.run_gauge_report(now, now64)
+            self.run_accel(now)
         self.run_adcs(now, now64)
         self.run_tmc(now)
         self.flush()

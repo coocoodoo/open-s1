@@ -2405,6 +2405,11 @@ func (self *S1Hub) change_to(slot int, resumed bool) {
 	if text == "" {
 		self.ace("start_feed_assist", map[string]interface{}{"index": index})
 		text = self.sweep_filament(index)
+		if text == "" && !self.stopped() {
+			// Hot, full, over the waste chute, and the ACE pushes along: the
+			// place for a test that was asked for (extras_s1_flow.go).
+			self.printer.Send_event("s1_hub:nozzle_filled", nil)
+		}
 		self.ace("stop_feed_assist", map[string]interface{}{"index": index})
 		self.wait_ready(20)
 	}

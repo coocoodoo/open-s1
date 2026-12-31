@@ -7,6 +7,8 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -176,7 +178,14 @@ func (s *OpenS1Server) calibrationPlan(a *GcodeAnalysis, fp PrintFootprint, spoo
 	if mode == calSkip {
 		return steps
 	}
-	add := func(id, title, why string, minutes int) { steps = append(steps, calStep{id, title, why, minutes}) }
+	// The first open engines had no flow test and no vibration test.
+	needs := map[string]string{"flow": "flow", "flow_engine": "flow", "vibration": "vibration"}
+	add := func(id, title, why string, minutes int) {
+		if test := needs[id]; test != "" && !s.engineCan(test) {
+			return
+		}
+		steps = append(steps, calStep{id, title, why, minutes})
+	}
 	level := func(why string) {
 		if nodes, _ := s.bedCheckNodes(fp, a.BedTemp); len(nodes) > 0 { // 3 seconds for each touch
 			minutes := 1 + len(nodes)/20
@@ -419,6 +428,9 @@ func (s *OpenS1Server) measureVibration() error {
 		if err := s.klipper.RunGcode("SAVE_CONFIG"); err != nil {
 			return err
 		}
+		if err := s.shareShaper(); err != nil {
+			log.Printf("[calibrate] the vibration values were not kept for Anycubic's engine: %v", err)
+		}
 		if len(got) == 0 { // the engine did not say; read what it saved
 			now := s.savedConfig("input_shaper")
 			for _, axis := range []string{"x", "y"} {
@@ -436,6 +448,56 @@ func (s *OpenS1Server) measureVibration() error {
 		d.Shaper = ShaperCal{At: time.Now().Unix(), Hours: s.printHours(), X: got["x"], Y: got["y"]}
 	})
 	return nil
+}
+
+// shareShaper hands the vibration values the open engine has just saved to Anycubic's engine as
+// well. The open engine works in a folder of its own, with a copy of the settings that is made
+// anew at every switch, so without this its measurement would be gone after the next one. The
+// frame of the printer is the same for both.
+func (s *OpenS1Server) shareShaper() error {
+	if s.whichEngine() != "open" {
+		return nil
+	}
+	const name, section = "printer_mutable.cfg", "input_shaper"
+	read := func(path string) (map[string]any, error) {
+		doc := map[string]any{}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return nil, fmt.Errorf("%s: %v", path, err)
+		}
+		return doc, nil
+	}
+	from, err := read(filepath.Join(s.openEngineDir(), name))
+	if err != nil {
+		return err
+	}
+	values, _ := from[section].(map[string]any)
+	if len(values) == 0 {
+		return errors.New("the open engine saved none")
+	}
+	path := filepath.Join(filepath.Dir(s.printerCfg), name)
+	to, err := read(path)
+	if errors.Is(err, os.ErrNotExist) {
+		to = map[string]any{}
+	} else if err != nil {
+		return err // not a file to write over
+	}
+	old, _ := to[section].(map[string]any)
+	if old == nil {
+		old = map[string]any{}
+	}
+	for k, v := range values {
+		old[k] = v
+	}
+	to[section] = old
+	raw, err := json.Marshal(to)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, raw)
 }
 
 // =============================================================================
