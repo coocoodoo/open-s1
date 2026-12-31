@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.2 (2026-12-30)
+
+- **What you say is in a slot counts for both motion engines.** Each engine keeps a list of its own, and after switching
+  the printer off and on it is always Anycubic's that runs: a slot that was set while the open engine ran had its old
+  material and colour again. Open S1 remembers your choice now and tells the other engine.
+
 ## 1.4.1 (2026-12-30)
 
 - **Say what is in each ACE slot, on the printer.** On the filament page every slot has a pencil: choose the material

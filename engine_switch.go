@@ -381,6 +381,7 @@ func (s *OpenS1Server) watchEngine(every time.Duration) {
 				s.askEngineTests()
 			}
 		}
+		s.tellSlots()
 	}
 }
 

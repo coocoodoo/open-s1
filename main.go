@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-const OpenS1Version = "1.4.1"
+const OpenS1Version = "1.4.2"
 
 //go:embed web/*
 var webFS embed.FS
@@ -45,6 +45,7 @@ type OpenS1Server struct {
 	resume      resumeOffer
 	history     *HistoryService
 	cal         *CalMemory
+	slots       *slotMemory // what the user said is in the slots
 	job         jobCal
 	clock       jobClock
 	notices     noticeBoard
@@ -160,6 +161,7 @@ func main() {
 	srv.history = NewHistoryService(srv, *otaDir)
 	srv.hms.fixCounts(srv.history)
 	srv.cal = NewCalMemory(*otaDir)
+	srv.slots = newSlotMemory(*otaDir)
 	srv.klipper.onScriptDone = srv.noteMesh
 	srv.vision.repairInterrupted()
 	removeStaleUploads(*gcodeDir)

@@ -170,7 +170,7 @@ func tint(c [3]int, up bool) [3]int {
 	return c
 }
 
-// setSlotFilament tells the engine what is in a slot. It keeps this through a restart.
+// setSlotFilament tells the engine what is in a slot, and remembers it for the other engine.
 func (s *OpenS1Server) setSlotFilament(slot int, kind string, color [3]int) error {
 	k, _ := kindOf(kind)
 	if k.Name == "" {
@@ -192,14 +192,30 @@ func (s *OpenS1Server) setSlotFilament(slot int, kind string, color [3]int) erro
 	if _, ok := findSlot(s.klipper.GetStatusSnapshot(), slot); !ok {
 		return fmt.Errorf("there is no slot %d", slot+1)
 	}
+	if err := s.sendSlot(slot, k.Name, color); err != nil {
+		return err
+	}
+	s.slots.note(slot, slotNote{Type: k.Name, Color: color}, s.whichEngine())
+	s.klipper.pollOnce() // so that every screen shows it at once
+	return nil
+}
+
+func (s *OpenS1Server) sendSlot(slot int, kind string, color [3]int) error {
 	_, err := s.klipper.Call("filament_hub/set_filament_info", map[string]any{
-		"id": slot / 4, "index": slot % 4, "type": k.Name,
+		"id": slot / 4, "index": slot % 4, "type": kind,
 		"color": map[string]int{"R": color[0], "G": color[1], "B": color[2]},
 	}, 5*time.Second)
 	if err != nil {
 		return errors.New(ExplainEngineError(err))
 	}
-	s.klipper.pollOnce() // so that every screen shows it at once
+	return nil
+}
+
+func (s *OpenS1Server) sendSpoolTag(slot int) error {
+	_, err := s.klipper.Call("filament_hub/filament_recognition", map[string]any{"id": slot / 4, "index": slot % 4}, 5*time.Second)
+	if err != nil {
+		return errors.New(ExplainEngineError(err))
+	}
 	return nil
 }
 
@@ -212,9 +228,10 @@ func (s *OpenS1Server) useSpoolTag(slot int) error {
 	if !sl.Tagged {
 		return fmt.Errorf("the spool in slot %d has no tag that the ACE can read", slot+1)
 	}
-	if _, err := s.klipper.Call("filament_hub/filament_recognition", map[string]any{"id": slot / 4, "index": slot % 4}, 5*time.Second); err != nil {
-		return errors.New(ExplainEngineError(err))
+	if err := s.sendSpoolTag(slot); err != nil {
+		return err
 	}
+	s.slots.note(slot, slotNote{Tag: true}, s.whichEngine())
 	s.klipper.pollOnce()
 	return nil
 }

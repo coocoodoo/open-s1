@@ -679,6 +679,7 @@ func newTestServer(t *testing.T, status map[string]any) (*OpenS1Server, *fakeEng
 	srv.vision = NewVisionService(srv, dir)
 	srv.hms = NewHMSService(srv, dir)
 	srv.cal = NewCalMemory(dir)
+	srv.slots = newSlotMemory(dir)
 	srv.klipper.onScriptDone = srv.noteMesh
 	srv.klipper.reconnect = 20 * time.Millisecond
 	srv.settings.Update(func(c *OpenS1Settings) { c.AutoCalibrate = false }) // see calibrate_test.go
