@@ -41,6 +41,7 @@ type VirtualSD struct {
 	Cmd_from_sd        bool
 	job_fresh          bool
 	Next_file_position int
+	After_line         func() // called after each line of the file, once File_position is behind it
 	Work_timer         *ReactorTimer
 	On_error_gcode     interface{}
 	Gcode              *GCodeDispatch
@@ -57,6 +58,8 @@ type VirtualSD struct {
 	// commands a print file may use besides G, M and T words; nil when the
 	// config has no white_lists option and every line is passed on
 	white_list map[string]bool
+	// extras_s1_layers.go
+	pause_layers map[int]bool
 }
 
 func NewVirtualSD(config *ConfigWrapper) *VirtualSD {
@@ -96,6 +99,8 @@ func NewVirtualSD(config *ConfigWrapper) *VirtualSD {
 		false, cmd_SDCARD_RESET_FILE_help)
 	self.Gcode.Register_command("SDCARD_PRINT_FILE", self.Cmd_SDCARD_PRINT_FILE,
 		false, cmd_SDCARD_PRINT_FILE_help)
+	webhooks := self.Printer.Load_object(config, "webhooks", object.Sentinel{}).(*WebHooks)
+	webhooks.Register_endpoint("s1/pause_at", self.handle_pause_at)
 	return self
 }
 
@@ -197,6 +202,9 @@ func (self *VirtualSD) Get_status(eventtime float64) map[string]interface{} {
 		"is_active":     self.Is_active(),
 		"file_position": self.File_position,
 		"file_size":     self.File_size,
+		"current_layer": self.currLayer,
+		"total_layer":   self.layerCount,
+		"pause_layers":  self.pause_list(),
 	}
 }
 func (self *VirtualSD) File_path() string {
@@ -366,6 +374,7 @@ func (self *VirtualSD) Load_file(gcmd *GCodeCommand, filename string, check_subd
 	self.File_position = 0
 	self.File_size = fsize
 	self.job_fresh = true
+	self.layerCount, self.currLayer, self.pause_layers = layer_total(_file, fsize), 0, nil
 	self.Print_stats.Set_current_file(strings.Trim(filename, "\""))
 	return nil
 }
@@ -529,7 +538,8 @@ func (self *VirtualSD) Work_handler(eventtime float64) float64 {
 
 		isBreak := false
 
-		if self.line_allowed(line) {
+		line = self.note_layer(line)
+		if line == "PAUSE" || self.line_allowed(line) {
 			self.tryCatchWork_handler1(line, &error_message, &isBreak)
 		}
 		if isBreak {
@@ -556,6 +566,8 @@ func (self *VirtualSD) Work_handler(eventtime float64) float64 {
 			}
 			lines = []string{}
 			partial_input = ""
+		} else if self.After_line != nil {
+			self.After_line()
 		}
 	}
 

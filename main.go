@@ -9,6 +9,7 @@ import (
 	"flag"
 	"io/fs"
 	"log"
+	"mime"
 	"net/http"
 	"os"
 	"os/signal"
@@ -20,7 +21,7 @@ import (
 	"time"
 )
 
-const OpenS1Version = "1.4.2"
+const OpenS1Version = "1.5.0"
 
 //go:embed web/*
 var webFS embed.FS
@@ -53,6 +54,12 @@ type OpenS1Server struct {
 	notify      *Notifier // messages to a phone
 	pause       pauseWatch
 	firstLayer  firstLayerWatch
+	hubTold     hubTold
+	spools      *spoolBook
+	spoolCheck  spoolCheck
+	pauses      *pausePlan
+	auth        *webAuth
+	layerCheck  layerCheck
 	slack       slackWatch
 	tune        tuneWatch
 	engineMu    sync.Mutex
@@ -73,6 +80,11 @@ type OpenS1Server struct {
 	wifiBusy  atomic.Bool // a change of network is being tried
 	wifi      wifiState
 	updates   *updateService
+	extras    extraWatch   // light and air filter around a print
+	queue     *printList   // what is printed next, and a print for later
+	guide     unclogGuide  // the helper for a clogged nozzle
+	lock      *screenLock  // the PIN of the touchscreen
+	outside   *outsideDoor // the way in from outside the home network
 }
 
 func (s *OpenS1Server) registerAllRoutes(mux *http.ServeMux) {
@@ -90,12 +102,20 @@ func (s *OpenS1Server) registerAllRoutes(mux *http.ServeMux) {
 	s.registerJobRoutes(mux)
 	s.registerHostRoutes(mux)
 	s.registerResumeRoutes(mux)
+	s.registerSpoolRoutes(mux)
+	s.registerPauseRoutes(mux)
+	s.registerAuthRoutes(mux)
+	s.registerBackupRoutes(mux)
 	s.registerHistoryRoutes(mux)
 	s.registerAutoCalibrationRoutes(mux)
 	s.registerNoticeRoutes(mux)
 	s.registerNotifyRoutes(mux)
 	s.registerScreenRoutes(mux)
 	s.registerUpdateRoutes(mux)
+	s.registerQueueRoutes(mux)
+	s.registerUnclogRoutes(mux)
+	s.registerLockRoutes(mux)
+	s.registerOutsideRoutes(mux)
 }
 
 func main() {
@@ -162,6 +182,12 @@ func main() {
 	srv.hms.fixCounts(srv.history)
 	srv.cal = NewCalMemory(*otaDir)
 	srv.slots = newSlotMemory(*otaDir)
+	srv.spools = newSpoolBook(*otaDir)
+	srv.pauses = newPausePlan(*otaDir)
+	srv.auth = newWebAuth(*otaDir)
+	srv.queue = newPrintList(*otaDir)
+	srv.lock = newScreenLock(*otaDir)
+	srv.outside = newOutsideDoor(srv, *otaDir)
 	srv.klipper.onScriptDone = srv.noteMesh
 	srv.vision.repairInterrupted()
 	removeStaleUploads(*gcodeDir)
@@ -206,11 +232,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("embedded web fs error: %v", err)
 	}
+	_ = mime.AddExtensionType(".webmanifest", "application/manifest+json")
 	fileServer := http.FileServer(http.FS(subWeb))
 	mux.Handle("/", fileServer)
 
-	handler := corsMiddleware(srv.noteUse(mux))
+	handler := corsMiddleware(srv.requirePassword(srv.noteUse(mux)))
 	srv.web.setHandler(handler)
+	srv.outside.handler = mux
+	go srv.outside.run(ctx)
 
 	startHTTP := func(addr string, label string) *http.Server {
 		if addr == "" {
@@ -250,6 +279,7 @@ func main() {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
 	log.Printf("[opens1] shutting down...")
+	setBacklight(100) // whatever comes next must be seen
 	cancel()
 
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)

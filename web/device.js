@@ -72,13 +72,52 @@ function renderJob(data) {
   $('btnSkip').hidden = !busy || job.state === 'preparing';
   $('btnFiles').hidden = busy;
 
+  $('pauseWhy').hidden = !job.why;
+  $('pauseWhy').textContent = job.why || '';
+  $('pauseRow').hidden = !busy || !!job.task || !job.layers;
+  $('pauseLayer').max = job.layers || '';
+  pausesNow = job.pause_at || [];
+  const chips = pauseChips(pausesNow, 'removePause');
+  if ($('pauseList').innerHTML !== chips) $('pauseList').innerHTML = chips;
+
   document.title = busy ? (job.task ? '' : pct + '% ') + shortName(job.file) : 'Open S1 · Kobra S1';
   renderResume(data);
+  renderQueueBox(data);
+  renderExtras(data.settings);
   renderCalibration(data);
   fillTestSources(data);
   showJobModel(job, hasJob && !job.task);
   const gm = (data.status && data.status.gcode_move) || {}, p = gm.gcode_position;
   jobView.setHead(busy && job.state === 'printing' && job.layer > 0 && p ? [p[0], p[1], p[2]] : null);
+}
+
+// Layers to pause before: of the running print, and of the one in the dialog.
+let pausesNow = [], dialogPauses = [];
+const pauseChips = (list, fn) => list.map(n => `<button class="pause-chip" onclick="${fn}(${Number(n)})" title="Take it off the list">${Number(n)} &times;</button>`).join('');
+
+async function setPauses(layers) {
+  const r = await apiPost('/opens1/pause_at', { layers });
+  toast(r.error ? r.error.message : r.layers.length ? `The print pauses before layer ${r.layers.join(', ')}` : 'The print does not pause');
+  pollState();
+}
+function addPause() {
+  const n = Number($('pauseLayer').value);
+  if (!n) { toast('Enter the number of a layer'); return; }
+  $('pauseLayer').value = '';
+  setPauses([...pausesNow, n]);
+}
+const removePause = n => setPauses(pausesNow.filter(x => x !== n));
+
+function addDialogPause() {
+  const n = Number($('dialogLayer').value);
+  if (n < 2) { toast('Move the slider to the layer first'); return; }
+  if (!dialogPauses.includes(n)) dialogPauses = [...dialogPauses, n].sort((a, b) => a - b);
+  showDialogPauses();
+}
+function removeDialogPause(n) { dialogPauses = dialogPauses.filter(x => x !== n); showDialogPauses(); }
+function showDialogPauses() {
+  $('dialogPauses').hidden = !dialogPauses.length;
+  $('dialogPauses').innerHTML = '<span>Pause before layer</span>' + pauseChips(dialogPauses, 'removeDialogPause');
 }
 
 async function showJobModel(job, hasJob) {
@@ -234,12 +273,12 @@ function renderSpools(hub, status) {
   const cur = String(status.current_filament || '');
   const html = (hub.slots || []).map(s => {
     const i = Number(s.index), empty = !s.status || s.status === 'empty';
-    const loaded = !Number(status.ext_spool) && cur === `${hub.id || 0}-${i}`;
+    const loaded = !Number(status.ext_spool) && cur === `${hub.id || 0}-${i}`, at = (hub.id || 0) * 4 + i;
     const rgb = !empty && s.color && s.color.length >= 3 ? s.color.slice(0, 3) : null;
-    return `<div class="ace-slot"><button class="ace-slot-card${loaded ? ' current' : ''}" onclick="aceSlotSwitch(${i})" title="Load slot ${i + 1}">
+    return `<div class="ace-slot"><button class="ace-slot-card${loaded ? ' current' : ''}" onclick="aceSlotSwitch(${i})" title="Load slot ${at + 1}">
       <span class="ace-slot-mat">${esc(empty ? 'Empty' : kindName(s.type) || 'Unknown')}</span>${spoolSVG(rgb, loaded)}
-      <span class="ace-slot-top">${i + 1}</span><span class="ace-slot-st">${loaded ? 'In the nozzle' : esc(s.status || 'standby')}</span></button>
-      <button class="btn btn-sm btn-plain" onclick="openSlot(${i})"${empty ? ' disabled' : ''} aria-label="Change what is in slot ${i + 1}">Change</button></div>`;
+      <span class="ace-slot-top">${at + 1}</span><span class="ace-slot-st">${loaded ? 'In the nozzle' : esc(s.status || 'standby')}</span>${!empty && spoolsLeft[at] !== undefined ? `<span class="ace-slot-left">${Math.round(spoolsLeft[at])} g left</span>` : ''}</button>
+      <button class="btn btn-sm btn-plain" onclick="openSlot(${i})"${empty ? ' disabled' : ''} aria-label="Change what is in slot ${at + 1}">Change</button></div>`;
   }).join('');
   aceHub = hub;
   if (html !== spoolHTML) { spoolHTML = html; $('aceSlotsBar').innerHTML = html; }
@@ -249,7 +288,22 @@ function renderSpools(hub, status) {
 // What is in a slot: material and colour
 // ---------------------------------------------------------------------------
 
-let aceHub = {}, slotKinds = null, slotNow = 0;
+// Which of several ACEs is shown. The slots of the second one are 5 to 8.
+let aceShown = null;
+const aceBase = () => (aceHub.id || 0) * 4;
+function shownHub(hubs) {
+  hubs.forEach((h, i) => { h.id = Number(h.id ?? i); });
+  const hub = hubs.find(h => h.id === aceShown) || hubs[0], html = hubs.map(h =>
+    `<button class="seg-btn${h.id === hub.id ? ' active' : ''}" onclick="showAce(${h.id})">ACE ${h.id + 1}</button>`).join('');
+  aceHub = hub;
+  $('aceTabs').hidden = hubs.length < 2;
+  if ($('aceTabs').dataset.html !== html) { $('aceTabs').dataset.html = html; $('aceTabs').innerHTML = html; }
+  document.querySelectorAll('.feed-btn').forEach((b, i) => { b.textContent = `Feed ${aceBase() + i + 1}`; });
+  return hub;
+}
+function showAce(id) { aceShown = id; pollState(); }
+
+let aceHub = {}, slotKinds = null, slotNow = 0, spoolsLeft = {};
 const sameKind = s => String(s || '').trim().replace(/[\s-]+/g, ' ').toUpperCase();
 const allKinds = () => (slotKinds ? slotKinds.groups : []).flatMap(g => g.kinds);
 const kindName = t => (allKinds().find(k => sameKind(k.name) === sameKind(t)) || { name: t }).name; // the ACE writes "PLA SILK"
@@ -267,7 +321,7 @@ async function openSlot(i) {
   if (!s) return;
   if (!await loadKinds()) { toast('The printer does not answer. Try again'); return; }
   slotNow = i;
-  $('slotTitle').textContent = `What is in slot ${i + 1}`;
+  $('slotTitle').textContent = `What is in slot ${aceBase() + i + 1}`;
   const now = kindName(s.type), known = allKinds().some(k => k.name === now);
   $('slotKind').innerHTML = (known ? '' : `<option value="${esc(now || '')}">${esc(now || 'Choose one')}</option>`)
     + slotKinds.groups.map(g => `<optgroup label="${esc(g.name)}">${g.kinds.map(k => `<option>${esc(k.name)}</option>`).join('')}</optgroup>`).join('');
@@ -275,6 +329,7 @@ async function openSlot(i) {
   $('slotColors').innerHTML = slotKinds.colors.map(c =>
     `<button class="swatch" style="background:${hexOf(c.rgb)}" data-hex="${hexOf(c.rgb)}" title="${esc(c.name)}" aria-label="${esc(c.name)}" onclick="pickSlotColor('${hexOf(c.rgb)}')"></button>`).join('');
   $('slotTag').hidden = Number(s.rfid) !== 2;
+  $('slotLeft').value = spoolsLeft[aceBase() + i] === undefined ? '' : Math.round(spoolsLeft[aceBase() + i]);
   pickSlotColor(hexOf(s.color && s.color.length >= 3 ? s.color : [255, 255, 255]));
   slotLook();
   if (!$('slotDialog').open) $('slotDialog').showModal();
@@ -290,6 +345,14 @@ function slotLook() {
   $('slotOrca').textContent = k ? `When you press the sync button in OrcaSlicer, it takes ${k.preset}.` : '';
 }
 
+async function saveExtLeft() {
+  const v = $('extLeft').value.trim();
+  const l = await apiPost('/opens1/ace/spools', { slot: 'ext', left: v === '' ? null : Number(v) });
+  if (l.error) { toast(l.error.message); return; }
+  spoolsLeft = l.left;
+  toast(v === '' ? 'Not known any more' : `${v} g are left on the holder`);
+}
+
 async function saveSlot(tag) {
   const h = $('slotColor').value, body = { id: aceHub.id || 0, index: slotNow };
   if (tag) body.tag = true;
@@ -300,8 +363,14 @@ async function saveSlot(tag) {
   }
   const r = await apiPost('/opens1/ace/slot/info', body);
   if (r.error) { toast(r.error.message); return; }
+  const left = $('slotLeft').value.trim(), was = spoolsLeft[aceBase() + slotNow];
+  if (left !== (was === undefined ? '' : String(Math.round(was)))) {
+    const l = await apiPost('/opens1/ace/spools', { slot: String(aceBase() + slotNow), left: left === '' ? null : Number(left) });
+    if (l.error) { toast(l.error.message); return; }
+    spoolsLeft = l.left;
+  }
   $('slotDialog').close();
-  toast(`Slot ${slotNow + 1} is now ${r.slot.type || 'unknown'}`);
+  toast(`Slot ${aceBase() + slotNow + 1} is now ${r.slot.type || 'unknown'}`);
   pollState();
 }
 
@@ -399,6 +468,9 @@ async function openPrintDialog(index) {
   $('dlgVib').checked = !!s.print_vibration_cal;
   $('dlgTimelapse').checked = !!s.timelapse_enabled;
   $('dialogSlots').innerHTML = '';
+  dialogPauses = [];
+  showDialogPauses();
+  $('dialogNote').classList.remove('warn');
   $('dialogNote').textContent = busy ? 'A print is running. You can start this one when it is done.' : '';
   $('dialogPrint').disabled = busy;
   $('dialogLayerBar').hidden = true;
@@ -437,6 +509,8 @@ async function loadSlotChoice(f) {
   if (!c || dialogFile !== f) return;
   dialogCheck = c;
   renderCalChoice(c);
+  if (c.short) $('dialogNote').textContent = c.short.join(' ');
+  $('dialogNote').classList.toggle('warn', !!c.short);
   if (c.error && !c.slots || !c.ace_active) return;
   const a = c.analysis || {}, tools = a.tools && a.tools.length ? a.tools : [0];
   $('dialogSlots').innerHTML = tools.map(t => {
@@ -457,21 +531,30 @@ function scrubDialog(v) {
 
 function toggleDialogTypes() { dialogView.byType = !dialogView.byType; dialogView.draw(); }
 
-async function printFromDialog() {
+// What is chosen in the dialog, as the printer wants it. The options that stay are saved.
+async function dialogChoice() {
   const f = dialogFile, slots = {};
   let chosen = false;
   for (const sel of document.querySelectorAll('#dialogSlots select')) {
-    if (sel.value === '') { $('dialogNote').textContent = 'Choose a slot first.'; return; }
+    if (sel.value === '') { $('dialogNote').textContent = 'Choose a slot first.'; return null; }
     slots[sel.dataset.tool] = Number(sel.value);
     if (sel.value !== sel.dataset.auto) chosen = true;
   }
-  $('dialogPrint').disabled = true;
-  $('dialogNote').textContent = 'Checking the file';
   const mode = $('dlgCalMode').value, opt = { timelapse_enabled: $('dlgTimelapse').checked };
   if (mode !== 'skip') opt.auto_calibrate = mode === 'auto'; // skipping counts for this print only
   if (mode === 'manual') Object.assign(opt, { print_auto_level: $('dlgLevel').checked, print_flow_cal: $('dlgFlow').checked, print_vibration_cal: $('dlgVib').checked });
-  let r = await apiPost('/opens1/settings', opt);
-  if (!r.error) r = await apiPost('/printer/print/start', { filename: f.path, calibration: mode, ...(chosen ? { slots } : {}) });
+  const r = await apiPost('/opens1/settings', opt);
+  if (r.error) { $('dialogNote').textContent = r.error.message; return null; }
+  return { file: f.path, calibration: mode, ...(chosen ? { slots } : {}), ...(dialogPauses.length ? { pause_at: dialogPauses } : {}) };
+}
+
+async function printFromDialog() {
+  const f = dialogFile;
+  $('dialogPrint').disabled = true;
+  $('dialogNote').textContent = 'Checking the file';
+  const { file, ...choice } = (await dialogChoice()) || {};
+  if (!file) { $('dialogPrint').disabled = false; return; }
+  const r = await apiPost('/printer/print/start', { filename: file, ...choice });
   $('dialogPrint').disabled = false;
   if (r.error) { $('dialogNote').textContent = r.error.message; return; }
   $('printDialog').close();

@@ -19,6 +19,10 @@ func (a *TouchApp) pageHome(f *touchFrame) {
 	j := f.job
 	jobID := fmt.Sprintf("%s|%d", j.File, j.Run)
 	finished := !j.Active && j.File != "" && (j.State == "complete" || j.State == "cancelled" || j.State == "error") && a.dismissed != jobID
+	if j.Task && a.srv.guide.on() {
+		a.pageUnclog(f)
+		return
+	}
 	if j.Task {
 		a.renderTask(f)
 		return
@@ -43,7 +47,7 @@ func (a *TouchApp) pageHome(f *touchFrame) {
 		title, col = "Print was interrupted", th.Amber
 		lines = []string{c.Fit(FontMD, plainName(r.File), 310), fmt.Sprintf("Stopped at layer %d of %d, %.0f%% done", r.Layer, r.Layers, r.Progress*100)}
 		a.btn(Rect{tx, 206, 150, 56}, "h_resume", "play", "Continue", btnPrimary, func() {
-			a.ask("Continue the print", "Is the part still stuck to the plate?", "Clear the plate around it first. The printer heats up and moves right away.", "Continue", false, func() {
+			a.ask("Continue the print", "Is the part still stuck to the plate?", "Clear the plate around it first. The printer heats up and moves right away. Watch the first lines.", "Continue", false, func() {
 				a.run("Continuing the print", func() error { return a.srv.answerResume(true) })
 			})
 		})
@@ -52,6 +56,14 @@ func (a *TouchApp) pageHome(f *touchFrame) {
 				a.run("Discarded", func() error { return a.srv.answerResume(false) })
 			})
 		})
+	} else if p := a.srv.queue.later(); p != nil {
+		title, lines = "Planned print", []string{c.Fit(FontMD, plainName(p.File), 310), a.srv.laterText(p)}
+		if p.Drying {
+			lines[1] += ", drying"
+		}
+		a.btn(Rect{tx, 206, 300, 56}, "h_later", "clock", "Show the plan", btnPlain, func() { a.open("home", "queue") })
+	} else if n := len(a.srv.queue.items()); n > 0 {
+		a.btn(Rect{tx, 206, 300, 56}, "h_queue", "layers", fmt.Sprintf("Waiting list: %d", n), btnPlain, func() { a.open("home", "queue") })
 	}
 	c.FillRect(tx-16, 96, 3, 30, col)
 	c.DrawTTF(tx, 99, FontXL, title, th.Text)
@@ -164,7 +176,20 @@ func (a *TouchApp) renderJob(f *touchFrame, jobID string) {
 
 	if j.Layers > 0 {
 		c.DrawSVG(x, 184, 18, "layers", th.Muted)
-		c.DrawTTF(x+26, 185, FontMD, fmt.Sprintf("Layer %d / %d", j.Layer, j.Layers), th.Text)
+		text := fmt.Sprintf("Layer %d / %d", j.Layer, j.Layers)
+		c.DrawTTF(x+26, 185, FontMD, text, th.Text)
+		if j.Active && !j.Task {
+			tw, _ := c.MeasureTTF(FontMD, text)
+			mark := th.Accent
+			if a.pressedID == "j_lay" {
+				mark = th.Text
+			}
+			c.DrawSVG(x+26+tw+10, 183, 20, "pause", mark)
+			if len(j.PauseAt) > 0 {
+				c.DrawTTF(x+26+tw+34, 185, FontMD, pauseText(j.PauseAt[:1]), th.Accent)
+			}
+			a.hit(Rect{x, 173, min(tw+100, w-110), 42}, "j_lay", func() { a.pauseLayer = 0; a.open("home", "pauses") })
+		}
 	}
 	if n := minInt(len(j.Colors), 6); n > 0 {
 		mw, _ := c.MeasureTTF(FontMD, j.Material)
@@ -176,7 +201,13 @@ func (a *TouchApp) renderJob(f *touchFrame, jobID string) {
 		}
 	}
 
-	if j.Active && j.State != "preparing" {
+	if j.Paused && j.Why != "" {
+		r := Rect{x, 216, w, 64}
+		a.card(r, "")
+		for i, l := range c.Wrap(FontSM, j.Why, w-28, 3) {
+			c.DrawTTF(r.X+14, r.Y+5+i*18, FontSM, l, th.Amber)
+		}
+	} else if j.Active && j.State != "preparing" {
 		r := Rect{x, 216, w, 60}
 		a.card(r, "")
 		unsaved := a.srv.liveTrim()
@@ -207,6 +238,15 @@ func (a *TouchApp) renderJob(f *touchFrame, jobID string) {
 	switch {
 	case !j.Active:
 		half := (w - 10) / 2
+		if q := a.srv.nextInList(); q != nil && a.srv.testOf(j.File) == "" {
+			a.tallBtn(at(0), "j_again", "refresh", "Again", btnPlain, func() { a.confirmPrint(j.File, "") })
+			a.tallBtn(at(1), "j_next", "play", "Next", btnPlain, func() { a.askNext(*q) })
+			a.tallBtn(at(2), "j_done", "check", "Done", btnPrimary, func() {
+				a.dismissed = jobID
+				a.srv.notices.remove(func(n Notice) bool { return n.Print })
+			})
+			break
+		}
 		a.tallBtn(Rect{x, 290, half, 78}, "j_again", "refresh", "Print again", btnPlain, func() { a.confirmPrint(j.File, "") })
 		if t := a.srv.flowTest(); t != nil && t.File == j.File {
 			a.tallBtn(Rect{x + half + 10, 290, half, 78}, "j_done", "check", "Choose the best pad", btnPrimary, func() { a.dismissed = jobID; a.open("settings", "flowtest") })
@@ -454,6 +494,14 @@ func (a *TouchApp) pageFile(f *touchFrame) {
 	if a.fileSource == "usb" {
 		usb = file.Path
 	}
+	if usb == "" {
+		a.srv.spoolWarning(file.Path) // has the file read by the time it is asked for
+	}
+	if usb == "" {
+		a.btn(Rect{x + 72, 404, 106, 60}, "p_later", "clock", "Later", btnPlain, func() { a.open("home", "later") })
+		a.btn(Rect{x + 190, 404, w - 190, 60}, "p_go", "play", "Print", btnPrimary, func() { a.confirmPrint(file.Path, usb) })
+		return
+	}
 	a.btn(Rect{x + 72, 404, w - 72, 60}, "p_go", "play", "Print", btnPrimary, func() { a.confirmPrint(file.Path, usb) })
 }
 
@@ -464,7 +512,13 @@ func (a *TouchApp) confirmPrint(path, usb string) {
 		opt.Calibration = calSkip
 	}
 	a.calFile = "" // the next print decides anew
-	a.ask("Start print", plainName(path), "Check that the build plate is empty and seated.", "Start", false, func() {
+	text := "Check that the build plate is empty and seated."
+	if usb == "" {
+		if short := a.srv.spoolWarning(path); short != "" {
+			text = short + " " + text
+		}
+	}
+	a.ask("Start print", plainName(path), text, "Start", false, func() {
 		a.dismissed = ""
 		a.open("home", "")
 		a.run("Preparing the print", func() error {
@@ -1023,7 +1077,9 @@ func dryerText(hub map[string]any) (string, bool) {
 
 func (a *TouchApp) pageFilament(f *touchFrame) {
 	c, th := a.canvas, f.th
-	slots, external, hub := hubState(f.st)
+	all, external, _ := hubState(f.st)
+	box, boxes := a.shownBox(f.st)
+	slots, hub := slotsOfBox(all, box.ID), box.Hub
 	if len(slots) == 0 {
 		c.DrawSpool(float64(pageX+pageW/2), 180, 170, nil, th, external)
 		c.DrawTTFCentered(Rect{pageX, 290, pageW, 30}, FontTitle, "No ACE Pro connected", th.Text)
@@ -1034,6 +1090,7 @@ func (a *TouchApp) pageFilament(f *touchFrame) {
 	if a.slot >= n {
 		a.slot = 0
 	}
+	a.boxPicker(Rect{pageX, 4, min(len(boxes)*130, pageW), 44}, "a_b", f.st)
 	const spoolY, step = 176, 112
 	x0 := pageX + 76
 	// Hub body behind the spools.
@@ -1077,7 +1134,7 @@ func (a *TouchApp) pageFilament(f *touchFrame) {
 			pill = th.SurfaceHover
 		}
 		c.FillRoundRect(cx-42, 236, 84, 34, 17, pill)
-		c.DrawTTFCentered(Rect{cx - 38, 236, 40, 34}, FontMDBold, fmt.Sprint(i+1), th.Text)
+		c.DrawTTFCentered(Rect{cx - 38, 236, 40, 34}, FontMDBold, fmt.Sprint(s.Index+1), th.Text)
 		c.DrawSVG(cx+6, 243, 20, "edit", th.Accent)
 		a.hit(Rect{cx - step/2, 226, step, 54}, id, func() {
 			a.slot = n
@@ -1086,6 +1143,7 @@ func (a *TouchApp) pageFilament(f *touchFrame) {
 	}
 	ex := pageR - 90
 	c.DrawTTFCentered(Rect{ex - 60, 56, 120, 24}, FontMDBold, "External", th.Text)
+	a.hit(Rect{ex - 56, 50, 112, 200}, "a_ext", func() { a.extSpool = true; a.open("filament", "spool") })
 	for y := 84; y < 116; y += 6 {
 		c.FillRect(ex, y, 1, 3, th.Muted)
 	}
@@ -1124,15 +1182,18 @@ func (a *TouchApp) pageFilament(f *touchFrame) {
 	}
 
 	s := slots[a.slot]
-	c.DrawTTF(pageX, 412, FontTitle, fmt.Sprintf("Slot %d", a.slot+1), th.Text)
+	c.DrawTTF(pageX, 412, FontTitle, fmt.Sprintf("Slot %d", s.Index+1), th.Text)
 	state := map[bool]string{true: "In the nozzle", false: strings.ToUpper(s.Status[:minInt(1, len(s.Status))]) + s.Status[minInt(1, len(s.Status)):]}[s.Loaded]
+	if left, known := a.srv.spools.left(fmt.Sprint(s.Index)); known && s.Status != "empty" {
+		state = fmt.Sprintf("%.0f g left", left)
+	}
 	c.DrawTTF(pageX, 438, FontSM, state, th.Muted)
 	bx := pageX + 128
 	a.btn(Rect{bx, 408, 122, 56}, "a_load", "down", "Load", btnPrimary, func() {
-		a.moveSpool("load", s.Index, fmt.Sprintf("Loading slot %d", a.slot+1))
+		a.moveSpool("load", s.Index, fmt.Sprintf("Loading slot %d", s.Index+1))
 	})
 	a.btn(Rect{bx + 132, 408, 122, 56}, "a_unload", "up", "Unload", btnPlain, func() {
-		a.moveSpool("unload", s.Index, fmt.Sprintf("Unloading slot %d", a.slot+1))
+		a.moveSpool("unload", s.Index, fmt.Sprintf("Unloading slot %d", s.Index+1))
 	})
 	lbl := "Dryer"
 	if drying {
@@ -1142,10 +1203,44 @@ func (a *TouchApp) pageFilament(f *touchFrame) {
 	a.btn(Rect{pageR - 122, 408, 122, 56}, "a_opt", "nav_control", "Options", btnPlain, func() { a.open("filament", "options") })
 }
 
+// shownBox is the ACE that the pages for filament are about.
+func (a *TouchApp) shownBox(st map[string]any) (aceBox, []aceBox) {
+	boxes := aceBoxes(st)
+	for _, b := range boxes {
+		if b.ID == a.box {
+			return b, boxes
+		}
+	}
+	if len(boxes) == 0 {
+		return aceBox{}, nil
+	}
+	a.box = boxes[0].ID
+	return boxes[0], boxes
+}
+
+// boxPicker chooses between several ACEs. With one there is nothing to choose.
+func (a *TouchApp) boxPicker(r Rect, id string, st map[string]any) {
+	boxes := aceBoxes(st)
+	if len(boxes) < 2 {
+		return
+	}
+	sel := 0
+	names := make([]string, len(boxes))
+	for i, b := range boxes {
+		names[i] = fmt.Sprintf("ACE %d", b.ID+1)
+		if b.ID == a.box {
+			sel = i
+		}
+	}
+	a.segments(r, id, names, sel, func(i int) { a.box, a.slot = boxes[i].ID, 0 })
+}
+
 func (a *TouchApp) pageDryer(f *touchFrame) {
 	a.header("Filament dryer", a.toFilament)
 	c, th := a.canvas, f.th
-	_, _, hub := hubState(f.st)
+	box, boxes := a.shownBox(f.st)
+	hub := box.Hub
+	a.boxPicker(Rect{pageR - min(len(boxes)*110, 440), 12, min(len(boxes)*110, 440), 46}, "d_b", f.st)
 	text, on := dryerText(hub)
 	a.card(Rect{pageX, 72, pageW, 104}, "")
 	col := th.Muted
@@ -1154,10 +1249,10 @@ func (a *TouchApp) pageDryer(f *touchFrame) {
 	}
 	a.iconDisc(pageX+52, 124, 28, "drop", col)
 	c.DrawTTF(pageX+100, 98, FontXL, text, th.Text)
-	c.DrawTTF(pageX+100, 134, FontMD, fmt.Sprintf("Inside the ACE Pro: %.0f°C", toFloat(hub["temp"])), th.Muted)
+	c.DrawTTF(pageX+100, 134, FontMD, fmt.Sprintf("Inside %s: %.0f°C", boxName(box.ID, len(boxes)), toFloat(hub["temp"])), th.Muted)
 	if on {
 		a.btn(Rect{pageR - 168, 98, 150, 52}, "d_stop", "stop", "Stop", btnDanger, func() {
-			a.run("Stopping the dryer", func() error { _, err := a.srv.klipper.StopACEDrying(0); return err })
+			a.run("Stopping the dryer", func() error { _, err := a.srv.klipper.StopACEDrying(box.ID); return err })
 		})
 	}
 	c.DrawTTF(pageX, 200, FontMDBold, "Time", th.Text)
@@ -1174,7 +1269,7 @@ func (a *TouchApp) pageDryer(f *touchFrame) {
 	a.segments(Rect{pageX, 332, pageW, 76}, "d_t", []string{"PLA  45°C", "TPU  50°C", "PETG, ABS  55°C"}, -1, func(i int) {
 		h := a.dryHours
 		a.run(fmt.Sprintf("Drying at %d°C for %d h", temps[i], h), func() error {
-			_, err := a.srv.klipper.StartACEDrying(0, temps[i], h*60, 7000)
+			_, err := a.srv.klipper.StartACEDrying(box.ID, temps[i], h*60, 7000)
 			return err
 		})
 	})
@@ -1185,29 +1280,45 @@ func (a *TouchApp) pageFilamentOptions(f *touchFrame) {
 	st := a.srv.settings.Get()
 	hubSet := func(key string, v any) {
 		a.run("", func() error {
-			_, err := a.srv.klipper.Call("filament_hub/set_config", map[string]any{"id": 0, key: v}, 5*time.Second)
+			_, err := a.srv.setHubConfig(map[string]any{key: v})
 			return err
 		})
 	}
-	a.row(72, 88, "Automatic refill", "When a spool runs out, continue with the same material and colour")
-	a.toggle(pageR-76, 100, "o_ref", st.AceAutoRefill, func() {
+	refill, stuck := "When a spool runs out, continue with the same material and colour", "Pauses when the filament does not follow: a tangle or a clog"
+	live := a.srv.klipper.GetStatusSnapshot()
+	if on, known := hubSays(live, "auto_refill"); known && on != st.AceAutoRefill {
+		refill = "The printer still reports this as " + map[bool]string{true: "on", false: "off"}[on]
+	}
+	canStuck := engineLooksAfter(live, "stuck")
+	if !canStuck {
+		stuck = "Anycubic's engine does this in its own way, always"
+	}
+	a.row(68, 74, "Automatic refill", refill)
+	a.toggle(pageR-76, 89, "o_ref", st.AceAutoRefill, func() {
 		ns := a.srv.settings.Update(func(s *OpenS1Settings) { s.AceAutoRefill = !s.AceAutoRefill })
 		hubSet("auto_refill", boolInt(ns.AceAutoRefill))
 	})
-	a.row(172, 88, "Purge amount", "Filament flushed at a colour change. Less saves plastic")
+	a.row(150, 74, "Notice a stuck spool", stuck)
+	if canStuck {
+		a.toggle(pageR-76, 171, "o_st", st.AceClogDetect, func() {
+			ns := a.srv.settings.Update(func(s *OpenS1Settings) { s.AceClogDetect = !s.AceClogDetect })
+			hubSet("stuck_detect", boolInt(ns.AceClogDetect))
+		})
+	}
+	a.row(232, 74, "Purge amount", "Filament flushed at a colour change. Less saves plastic")
 	purge := func(d float64) func() {
 		return func() {
 			ns := a.srv.settings.Update(func(s *OpenS1Settings) {
 				s.AceFlushMultiplier = math.Round(clampF(s.AceFlushMultiplier+d, 0.4, 2)*10) / 10
 			})
-			hubSet("flush_multiplier", ns.AceFlushMultiplier)
+			a.run("", func() error { return a.srv.setPurge(ns.AceFlushMultiplier) })
 		}
 	}
-	a.stepper(pageR-218, 194, 204, "o_pg", fmt.Sprintf("%.1fx", st.AceFlushMultiplier), purge(-0.1), purge(0.1))
-	a.row(272, 88, "Unload all slots", "Pulls every filament back onto its spool")
-	a.btn(Rect{pageR - 152, 292, 138, 48}, "o_all", "", "Unload all", btnPlain, func() { a.moveSpool("unload_all", 0, "Unloading all slots") })
-	a.row(372, 88, "Keep the spools tight", "Unloads in short pieces, so that no loop catches on other spools")
-	a.toggle(pageR-76, 400, "o_ti", st.TightenSpool, func() {
+	a.stepper(pageR-218, 247, 204, "o_pg", fmt.Sprintf("%.1fx", st.AceFlushMultiplier), purge(-0.1), purge(0.1))
+	a.row(314, 74, "Unload all slots", "Pulls every filament back onto its spool")
+	a.btn(Rect{pageR - 152, 327, 138, 48}, "o_all", "", "Unload all", btnPlain, func() { a.moveSpool("unload_all", 0, "Unloading all slots") })
+	a.row(396, 74, "Keep the spools tight", "Unloads in short pieces, so that no loop catches on other spools")
+	a.toggle(pageR-76, 417, "o_ti", st.TightenSpool, func() {
 		a.srv.settings.Update(func(s *OpenS1Settings) { s.TightenSpool = !s.TightenSpool })
 	})
 }
@@ -1239,6 +1350,10 @@ func (a *TouchApp) pageSettings(f *touchFrame) {
 		light = "Light"
 	}
 	saved := a.srv.settings.Get()
+	waiting := "Empty"
+	if n := len(a.srv.queue.items()); n > 0 {
+		waiting = fmt.Sprintf("%d prints", n)
+	}
 	firmware := "Open S1 " + OpenS1Version
 	if r := a.srv.updates.offered(); r != nil {
 		firmware = r.Version + " is available"
@@ -1254,20 +1369,22 @@ func (a *TouchApp) pageSettings(f *touchFrame) {
 		{"camera", "Failure watch", map[bool]string{true: "On", false: "Off"}[saved.SpaghettiEnabled], func() {
 			a.srv.settings.Update(func(s *OpenS1Settings) { s.SpaghettiEnabled = !s.SpaghettiEnabled })
 		}},
-		{map[bool]string{true: "sun", false: "moon"}[th.Name == "light"], "Display", light, func() {
-			SetThemeMode(map[string]string{"dark": "light", "light": "dark"}[th.Name])
-		}},
+		{map[bool]string{true: "sun", false: "moon"}[th.Name == "light"], "Screen", light + ", rest, PIN", func() { a.open("settings", "screen") }},
 		{"chip", "Firmware", firmware, func() { a.open("settings", "device") }},
 		{"power", "Restart", "Printer or motion", func() { a.open("settings", "device") }},
+		{"layers", "Waiting list", waiting, func() { a.open("home", "queue") }},
+		{"bulb", "Light and air", "By themselves", func() { a.open("settings", "extras") }},
+		{"phone", "On your phone", "At home, from outside", func() { a.open("settings", "phone") }},
+		{"nozzle", "Unclog", "Step by step", func() { a.open("settings", "unclog") }},
 	}
-	const gw, gh, gap = 163, 218, 12
+	const gw, gh, gap = 163, 142, 12
 	for i, t := range tiles {
 		r := Rect{pageX + i%4*(gw+gap), 16 + i/4*(gh+gap), gw, gh}
 		id := fmt.Sprintf("st_%d", i)
 		a.card(r, id)
-		a.iconDisc(r.X+gw/2, r.Y+78, 36, t.icon, th.Text)
-		c.DrawTTFCentered(Rect{r.X, r.Y + 134, gw, 26}, FontMDBold, t.name, th.Text)
-		c.DrawTTFCentered(Rect{r.X, r.Y + 160, gw, 22}, FontSM, c.Fit(FontSM, t.detail, gw-16), th.Muted)
+		a.iconDisc(r.X+gw/2, r.Y+44, 28, t.icon, th.Text)
+		c.DrawTTFCentered(Rect{r.X, r.Y + 82, gw, 26}, FontMDBold, t.name, th.Text)
+		c.DrawTTFCentered(Rect{r.X, r.Y + 106, gw, 22}, FontSM, c.Fit(FontSM, t.detail, gw-16), th.Muted)
 		a.hit(r, id, t.act)
 	}
 }
@@ -1392,11 +1509,11 @@ func (a *TouchApp) pagePrintOptions(f *touchFrame) {
 	a.optionPager(1)
 	st, eng := a.srv.settings.Get(), a.srv.engineNow()
 	y := 72
-	// Seven lines share the height of the page: 51 px each, 6 px apart.
-	const rowH, pitch = 51, 57
+	// Six lines share the height of the page: 58 px each, 8 px apart.
+	const rowH, pitch = 58, 66
 	line := func(id, title, detail string, on bool, flip func(*OpenS1Settings)) {
 		a.row(y, rowH, title, detail)
-		a.toggle(pageR-76, y+10, id, on, func() { a.srv.settings.Update(flip) })
+		a.toggle(pageR-76, y+13, id, on, func() { a.srv.settings.Update(flip) })
 		y += pitch
 	}
 	line("po_a", "Automatic calibration", "Before each print, only what is needed. You can skip it", st.AutoCalibrate, func(s *OpenS1Settings) { s.AutoCalibrate = !s.AutoCalibrate })
@@ -1407,13 +1524,39 @@ func (a *TouchApp) pagePrintOptions(f *touchFrame) {
 		line(fmt.Sprintf("po_%d", i), o.title, o.detail, o.on, o.flip)
 	}
 	line("po_3", "Timelapse", "Save a video of each print on the printer", st.TimelapseEnabled, func(s *OpenS1Settings) { s.TimelapseEnabled = !s.TimelapseEnabled })
-	line("po_4", "Pause when the print fails", "Needs Failure watch to be on", st.SpaghettiAutoPause, func(s *OpenS1Settings) { s.SpaghettiAutoPause = !s.SpaghettiAutoPause })
 	// The tune that greets a finished print: its switch, and its name, which steps to the next tune.
 	tuneY := y
 	line("po_5", "Tune when a print is done", "Played by the motors", st.FinishTune, func(s *OpenS1Settings) { s.FinishTune = !s.FinishTune })
-	a.btn(Rect{pageR - 76 - 18 - 150, tuneY + 3, 150, 44}, "po_tn", "", tuneShortTitle(st.FinishTuneName), btnPlain, func() {
+	a.btn(Rect{pageR - 76 - 18 - 150, tuneY + 7, 150, 44}, "po_tn", "", tuneShortTitle(st.FinishTuneName), btnPlain, func() {
 		a.srv.settings.Update(func(s *OpenS1Settings) { s.FinishTuneName = nextTuneKey(s.FinishTuneName) })
 	})
+}
+
+// pageCamera holds what the camera looks after.
+func (a *TouchApp) pageCamera(f *touchFrame) {
+	a.header("Camera checks", a.toSettings)
+	a.optionPager(2)
+	st := a.srv.settings.Get()
+	const rowH, pitch = 74, 84
+	line := func(i int, title, detail string, on bool, flip func(*OpenS1Settings)) {
+		y := 72 + i*pitch
+		a.row(y, rowH, title, detail)
+		a.toggle(pageR-76, y+21, fmt.Sprintf("pc_%d", i), on, func() { a.srv.settings.Update(flip) })
+	}
+	line(0, "Check the first layer", "Stops before layer 2 for a look, about a minute, and goes on by itself", st.FirstLayerCheck,
+		func(s *OpenS1Settings) { s.FirstLayerCheck = !s.FirstLayerCheck })
+	line(1, "Failure watch", "Looks for plastic on the plate where the print has none", st.SpaghettiEnabled,
+		func(s *OpenS1Settings) { s.SpaghettiEnabled = !s.SpaghettiEnabled })
+	line(2, "Pause when the print fails", "Needs Failure watch to be on", st.SpaghettiAutoPause,
+		func(s *OpenS1Settings) { s.SpaghettiAutoPause = !s.SpaghettiAutoPause })
+	c, th := a.canvas, f.th
+	server := "A trained server on your own computer can help: see the web page."
+	if st.FailureAI != "" {
+		server = "Also asks " + st.FailureAI
+	}
+	for i, l := range []string{"The camera tells coloured filament from the plate. White, grey and black it cannot.", server} {
+		c.DrawTTF(pageX+4, 336+i*28, FontMD, c.Fit(FontMD, l, pageW-8), th.Muted)
+	}
 }
 
 func (a *TouchApp) pageNetwork(f *touchFrame) {
@@ -1423,7 +1566,11 @@ func (a *TouchApp) pageNetwork(f *touchFrame) {
 	a.card(Rect{pageX, 72, pageW, 232}, "")
 	c.DrawSVG(pageX+24, 96, 40, "wifi", th.Accent)
 	c.DrawTTF(pageX+84, 92, FontXL, ip, th.Text)
-	c.DrawTTF(pageX+84, 126, FontMD, "Everything stays on your own network. No cloud.", th.Muted)
+	where := "Everything stays on your own network. No cloud."
+	if a.srv.outside.config().On {
+		where = "The way from outside is on: Settings, On your phone."
+	}
+	c.DrawTTF(pageX+84, 126, FontMD, where, th.Muted)
 	for i, l := range [][2]string{{"Wi-Fi", a.wifiLabel()}, {"In a browser", "http://" + ip}, {"In OrcaSlicer", ip + ":7125  (Klipper, Moonraker)"}, {"By name", "opens1.local"}} {
 		c.DrawTTF(pageX+84, 166+i*32, FontMD, l[0], th.Muted)
 		c.DrawTTF(pageX+220, 166+i*32, FontMDBold, c.Fit(FontMDBold, l[1], pageW-240), th.Text)
@@ -1432,6 +1579,28 @@ func (a *TouchApp) pageNetwork(f *touchFrame) {
 	a.btn(Rect{pageX, 320, half, 60}, "w_new", "wifi", "Choose a network", btnPrimary, a.openWifi)
 	a.btn(Rect{pageX + half + 12, 320, half, 60}, "w_re", "refresh", "Reconnect Wi-Fi", btnPlain, func() {
 		a.run("Reconnecting", func() error { return shellCommand(wifiReconnectScript) })
+	})
+	on := a.srv.auth.on()
+	detail, label := "Everybody on your network can use the printer", "Set one"
+	if on {
+		detail, label = "OrcaSlicer needs this as API key:  "+a.srv.auth.key(), "Take it away"
+	}
+	a.row(396, 74, "Password for the web page: "+map[bool]string{true: "on", false: "off"}[on], detail)
+	a.btn(Rect{pageR - 152, 409, 138, 48}, "w_pw", "", label, btnPlain, func() {
+		if !on {
+			a.keyLine, a.keyErr = touchText{max: 63, secret: true}, ""
+			a.open("settings", "webkey")
+			return
+		}
+		a.ask("Take the password away", "Everybody on your network can use the printer then.", "Every browser and OrcaSlicer come in without it.", "Take it away", true, func() {
+			a.run("The password is gone", func() error {
+				err := a.srv.auth.set("")
+				if err == nil {
+					a.srv.outside.closeNow()
+				}
+				return err
+			})
+		})
 	})
 }
 

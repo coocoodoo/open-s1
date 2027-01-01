@@ -70,8 +70,20 @@ type TouchApp struct {
 	flowTemp   float64 // 0: the usual one
 	fineTest   bool
 	wizard     wifiWizard
+	keyLine    touchText // the password of the web page while it is typed
+	keyErr     string
+	extSpool   bool      // the page for the amount is about the spool on the holder
 	edit       *slotEdit // what is being chosen for a slot; nil outside that page
-	newsPage   int       // of the list of changes
+	pauseLayer int       // the layer chosen on the page for pauses
+	box        int       // the ACE that is shown, by its number
+	queuePage  int
+	later      laterPick
+	newPIN     string
+	unclogKind int
+	phoneOut   bool
+	qr         *qrCode
+	qrText     string
+	newsPage   int // of the list of changes
 	newsKey    string
 	newsLines  []string
 
@@ -107,6 +119,8 @@ type TouchApp struct {
 	redraw chan struct{}
 
 	health  uiHealth
+	rest    restState
+	stale   bool   // the canvas is older than what it should show, because the display is off
 	shown   []byte // the picture that is on the display
 	shownAt time.Time
 	snaps   chan chan []byte // somebody wants a copy of the picture
@@ -728,18 +742,35 @@ func (a *TouchApp) render() {
 	if !a.inWifiWizard() { // a password that was typed is not kept
 		a.wizard = wifiWizard{}
 	}
-	if a.tab != "filament" || a.sub != "slot" {
+	if a.tab != "settings" || a.sub != "webkey" {
+		a.keyLine, a.keyErr = touchText{}, ""
+	}
+	if a.tab != "settings" || a.sub != "pin" {
+		a.newPIN = ""
+	}
+	if a.tab != "filament" || a.sub != "spool" {
+		a.extSpool = false
+	}
+	if a.tab != "filament" || a.sub != "slot" && a.sub != "spool" {
 		a.edit = nil
 	}
 
+	defer a.darken()
+	if a.rest.locked {
+		a.pageLocked(f)
+		if a.modal != nil { // only the emergency stop can ask something here
+			a.renderModal(th)
+		}
+		return
+	}
 	a.renderSidebar(f)
 	pages := map[string]func(*touchFrame){
-		"home": a.pageHome, "home/files": a.pageFiles, "home/file": a.pageFile, "home/parts": a.pageParts,
+		"home": a.pageHome, "home/files": a.pageFiles, "home/file": a.pageFile, "home/parts": a.pageParts, "home/pauses": a.pagePauses, "home/queue": a.pageQueue, "home/later": a.pageLater,
 		"control": a.pageControl, "control/fans": a.pageFans, "control/speed": a.pageSpeed, "control/motion": a.pageMotion,
 		"control/nozzle": a.pageNozzle, "control/bed": a.pageBed, "control/preheat": a.pagePreheat, "control/height": a.pageHeight,
-		"filament": a.pageFilament, "filament/dryer": a.pageDryer, "filament/options": a.pageFilamentOptions, "filament/slot": a.pageSlot,
+		"filament": a.pageFilament, "filament/dryer": a.pageDryer, "filament/options": a.pageFilamentOptions, "filament/slot": a.pageSlot, "filament/spool": a.pageSpool,
 		"settings": a.pageSettings, "settings/calibration": a.pageCalibration, "settings/flowcal": a.pageFlowCal, "settings/flowtest": a.pageFlowTest, "settings/layertest": a.pageLayerTest, "settings/ghosttest": a.pageGhostTest, "settings/filaments": a.pageFilaments, "settings/level": a.pageLevel,
-		"settings/print": a.pagePrintOptions, "settings/engine": a.pageEngine, "settings/network": a.pageNetwork, "settings/wifi": a.pageWifi, "settings/wifikey": a.pageWifiKey, "settings/wifigo": a.pageWifiGo, "settings/device": a.pageDevice, "settings/update": a.pageUpdate,
+		"settings/print": a.pagePrintOptions, "settings/camera": a.pageCamera, "settings/engine": a.pageEngine, "settings/network": a.pageNetwork, "settings/wifi": a.pageWifi, "settings/wifikey": a.pageWifiKey, "settings/wifigo": a.pageWifiGo, "settings/webkey": a.pageWebKey, "settings/extras": a.pageExtras, "settings/screen": a.pageScreen, "settings/pin": a.pagePIN, "settings/unclog": a.pageUnclog, "settings/phone": a.pagePhone, "settings/device": a.pageDevice, "settings/update": a.pageUpdate,
 		"health": a.pageHealth,
 	}
 	key := a.tab
@@ -765,9 +796,17 @@ func (a *TouchApp) render() {
 	}
 	if a.modal != nil {
 		a.renderModal(th)
-	} else if n := a.srv.notices.next(true); n != nil {
+	} else if n := a.noticeNow(); n != nil {
 		a.renderNotice(th, *n)
 	}
+}
+
+// noticeNow is the message that is shown. What went well waits while a print is prepared or runs:
+// it would lie over Pause and Stop. The browser shows it all the same.
+func (a *TouchApp) noticeNow() *Notice {
+	ps, _ := a.srv.klipper.GetStatusSnapshot()["print_stats"].(map[string]any)
+	busy := a.srv.activePrintState() != "" || a.srv.printEnding(strings.ToLower(toString(ps["state"]))) != "" || a.srv.prep.snapshot()["active"] == true
+	return a.srv.notices.nextOf(func(n Notice) bool { return !n.Print && !(busy && n.OK) })
 }
 
 // renderNotice shows how something ended. It stays until it is confirmed.
@@ -795,11 +834,15 @@ func (a *TouchApp) renderNotice(th Theme, n Notice) {
 		half := (mw - 56 - 12) / 2
 		a.btn(Rect{ok.X, ok.Y, half, ok.H}, "n_ok", "", "Later", btnPlain, func() { a.srv.notices.confirm(n.ID) })
 		label := "Choose now"
-		if n.Page == "update" {
+		if n.Page == "update" || n.Page == "queue" {
 			label = "Show it"
 		}
 		a.btn(Rect{ok.X + half + 12, ok.Y, half, ok.H}, "n_go", "", label, btnPrimary, func() {
 			a.srv.notices.confirm(n.ID)
+			if n.Page == "queue" {
+				a.open("home", "queue")
+				return
+			}
 			a.open("settings", n.Page)
 		})
 		return

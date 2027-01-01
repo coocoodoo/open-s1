@@ -30,7 +30,7 @@ func (a *TouchApp) hasButton(id string) bool {
 	return false
 }
 
-func TestTheSecondPageOfThePrintOptionsSwitchesTheEngine(t *testing.T) {
+func TestTheLastPageOfThePrintOptionsSwitchesTheEngine(t *testing.T) {
 	a, eng := touchFixture(t)
 	setPrintState(a.srv, eng, map[string]any{"state": "standby"}, nil)
 	stock := filepath.Dir(a.srv.printerCfg)
@@ -56,8 +56,13 @@ func TestTheSecondPageOfThePrintOptionsSwitchesTheEngine(t *testing.T) {
 	}
 	a.press(t, "po_pg+")
 	a.show(a.pageKey())
-	if a.pageKey() != "settings/engine" {
+	if a.pageKey() != "settings/camera" {
 		t.Fatalf("the second page is %s", a.pageKey())
+	}
+	a.press(t, "po_pg+")
+	a.show(a.pageKey())
+	if a.pageKey() != "settings/engine" {
+		t.Fatalf("the third page is %s", a.pageKey())
 	}
 	if a.hasButton("en_open") {
 		t.Fatal("the open engine is offered without its files")

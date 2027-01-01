@@ -419,7 +419,7 @@ var settleGap = 2 * time.Second
 // idle says that a restart of Open S1 would bother nobody.
 func (u *updateService) idle() bool {
 	s := u.srv
-	if !s.idleForSure() || s.wifiBusy.Load() || s.importing.Load() || s.notices.next(false) != nil {
+	if !s.idleForSure() || s.queue.soon() || s.guide.on() || s.wifiBusy.Load() || s.importing.Load() || s.notices.next(false) != nil {
 		return false
 	}
 	if toString(s.klipper.GetInfo()["state"]) != "ready" {
@@ -592,6 +592,7 @@ func (s *OpenS1Server) noteUse(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
 			s.updates.used()
+			s.extras.touched(time.Now())
 		}
 		next.ServeHTTP(w, r)
 	})

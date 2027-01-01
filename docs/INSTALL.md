@@ -35,7 +35,7 @@ switch the printer on. Use [opens1_wifi.conf.example](../opens1_wifi.conf.exampl
    - Host Type: `Octo/Klipper`
    - Hostname, IP or URL: `<printer address>:7125`
    - Device UI: `http://<printer address>`
-   - API Key: leave it empty
+   - API Key: leave it empty, or enter the key from the web page when you have set a password (part 8)
 3. Press **Test**, then print with **Print plate**.
 4. For the 0.6 mm nozzle, import all files from [profiles/0.6_nozzle](../profiles/0.6_nozzle) the same way. You can
    select them all at once. Then choose for example *0.30mm Standard @OpenS1 0.6* and *PLA @OpenS1 0.6*. For ABS and ASA choose one of the two *with brim*, and keep lid and door closed.
@@ -95,7 +95,7 @@ Before each print the printer does what is needed and nothing else:
 - **Skip calibration** appears on both screens while it runs. The step in progress is finished, the rest is left out.
 - In the print dialog, choose **Skip** for one print, or **My choice** to decide yourself what runs before every print.
 - Single steps can be turned off under **Print options**.
-- **Print options** on the touchscreen has a second page to change between Anycubic's motion engine and the open one.
+- **Print options** on the touchscreen has a last page to change between Anycubic's motion engine and the open one.
   With an open engine from before 2026-12-30, flow and vibration are left out by themselves.
 
 Before leveling the printer cleans the nozzle: it wipes it hot over the brush, moves quickly to the back of the plate,
@@ -135,8 +135,82 @@ change them or have a filament measured again.
   or **ACE Pro**.
 - **3D previews** are prepared for the newest 40 files, and for any other when you open it, but never while a print is
   running.
-- **After a power cut** both screens offer to continue. Check first that the part is still stuck to the plate.
+- **After a power cut** both screens offer to continue. Check first that the part is still stuck to the plate. If the
+  open engine was printing, the printer changes to it first, which takes about a minute.
+- **Pause before a layer:** in the print dialog under "Pause before layer", or while it prints, on both screens. The head
+  parks at the back and the bed stays warm. Resume when you are done. The open engine
+  stops exactly between two layers. Anycubic's engine has to be stopped from outside, a few lines into the layer.
+- **Filament left on a spool:** on the web page under **Change** next to a slot, on the touchscreen behind the pencil. The
+  spool on the holder has its own field. Prints are subtracted with the weight the slicer has worked out. Enter a new
+  amount when you put in another spool.
+- **Refill and stuck spools:** two switches in the filament options. Refill needs a second slot with the same material and
+  colour.
+- **Backup:** on the web page, **System**, **Backup**. "Put one back" shows what is in the file before it changes anything.
 - **Boot logo:** tap the screen to skip it.
+
+### Waiting list, and prints for later
+
+Open a file and press **Later**, on either screen.
+
+- **On the waiting list:** when a print is done, the message and both screens show what comes next. Take the finished
+  part off and press **Next** or **Print it**. Nothing on the list ever starts by itself, because the printer cannot know
+  whether the plate is empty.
+- **At a time you choose:** you say that the plate is empty now, and the printer starts by itself. If anything else is
+  printed before, the planned print is dropped and a message says so. After a power cut it still starts if the printer
+  is on again at that time. If the printer was off, it does not start later.
+- **Dry the filament before:** the dryer of the ACE Pro runs for 4 to 12 hours before the print. If the time you chose is
+  too early for that, the print starts right after the drying. All spools in an ACE are dried together, so the one that
+  takes the least heat decides: 45 °C as soon as PLA is in it.
+
+### Light, air filter and screen
+
+- **Settings, Light and air** on the touchscreen or **System** on the web page. All of it is off at first.
+- The filter blows warm air out. During a print with ABS that can make large parts come loose, so "After the print" is the
+  careful choice.
+- **Settings, Screen:** brightness, how long until the screen gets dark or goes off, and the PIN. Forgotten the PIN? Take
+  it away on the web page, or put an empty file named `open-s1-unlock.txt` on a USB drive, plug it in, type any PIN and
+  press OK.
+
+### A clogged nozzle
+
+**Settings, Unclog** on the touchscreen, or **Calibrate, Clogged nozzle** on the web page. Stay with the printer: it asks at
+every step and switches the heater off when nobody answers for 20 minutes. No print can start in the meantime. Useful to
+have: the thin cleaning needle, 30 cm of PLA, pliers or a glove.
+
+### More than one ACE Pro
+
+The slots of the second ACE are 5 to 8, of the third 9 to 12. With the open engine the ACE with the shorter way to the
+printer is the first one, and it keeps its number as long as it stays in the same socket. Anycubic's engine counts them in
+its own way. Check after the first start that slot 5 on the screen is slot 1 of the second ACE. This has been tried with
+pretend ACEs only.
+
+### What the camera looks after
+
+Both checks are off until you switch them on: on the web page under **Failure detection and timelapse**, on the
+touchscreen under **Settings, Print options**, page 2. The light in the printer has to be on.
+
+- **Check the first layer:** the print stops before layer 2, the camera compares the plate with the print file, and the
+  print goes on by itself after about a minute. It stays paused only when a good part of the layer is missing.
+- **Watch for failed prints:** every 12 seconds the camera looks for plastic on the plate where the print has none. A
+  higher sensitivity needs less of it. It cannot see what the head or a tall part hides.
+- Coloured filament only. White, grey and black look like the plate and its reflections. Orange is left out of the watch
+  because the print head is orange. There the older way is used, which only notices when the picture changes a lot.
+
+**A trained server** works with every colour. You need a computer on your network that runs while you print, with
+[Docker](https://docs.docker.com/get-docker/). It is the part "ml_api" of the project Obico, and it runs alone, without the
+rest of it and without an account:
+
+```
+git clone -b release https://github.com/TheSpaghettiDetective/obico-server.git
+cd obico-server/ml_api
+docker build -t obico-ml .
+docker run -d --restart unless-stopped --name obico-ml -p 3333:3333 obico-ml gunicorn --bind 0.0.0.0:3333 --workers 1 --timeout 120 wsgi
+```
+
+Open `http://<computer>:3333/hc/` in a browser: it says "ok". Then enter `http://<computer address>:3333` on the web page
+under **Help from a trained server** and switch on **Watch for failed prints**. The server loads each picture from the
+printer, so it has to reach the printer's address. If something does not work, the web page shows what the server
+answered last. Open S1's side of this has been tested with a stand-in for that server, not with the real one yet.
 
 ## 7. Messages to your phone
 
@@ -224,24 +298,74 @@ actions:
 - The printer talks only to Home Assistant. The Home Assistant app usually gets its messages through the servers of
   Google or Apple, with their text.
 
-## 8. Updates
+## 8. A password for the web page
+
+Without one, everybody on your network can use the printer.
+
+- **Set it** on the web page under **System**, **Password for this page**, or on the touchscreen under **Settings, Network**.
+  A browser stays logged in for 90 days.
+- **OrcaSlicer** needs the key that is then shown on the web page: enter it as **API Key** in the connection of the
+  printer. Other programs send it as `X-Api-Key`. A program that shows the camera adds it to the address:
+  `http://<printer address>/webcam/?action=stream&key=<key>`.
+- **`deploy_wifi.py`** takes it as `--key <key>`.
+- **Forgotten?** Take it away on the touchscreen: **Settings, Network**. After five wrong tries a device has to wait a minute.
+- The touchscreen itself never asks for it.
+
+## 9. On your phone, and from outside
+
+**At home:** open **Settings, On your phone** on the touchscreen and point the phone's camera at the code. Then add the page
+to the home screen: on an iPhone **Share**, **Add to Home Screen**, on Android the menu of the browser, **Add to Home
+screen**. It then opens like an app.
+
+**From outside your home**, without a VPN and without opening a port in the router: set a password first (part 8), then
+switch on **The way from outside** on that page, or on the web page under **System**, **On your phone**. The printer calls
+[localhost.run](https://localhost.run), a free service, and holds the line. After some seconds the address and its code
+appear.
+
+- The free address changes from time to time. The newest one is always on the touchscreen and on the web page at home.
+- The service in the middle can read what passes, the camera and your password included. If you do not want that, use a
+  VPN or a server of your own.
+- From outside, these stay closed: the password, updates, the motion engine, the backup, printer.cfg, the Wi-Fi, the PIN of
+  the screen, and restarting the printer. OrcaSlicer only works at home.
+- This has been tested with a stand-in for that service, not with the real one yet.
+
+**A server of your own** is any computer with SSH that can be reached from the internet. On the web page open **Through a
+server of your own**, enter server, user and the address the page will have, and save. Put the printer's key, which is
+shown then, into `~/.ssh/authorized_keys` of that user, best with
+`restrict,port-forwarding,permitlisten="localhost:8710"` in front of it. The page then arrives at port 8710 of that
+server. Let your web server pass it on, for example with nginx:
+
+```
+server {
+  listen 443 ssl;
+  server_name printer.example.com;
+  # ssl_certificate ...
+  location / {
+    proxy_pass http://127.0.0.1:8710;
+    proxy_set_header Host $host;
+    proxy_buffering off;
+  }
+}
+```
+
+## 10. Updates
 
 **From GitHub.** On the touchscreen open **Settings, Firmware, Updates**, on the web page **System**. "Check now" looks for
 a new version and shows what it brings; "Install" installs it. To have this done for you, choose "Tell me" (a look
 every day and a message) or "Install" (also installs it when nobody has used the printer for 30 minutes). Your settings
 stay. If the new version does not run well, the one from before comes back by itself, and "Go back" does it by hand.
-This is the only thing the printer needs the internet for.
+Besides the way from outside (part 9), this is the only thing the printer needs the internet for.
 
 **From a file.** On the web page, open **System** and upload `opens1_wifi_ota_v....tar.gz` of the new version. If a new version crashes
 three times in a row, the printer goes back to the previous one by itself.
 
-## 9. Back to the stock interface
+## 11. Back to the stock interface
 
 - On the web page: **System**, **Restore Stock Firmware**.
 - With a USB stick: copy `Restore_Stock_KS1.swu` to `aGVscF9zb3Nf/update.swu` as in step 2 and plug it in. After three
   beeps the printer restarts with the stock interface.
 
-## 10. Troubleshooting
+## 12. Troubleshooting
 
 ### "Waiting for the motion system" after an emergency stop
 

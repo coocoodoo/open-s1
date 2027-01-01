@@ -56,10 +56,14 @@ func (b *noticeBoard) add(n Notice) {
 // next is the oldest message that waits for a confirmation. The touchscreen leaves out those about
 // a print.
 func (b *noticeBoard) next(touch bool) *Notice {
+	return b.nextOf(func(n Notice) bool { return !touch || !n.Print })
+}
+
+func (b *noticeBoard) nextOf(wanted func(Notice) bool) *Notice {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, n := range b.list {
-		if !touch || !n.Print {
+		if wanted(n) {
 			return &n
 		}
 	}
@@ -411,10 +415,14 @@ type heatGoal struct {
 	until       time.Time
 }
 
+type dryRun struct {
+	temp float64
+	left float64 // minutes, at the last look
+}
+
 type watchState struct {
 	mu       sync.Mutex
-	drying   float64 // target temperature while the dryer runs
-	dryLeft  float64 // minutes, at the last look
+	drying   map[int]dryRun // by ACE, while its dryer runs
 	goal     *heatGoal
 	orphaned int
 }
@@ -450,15 +458,21 @@ func (s *OpenS1Server) tickNotices() {
 		}
 	}
 
-	if _, _, hub := hubState(st); hub != nil {
-		d, _ := hub["dryer_status"].(map[string]any)
-		if state := toString(d["status"]); state != "" && state != "stop" {
-			w.drying, w.dryLeft = math.Max(1, toFloat(d["target_temp"])), toFloat(d["remain_time"])
-		} else if w.drying > 0 {
-			if w.dryLeft <= 2 { // otherwise somebody stopped it
-				s.notices.add(Notice{Title: "Drying finished", Text: fmt.Sprintf("The filament in the ACE Pro was dried at %.0f°C.", w.drying), OK: true})
+	boxes := aceBoxes(st)
+	for _, b := range boxes {
+		on, target, left := boxDrying(b)
+		was, ran := w.drying[b.ID]
+		switch {
+		case on:
+			if w.drying == nil {
+				w.drying = map[int]dryRun{}
 			}
-			w.drying = 0
+			w.drying[b.ID] = dryRun{math.Max(1, target), left}
+		case ran:
+			if was.left <= 2 { // otherwise somebody stopped it
+				s.notices.add(Notice{Title: "Drying finished", Text: fmt.Sprintf("The filament in %s was dried at %.0f°C.", boxName(b.ID, len(boxes)), was.temp), OK: true})
+			}
+			delete(w.drying, b.ID)
 		}
 	}
 
@@ -471,6 +485,20 @@ func (s *OpenS1Server) tickNotices() {
 	} else {
 		w.orphaned = 0
 	}
+}
+
+// testOf is the page on which the result of a test print is chosen; empty for any other print.
+func (s *OpenS1Server) testOf(file string) string {
+	if t := s.flowTest(); t != nil && t.File == file {
+		return "flowtest"
+	}
+	if t := s.layerTest(); t != nil && t.File == file {
+		return "layertest"
+	}
+	if t := s.ghostTest(); t != nil && t.File == file {
+		return "ghosttest"
+	}
+	return ""
 }
 
 // printEnded is called when the engine stops working on a file.
@@ -496,7 +524,12 @@ func (s *OpenS1Server) printEnded(state, file, message string, seconds int) {
 			s.notices.add(Notice{Title: "Ghosting test finished", Text: "Look at the walls just behind the corners, with light from the side. Count the sections from the bottom and choose the highest one without waves.", OK: true, Page: "ghosttest"})
 			return
 		}
-		s.notices.add(Notice{Title: "Print finished", Text: fmt.Sprintf("%s is done after %s.", plainName(file), durText(seconds)), OK: true, Print: true})
+		n := Notice{Title: "Print finished", Text: fmt.Sprintf("%s is done after %s.", plainName(file), durText(seconds)), OK: true, Print: true}
+		if q := s.nextInList(); q != nil {
+			n.Text += fmt.Sprintf(" Next in the list: %s. Take this one off the plate first.", plainName(q.File))
+			n.Page = "queue"
+		}
+		s.notices.add(n)
 	case "error":
 		s.notices.add(Notice{Title: "The print stopped", Text: strings.TrimSpace(plainName(file) + " was not finished. " + sentence(explainEngineText(message))), Print: true})
 	}

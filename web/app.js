@@ -52,9 +52,9 @@ function switchTab(name, title) {
   if (name === 'dashboard') { loadAceConfig(); loadTimelapses(); }
   if (name === 'calibration') { loadCalibration(); loadFilaments(); }
   if (name === 'health') loadHMS();
-  if (name === 'files') loadFiles();
+  if (name === 'files') { loadFiles(); loadQueue(); }
   if (name === 'console') loadConsole();
-  if (name === 'system') { loadStorage(); loadPrivacy(); loadUpdate(); loadOTA(); loadConfig(true); loadScreen(); loadEngine(); loadNotify(); }
+  if (name === 'system') { loadStorage(); loadPrivacy(); loadUpdate(); loadOTA(); loadConfig(true); loadScreen(); loadEngine(); loadNotify(); loadOutside(); loadPIN(); }
   window.scrollTo(0, 0);
 }
 
@@ -214,9 +214,10 @@ function toggleCam() {
 }
 
 async function aceSlotSwitch(index) {
-  if (!confirm(`Load slot ${index + 1}? The printer heats the nozzle, takes out the old filament and loads this one.`)) return;
-  const r = await apiPost('/opens1/ace/slot', { action: 'switch', id: 0, index });
-  toast(r.error ? r.error.message : `Loading slot ${index + 1}. A message tells when it is done`);
+  const n = aceBase() + index + 1;
+  if (!confirm(`Load slot ${n}? The printer heats the nozzle, takes out the old filament and loads this one.`)) return;
+  const r = await apiPost('/opens1/ace/slot', { action: 'switch', id: aceHub.id || 0, index });
+  toast(r.error ? r.error.message : `Loading slot ${n}. A message tells when it is done`);
   pollState();
 }
 
@@ -254,7 +255,7 @@ async function setNozzleSize(d) {
 }
 
 async function aceDry(action, temp, duration) {
-  const r = await apiPost('/opens1/ace/dry', { action, id: 0, temp, duration, fan_speed: 7000 });
+  const r = await apiPost('/opens1/ace/dry', { action, id: aceHub.id || 0, temp, duration, fan_speed: 7000 });
   toast(r.error ? 'ACE Pro: ' + r.error.message : (action === 'stop' ? 'ACE Pro dryer stopped' : `ACE Pro dryer ON (${temp}°C)`));
 }
 
@@ -492,19 +493,22 @@ async function pollState() {
     const railAce = document.getElementById('railAce');
     const hubs = data.ace && data.ace.hub_status && data.ace.hub_status.filament_hubs;
     if (hubs && hubs.length) {
-      const h0 = hubs[0];
+      const h0 = shownHub(hubs);
       const ds = h0.dryer_status || {};
       const drying = !!(ds.status && ds.status !== 'stop');
       const dryTxt = drying ? `Drying ${ds.target_temp}°C (${Math.floor((ds.remain_time || 0) / 60)}h ${Math.round(ds.remain_time || 0) % 60}m left)` : 'Dryer Standby';
-      const slotsTxt = (h0.slots || []).map(s => `S${s.index + 1}: ${s.type || '?'} (${s.status})`).join(' · ');
+      const slotsTxt = (h0.slots || []).map(s => `S${aceBase() + s.index + 1}: ${s.type || '?'} (${s.status})`).join(' · ');
       aceEl.textContent = `${h0.filament_model || 'ACE Pro'} — ${dryTxt}${h0.temp ? ' · Chamber ' + h0.temp + '°C' : ''}`;
-      if (railAce) railAce.textContent = drying ? `Drying ${ds.target_temp}°C` : 'ACE Pro · 4 Slots';
+      if (railAce) railAce.textContent = drying ? `Drying ${ds.target_temp}°C` : `ACE Pro · ${hubs.length * 4} Slots`;
       const db = document.getElementById('aceDryBadge');
       if (db) {
         db.textContent = drying ? `Drying ${ds.target_temp}°C` : 'Dryer Standby';
         db.className = 'pill ' + (drying ? 'pill-green' : 'pill-neutral');
       }
       loadKinds();
+      spoolsLeft = data.spools || {};
+      const ext = document.getElementById('extLeft');
+      if (ext && document.activeElement !== ext) ext.value = spoolsLeft.ext === undefined ? '' : Math.round(spoolsLeft.ext);
       renderSpools(h0, data.ace.hub_status);
     } else if (data.ace && data.ace.connected !== false && Object.keys(data.ace).length > 0) {
       aceEl.textContent = 'ACE Pro Connected (4 Slots Ready)';
@@ -528,6 +532,10 @@ async function pollState() {
       if (stg) stg.checked = !!data.settings.spaghetti_enabled;
       const spt = document.getElementById('spaghettiPauseToggle');
       if (spt) spt.checked = !!data.settings.spaghetti_auto_pause;
+      const lct = document.getElementById('layerCheckToggle');
+      if (lct) lct.checked = !!data.settings.first_layer_check;
+      const fai = document.getElementById('failureAI');
+      if (fai && document.activeElement !== fai && !fai.dataset.typed) fai.value = data.settings.failure_ai || '';
       const ss = document.getElementById('spagSensSlider');
       const sv = document.getElementById('spagSensVal');
       if (ss && data.settings.spaghetti_sensitivity) { ss.value = data.settings.spaghetti_sensitivity; if (sv) sv.textContent = data.settings.spaghetti_sensitivity + '%'; }
@@ -909,7 +917,7 @@ async function loadOTA() {
       <div class="audit-row"><span>Wi-Fi OTA Receiver</span><span class="ok">ACTIVE (Local LAN Only)</span></div>
       <div class="audit-row"><span>Running Binary SHA-256</span><span class="muted" style="font-family:monospace">${sha}</span></div>
       <div class="audit-row"><span>Previous Binary Rollback</span><span class="${o.has_prev_binary ? 'ok' : 'muted'}">${o.has_prev_binary ? 'Available' : 'None yet'}</span></div>
-      <div class="audit-row"><span>Last Update</span><span class="muted">${o.last_update || 'Initial install'}</span></div>
+      <div class="audit-row"><span>Last Update</span><span class="muted">${o.last_update || 'Before the last restart'}</span></div>
     `;
   } catch {
     box.textContent = 'OTA status unavailable';
@@ -1231,6 +1239,14 @@ async function loadAceConfig() {
     if (ar) ar.checked = !!c.auto_refill;
     const ti = document.getElementById('aceTighten');
     if (ti) ti.checked = !!c.tighten_spool;
+    const st = document.getElementById('aceStuck');
+    if (st) {
+      st.checked = !!c.clog_detect || !c.can_watch_stuck;
+      st.disabled = !c.can_watch_stuck;
+      document.getElementById('aceStuckNote').textContent = c.can_watch_stuck
+        ? 'Pauses when the filament does not follow: a tangled spool, a blocked tube or a clogged nozzle.'
+        : "Anycubic's engine does this in its own way, always.";
+    }
     if (fl && c.flush_multiplier) { fl.value = c.flush_multiplier; updateFlushLabel(c.flush_multiplier); }
   } catch {}
 }
@@ -1238,12 +1254,12 @@ async function loadAceConfig() {
 async function saveAceConfig() {
   const auto_refill = !!document.getElementById('aceAutoRefill')?.checked;
   const flush_multiplier = Number(document.getElementById('flushSlider')?.value || 1.0);
-  const r = await apiPost('/opens1/ace/config', { auto_refill, flush_multiplier, tighten_spool: !!document.getElementById('aceTighten')?.checked });
+  const r = await apiPost('/opens1/ace/config', { auto_refill, flush_multiplier, tighten_spool: !!document.getElementById('aceTighten')?.checked, ...(document.getElementById('aceStuck')?.disabled === false ? { clog_detect: document.getElementById('aceStuck').checked } : {}) });
   toast(r.error ? 'ACE config error: ' + r.error.message : `ACE Pro saved (Refill:${auto_refill?'ON':'OFF'}, Flush:${flush_multiplier.toFixed(2)}×)`);
 }
 
 async function aceAction(action, slot) {
-  const r = await apiPost('/opens1/ace/action', { action, slot });
+  const r = await apiPost('/opens1/ace/action', { action, slot: aceBase() + slot });
   toast(r.error ? r.error.message : r.started ? 'Started. A message tells when it is done' : `ACE Pro ${action} done`);
   pollState();
 }
@@ -1253,7 +1269,8 @@ function renderVisionStatus(v) {
   const txt = document.getElementById('spagScoreTxt');
   if (txt) {
     const m = v.metrics || {};
-    txt.textContent = `Anomaly: ${v.anomaly_score || 0}/100 · Edges: ${m.edge_density || 0}%${v.recording ? ' · REC ' + v.frames_recorded + 'f' : ''}`;
+    const how = { plate: 'plate compared with the print', server: 'judged by your server', picture: 'only by how much the picture changes' }[v.method];
+    txt.textContent = `Suspicion ${Math.round(v.anomaly_score || 0)} of 100${how ? ', ' + how : ''}${v.recording ? ', recording ' + v.frames_recorded + ' pictures' : ''}`;
   }
   const ban = document.getElementById('spaghettiAlertBanner');
   const at = document.getElementById('spaghettiAlertTxt');
@@ -1261,6 +1278,20 @@ function renderVisionStatus(v) {
     ban.style.display = v.alert_active ? 'flex' : 'none';
     at.textContent = v.alert_message || '';
   }
+  const an = document.getElementById('failureAINote');
+  if (an) an.textContent = v.server_error ? 'Last try: ' + v.server_error : '';
+}
+
+function typingAI() { document.getElementById('failureAI').dataset.typed = 1; }
+
+async function saveFailureAI() {
+  const field = document.getElementById('failureAI'), want = field.value.trim();
+  const r = await apiPost('/opens1/settings', { failure_ai: want });
+  if (r.error) { toast(r.error.message); return; }
+  if (want && !r.failure_ai) { toast('That is not the address of a computer on your network'); return; }
+  delete field.dataset.typed;
+  field.value = r.failure_ai || '';
+  toast(want ? 'The server is asked while the watch is on' : 'No server is asked');
 }
 
 async function saveVisionSettings() {
@@ -1268,8 +1299,9 @@ async function saveVisionSettings() {
   const spaghetti_auto_pause = !!document.getElementById('spaghettiPauseToggle')?.checked;
   const spaghetti_sensitivity = Number(document.getElementById('spagSensSlider')?.value || 60);
   const timelapse_enabled = !!document.getElementById('timelapseToggle')?.checked;
-  await apiPost('/opens1/settings', { spaghetti_enabled, spaghetti_auto_pause, spaghetti_sensitivity, timelapse_enabled });
-  toast('Saved local vision & timelapse settings');
+  const first_layer_check = !!document.getElementById('layerCheckToggle')?.checked;
+  await apiPost('/opens1/settings', { spaghetti_enabled, spaghetti_auto_pause, spaghetti_sensitivity, timelapse_enabled, first_layer_check });
+  toast('Saved');
 }
 
 async function runSpaghettiScan() {
@@ -1277,7 +1309,7 @@ async function runSpaghettiScan() {
   const r = await apiPost('/opens1/spaghetti/scan');
   if (r.error) { toast('CV scan error: ' + r.error.message); return; }
   renderVisionStatus(r);
-  toast(`CV Scan: Anomaly ${r.anomaly_score || 0}/100 (Edges ${(r.metrics && r.metrics.edge_density) || 0}%)`);
+  toast(`Suspicion ${Math.round(r.anomaly_score || 0)} of 100`);
 }
 
 async function resetSpaghetti() {
@@ -1299,7 +1331,7 @@ async function loadTimelapses() {
   try {
     const res = await apiGet('/opens1/timelapse/list');
     const files = timelapses = res.files || [];
-    if (!files.length) { box.innerHTML = '<span class="muted">No local timelapses yet — enable recording or click Test Snap.</span>'; return; }
+    if (!files.length) { box.innerHTML = '<span class="muted">No local timelapses yet — switch on the recording, or press "Record a test clip".</span>'; return; }
     box.innerHTML = files.map((f, i) => {
       const recording = res.status && res.status.recording && res.status.recording_file === f.name;
       const thumb = f.thumb_url ? `<img src="${esc(f.thumb_url)}" alt="" loading="lazy" />` : '';

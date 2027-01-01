@@ -382,6 +382,7 @@ func (s *OpenS1Server) watchEngine(every time.Duration) {
 			}
 		}
 		s.tellSlots()
+		s.tellHub()
 	}
 }
 
@@ -435,10 +436,10 @@ func (s *OpenS1Server) afterOpenEngineStopped() {
 	}
 }
 
-// beginEngineSwitch starts the switch to the "open" or the "stock" engine in the background; a
-// message on the screens says how it went. When it is not started, the answer is not
-// http.StatusAccepted, and the text says why.
-func (s *OpenS1Server) beginEngineSwitch(want string) (int, string) {
+// claimSwitch checks whether the switch to the "open" or the "stock" engine can begin now, and keeps
+// others from beginning one. After http.StatusAccepted doSwitch has to follow; otherwise the text
+// says why not.
+func (s *OpenS1Server) claimSwitch(want string) (int, string) {
 	if why := s.printAtRisk(); why != "" {
 		return http.StatusConflict, "Not now: " + why + "."
 	}
@@ -446,31 +447,44 @@ func (s *OpenS1Server) beginEngineSwitch(want string) (int, string) {
 		return http.StatusBadRequest, "The open engine is not on the printer yet."
 	}
 	s.engine.mu.Lock()
+	defer s.engine.mu.Unlock()
 	if s.engine.switching {
-		s.engine.mu.Unlock()
 		return http.StatusConflict, "A switch is already under way."
 	}
 	s.engine.switching, s.engine.lastError, s.engine.tests = true, "", nil
-	s.engine.mu.Unlock()
+	return http.StatusAccepted, "Switching to the " + want + " engine."
+}
+
+// doSwitch does what was claimed. It takes a while.
+func (s *OpenS1Server) doSwitch(want string) error {
+	var err error
+	if want == "open" {
+		err = s.useOpenEngine()
+	} else {
+		err = s.useStockEngine()
+	}
+	if err == nil && want == "open" {
+		s.askEngineTests()
+	}
+	s.engine.mu.Lock()
+	defer s.engine.mu.Unlock()
+	s.engine.switching, s.engine.lastAt = false, time.Now()
+	s.engine.seenAt = time.Time{}
+	if err != nil {
+		s.engine.lastError = err.Error()
+		log.Printf("[engine] switch to the %s engine failed: %v", want, err)
+	}
+	return err
+}
+
+// beginEngineSwitch is the switch in the background; a message on the screens says how it went.
+func (s *OpenS1Server) beginEngineSwitch(want string) (int, string) {
+	code, text := s.claimSwitch(want)
+	if code != http.StatusAccepted {
+		return code, text
+	}
 	go func() {
-		var err error
-		if want == "open" {
-			err = s.useOpenEngine()
-		} else {
-			err = s.useStockEngine()
-		}
-		if err == nil && want == "open" {
-			s.askEngineTests()
-		}
-		s.engine.mu.Lock()
-		s.engine.switching, s.engine.lastAt = false, time.Now()
-		s.engine.seenAt = time.Time{}
-		if err != nil {
-			s.engine.lastError = err.Error()
-		}
-		s.engine.mu.Unlock()
-		if err != nil {
-			log.Printf("[engine] switch to the %s engine failed: %v", want, err)
+		if err := s.doSwitch(want); err != nil {
 			s.notices.add(Notice{Title: "The engine was not switched", Text: sentence(err.Error())})
 			return
 		}
@@ -480,7 +494,7 @@ func (s *OpenS1Server) beginEngineSwitch(want string) (int, string) {
 		}
 		s.notices.add(Notice{Title: "Engine switched", Text: text, OK: true})
 	}()
-	return http.StatusAccepted, "Switching to the " + want + " engine."
+	return code, text
 }
 
 func (s *OpenS1Server) registerEngineRoutes(mux *http.ServeMux) {

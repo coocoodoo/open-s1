@@ -138,6 +138,11 @@ func (s *OpenS1Server) chosenConnections() []string {
 	if s.notify != nil && s.notify.config().Enabled {
 		list = append(list, "messages to your own server")
 	}
+	if s.outside != nil {
+		if c := s.outside.config(); c.On {
+			list = append(list, "the way from outside, through "+nonEmpty(c.Server, outsidePublic))
+		}
+	}
 	return list
 }
 
@@ -256,6 +261,10 @@ func (s *OpenS1Server) registerOpenS1Routes(mux *http.ServeMux) {
 			"notice":     s.notices.next(false),
 			"resume":     s.resumeInfo(),
 			"resuming":   s.resuming(),
+			"spools":     s.spools.all(),
+			"queue":      s.queueBrief(),
+			"guide":      s.guide.on(),
+			"door":       s.outside.config().On,
 			"storage":    getDiskUsage(s.gcodeDir),
 			"z_trim":     map[string]any{"saved": s.settings.Get().FirstLayerTrim, "unsaved": s.liveTrim()},
 		})

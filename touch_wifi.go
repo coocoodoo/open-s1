@@ -234,3 +234,29 @@ func (a *TouchApp) wifiLabel() string {
 	}
 	return nonEmpty(v.Current, "not connected")
 }
+
+// pageWebKey sets the password of the web page. The screen shows it on request, so it is typed once.
+func (a *TouchApp) pageWebKey(f *touchFrame) {
+	c, th := a.canvas, f.th
+	if a.keyLine.max == 0 {
+		a.keyLine = touchText{max: 63, secret: true}
+	}
+	a.header("Password for the web page", a.toNetwork)
+	a.textField(70, &a.keyLine, "New password")
+	note, col := fmt.Sprintf("At least %d letters, digits or signs", authShortest), th.Muted
+	if a.keyErr != "" {
+		note, col = a.keyErr, th.Danger
+	}
+	c.DrawTTF(pageX+4, 125, FontSM, c.Fit(FontSM, note, pageW-8), col)
+	ready := len(a.keyLine.text) >= authShortest
+	a.keyboard(&a.keyLine, "Save", ready, func() {
+		if !ready {
+			a.keyErr = fmt.Sprintf("That is too short: at least %d letters, digits or signs", authShortest)
+			return
+		}
+		word := a.keyLine.text
+		a.keyLine, a.keyErr = touchText{}, ""
+		a.toNetwork()
+		a.run("The web page asks for the password now", func() error { return a.srv.auth.set(word) })
+	})
+}

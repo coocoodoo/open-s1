@@ -4,7 +4,13 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Open S1 · Kobra S1</title>
+  <meta name="theme-color" content="#17181a" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="Open S1" />
   <link rel="icon" href="logo_icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="icon-192.png" />
+  <link rel="manifest" href="app.webmanifest" />
   <link rel="stylesheet" href="app.css" />
 </head>
 <body>
@@ -134,6 +140,13 @@
                 </div>
               </div>
               <div id="prepBanner" class="prep-banner" style="display:none"></div>
+              <div class="pause-why" id="pauseWhy" hidden></div>
+              <div class="pause-row" id="pauseRow" hidden>
+                <label for="pauseLayer">Pause before layer</label>
+                <input type="number" id="pauseLayer" min="2" step="1" />
+                <button class="btn btn-sm btn-plain" onclick="addPause()">Add</button>
+                <span id="pauseList"></span>
+              </div>
               <div class="job-actions">
                 <button class="btn btn-plain" id="btnPause" onclick="jobAction('/printer/print/pause','Pausing')"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg>Pause</button>
                 <button class="btn btn-primary" id="btnResume" onclick="jobAction('/printer/print/resume','Resuming')"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M7 5l12 7-12 7V5z"/></svg>Resume</button>
@@ -142,6 +155,7 @@
                 <button class="btn btn-plain" id="btnSkip" onclick="document.getElementById('partsCard').scrollIntoView({behavior:'smooth',block:'center'})"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5l8 4.5 8-4.5M12 12v9"/></svg>Skip a part</button>
                 <button class="btn btn-primary" id="btnFiles" onclick="switchTab('files','Print files')">Choose a file</button>
               </div>
+              <div id="queueBox" class="queue-box" hidden></div>
             </div>
 
             <!-- First layer and speed -->
@@ -218,12 +232,20 @@
               <div class="btn-row" style="margin-bottom:12px">
                 <label class="toggle-lbl"><input type="checkbox" id="spaghettiToggle" onchange="saveVisionSettings()" /> Watch for failed prints</label>
                 <label class="toggle-lbl"><input type="checkbox" id="spaghettiPauseToggle" onchange="saveVisionSettings()" /> Pause when one is found</label>
+                <label class="toggle-lbl"><input type="checkbox" id="layerCheckToggle" onchange="saveVisionSettings()" /> Check the first layer</label>
                 <label class="toggle-lbl"><input type="checkbox" id="timelapseToggle" onchange="saveVisionSettings()" /> Record timelapses</label>
               </div>
               <div class="slider-row">
-                <label><span>Sensitivity <small class="muted" id="spagScoreTxt">Anomaly: 0/100</small></span> <strong id="spagSensVal">60%</strong></label>
+                <label><span>Sensitivity <small class="muted" id="spagScoreTxt"></small></span> <strong id="spagSensVal">60%</strong></label>
                 <input type="range" min="20" max="95" value="60" id="spagSensSlider" onchange="saveVisionSettings()" oninput="document.getElementById('spagSensVal').textContent=this.value+'%'" />
               </div>
+              <p class="hint" id="visionNote">The camera compares the plate with the print file. It can tell coloured filament from the plate, but not white, grey or black. For the first layer the print stops for about a minute before layer 2 and goes on by itself.</p>
+              <details class="ai-box">
+                <summary>Help from a trained server</summary>
+                <p class="hint">Another computer on your network can look at the pictures with the open source network of the Obico project. That works with every colour. How to start it is in the installation guide. Nothing leaves your network.</p>
+                <div class="btn-row"><input type="text" id="failureAI" oninput="typingAI()" placeholder="http://192.168.1.20:3333" autocomplete="off" aria-label="Address of the server" /><button class="btn btn-sm btn-plain" onclick="saveFailureAI()">Save</button></div>
+                <div class="muted" id="failureAINote"></div>
+              </details>
               <div class="sub-h">Videos <button class="btn btn-sm btn-plain" onclick="takeTimelapseSnap()">Record a test clip</button></div>
               <div id="timelapseList" class="tl-list"><span class="muted">No timelapses yet.</span></div>
             </div>
@@ -332,13 +354,14 @@
             <!-- ACE Pro -->
             <div class="card">
               <div class="card-head"><h2>ACE Pro</h2><span class="pill pill-neutral" id="aceDryBadge">Standby</span></div>
+              <div class="seg-group seg-compact" id="aceTabs" hidden></div>
               <div id="aceSummary" class="muted" style="margin-bottom:10px">Checking the ACE Pro</div>
               <div id="aceSlotsBar" class="ace-slots-grid"></div>
               <div class="btn-row" style="margin-top:12px">
-                <button class="btn btn-sm btn-plain" onclick="aceAction('feed',0)">Feed 1</button>
-                <button class="btn btn-sm btn-plain" onclick="aceAction('feed',1)">Feed 2</button>
-                <button class="btn btn-sm btn-plain" onclick="aceAction('feed',2)">Feed 3</button>
-                <button class="btn btn-sm btn-plain" onclick="aceAction('feed',3)">Feed 4</button>
+                <button class="btn btn-sm btn-plain feed-btn" onclick="aceAction('feed',0)">Feed 1</button>
+                <button class="btn btn-sm btn-plain feed-btn" onclick="aceAction('feed',1)">Feed 2</button>
+                <button class="btn btn-sm btn-plain feed-btn" onclick="aceAction('feed',2)">Feed 3</button>
+                <button class="btn btn-sm btn-plain feed-btn" onclick="aceAction('feed',3)">Feed 4</button>
                 <button class="btn btn-sm btn-plain" onclick="aceAction('cut',0)">Cut</button>
                 <button class="btn btn-sm btn-plain" onclick="aceAction('unwind_all',0)">Unload all</button>
               </div>
@@ -354,7 +377,10 @@
                 <label><span>Purge at a colour change <small class="muted" id="flushSave">(vs 1.50× stock)</small></span> <strong id="flushVal">1.00×</strong></label>
                 <input type="range" min="0.4" max="1.8" step="0.05" value="1.0" id="flushSlider" onchange="saveAceConfig()" oninput="updateFlushLabel(this.value)" />
               </div>
+              <div class="line"><span>Left on the spool on the holder</span><span class="left-row"><input type="number" id="extLeft" min="0" max="5000" step="10" placeholder="not known" onchange="saveExtLeft()" /> g</span></div>
               <label class="toggle-lbl"><input type="checkbox" id="aceAutoRefill" onchange="saveAceConfig()" /> Continue with a matching spool when one runs out</label>
+              <label class="toggle-lbl"><input type="checkbox" id="aceStuck" onchange="saveAceConfig()" /> Notice a stuck spool</label>
+              <div class="muted small-note" id="aceStuckNote"></div>
               <label class="toggle-lbl"><input type="checkbox" id="aceTighten" onchange="saveAceConfig()" /> Keep the spools tight: unload in short pieces</label>
             </div>
           </div>
@@ -369,6 +395,10 @@
           <button class="btn btn-primary" onclick="pickFile(true)">Upload and print</button>
           <button class="btn btn-plain push" onclick="loadFiles()"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0 1.5 5.5M20 4v7h-7"/></svg>Refresh</button>
           <div id="uploadStatus" class="muted"></div>
+        </div>
+        <div class="card" id="queueCard">
+          <div class="card-head"><h2>Waiting list <span class="mini-tag" id="queueCount"></span></h2></div>
+          <div id="queueList"></div>
         </div>
         <div class="file-bar">
           <div class="seg-group seg-compact" role="tablist">
@@ -399,6 +429,10 @@
 
       <section id="tab-calibration" class="tab-panel">
         <div class="grid-2">
+          <div class="card span-2">
+            <div class="card-head"><h2>Clogged nozzle</h2><button class="btn btn-sm btn-primary" onclick="openUnclog()">Open the helper</button></div>
+            <p class="hint" style="margin:0">Nothing or too little comes out? The printer leads you through it step by step, up to a cold pull. The same helper is on the touchscreen: Settings, Unclog.</p>
+          </div>
           <!-- CARD 5 (FULL WIDTH): BED MESH HEIGHTMAP (5x5..9x9) & AUTO CALIBRATION SUITE -->
           <div class="card span-2">
             <div class="card-head" style="flex-wrap:wrap">
@@ -542,7 +576,7 @@
 
       <section id="tab-system" class="tab-panel">
         <div class="grid-2">
-          <div class="card">
+          <div class="card" data-home>
             <div class="card-head">
               <h2>Updates from GitHub <span class="mini-tag" id="updTag" hidden></span></h2>
               <select id="updMode" onchange="saveUpdateMode()" title="The only connection Open S1 makes to the internet. Nothing about the printer is sent.">
@@ -559,7 +593,7 @@
               <button class="btn btn-plain" id="updBack" onclick="rollbackOTA()" hidden>Go back</button>
             </div>
           </div>
-          <div class="card">
+          <div class="card" data-home>
             <div class="card-head">
               <h2>Local Wi-Fi OTA Updates <span class="mini-tag">Auto-Rollback</span></h2>
               <button class="btn btn-sm btn-plain" onclick="loadOTA()">Refresh</button>
@@ -575,7 +609,7 @@
             </div>
             <div id="otaMsg" class="muted" style="margin-top:8px"></div>
           </div>
-          <div class="card">
+          <div class="card" data-home>
             <div class="card-head">
               <h2>Local Wi-Fi Configuration</h2>
               <button class="btn btn-sm btn-plain" onclick="scanWifi()">Scan</button>
@@ -590,7 +624,90 @@
               <button class="btn btn-primary" onclick="connectWifi()">Save &amp; Connect Wi-Fi</button>
             </div>
             </div>
+          <div class="card" id="accessCard">
+            <div class="card-head"><h2>Password for this page <span class="mini-tag" id="accessTag">Off</span></h2><button class="btn btn-sm btn-plain" id="accessLogout" onclick="logout()" hidden>Log out</button></div>
+            <div class="card-sep"></div>
+            <p class="hint">Without one, everybody on your network can use the printer. Forgotten? Take it away on the printer's screen: Settings, Network.</p>
+            <div class="wifi-form" data-home>
+              <div id="accessOldRow" hidden><label for="accessOld">Password now</label> <input type="password" id="accessOld" autocomplete="current-password" /></div>
+              <label for="accessNew">New password</label>
+              <input type="password" id="accessNew" autocomplete="new-password" placeholder="6 letters or more" />
+              <label for="accessAgain">Once more</label>
+              <input type="password" id="accessAgain" autocomplete="new-password" />
+              <div class="btn-row">
+                <button class="btn btn-primary" id="accessSet" onclick="setAccess(false)">Set the password</button>
+                <button class="btn btn-plain" id="accessOffBtn" onclick="setAccess(true)" hidden>Take it away</button>
+              </div>
+            </div>
+            <div id="accessKeyRow" hidden>
+              <div class="line"><span>Key for OrcaSlicer</span><code id="accessKey"></code></div>
+              <p class="hint">In OrcaSlicer, open the connection of the printer and enter it as API key. Other programs send it as "X-Api-Key". A camera program adds it to the address: <code>/webcam/?action=stream&amp;key=...</code></p>
+            </div>
+          </div>
+          <div class="card" id="phoneCard" data-home>
+            <div class="card-head"><h2>On your phone</h2></div>
+            <div class="card-sep"></div>
+            <div class="qr-row">
+              <img id="qrHome" class="qr" alt="The address as a code for the phone's camera" />
+              <div><strong id="qrHomeText"></strong>
+                <p class="hint">Point the phone's camera at the code and open the page, in the same Wi-Fi. Then add it to the home screen: on an iPhone Share and "Add to Home Screen", on Android the menu and "Add to Home screen". It then opens like an app.</p></div>
+            </div>
+            <div class="sub-h">From outside your home <span class="mini-tag" id="doorTag">Off</span></div>
+            <p class="hint">The printer holds a line to a server on the internet, and the page can be opened through it. No VPN, and no open port in your router. It needs the password. The server in the middle can read what passes. Updates, the password, the backup and printer.cfg stay closed from outside.</p>
+            <div class="qr-row" id="doorQR" hidden>
+              <img id="qrOut" class="qr" alt="The address from outside as a code" />
+              <div><a id="doorAddress" target="_blank" rel="noreferrer"></a><p class="hint">With the free server the address changes from time to time. The newest one is always here and on the touchscreen: Settings, On your phone.</p></div>
+            </div>
+            <p class="muted" id="doorNote"></p>
+            <div class="btn-row">
+              <button class="btn btn-primary" id="doorOn" onclick="openDoor()">Open the way from outside</button>
+              <button class="btn btn-plain" id="doorOff" onclick="closeDoor()" hidden>Close it</button>
+              <button class="btn btn-plain" id="doorForget" onclick="forgetDoor()" hidden>Accept the new server</button>
+            </div>
+            <details class="ai-box">
+              <summary>Through a server of your own</summary>
+              <p class="hint">Any computer with SSH that can be reached from the internet. The page arrives there at port <span id="doorPort"></span>, and your web server shows it under your address. The installation guide says how.</p>
+              <div class="wifi-form">
+                <label for="doorServer">Server</label><input type="text" id="doorServer" placeholder="empty: localhost.run" autocomplete="off" />
+                <label for="doorUser">User</label><input type="text" id="doorUser" autocomplete="off" />
+                <label for="doorOwn">Address of the page</label><input type="text" id="doorOwn" placeholder="printer.example.com" autocomplete="off" />
+                <div class="btn-row"><button class="btn btn-sm btn-plain" onclick="saveDoorServer()">Save</button></div>
+              </div>
+              <div id="doorKeyRow" hidden><p class="hint">The printer's key, for <code>authorized_keys</code> on that server:</p><code id="doorKey" class="long-code"></code></div>
+            </details>
+          </div>
+          <div class="card" data-home>
+            <div class="card-head"><h2>Touchscreen <span class="mini-tag" id="pinTag">No PIN</span></h2></div>
+            <div class="card-sep"></div>
+            <div class="slider-row"><label><span>Brightness</span> <strong id="scBrightVal">100%</strong></label>
+              <input type="range" min="20" max="100" step="10" value="100" id="scBright" onchange="saveExtras()" oninput="document.getElementById('scBrightVal').textContent=this.value+'%'" /></div>
+            <label class="line"><span>Rests when nobody touches it for</span><select id="scMinutes" onchange="saveExtras()"><option value="0">Never</option><option value="1">1 minute</option><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option></select></label>
+            <label class="line"><span>Then it</span><select id="scRest" onchange="saveExtras()"><option value="dim">gets dark</option><option value="off">goes off</option></select></label>
+            <p class="hint">With a PIN it also locks when it rests. The emergency stop works without the PIN.</p>
+            <div class="btn-row"><input type="password" id="pinNew" inputmode="numeric" maxlength="8" placeholder="4 to 8 digits" autocomplete="off" aria-label="New PIN" style="max-width:140px" />
+              <button class="btn btn-plain" id="pinSet" onclick="setPIN()">Set a PIN</button>
+              <button class="btn btn-plain" id="pinLock" onclick="lockScreen()" hidden>Lock now</button>
+              <button class="btn btn-plain" id="pinOff" onclick="dropPIN()" hidden>No PIN</button></div>
+          </div>
           <div class="card">
+            <div class="card-head"><h2>Light and air</h2></div>
+            <div class="card-sep"></div>
+            <label class="line"><span>Light on when a print is prepared</span><input type="checkbox" class="switch" id="exLightOn" onchange="saveExtras()" /></label>
+            <label class="line"><span>Light off after a print</span><select id="exLightOff" onchange="saveExtras()"><option value="0">Never</option><option value="5">After 5 minutes</option><option value="15">After 15 minutes</option><option value="30">After 30 minutes</option><option value="60">After 1 hour</option></select></label>
+            <label class="line"><span>Air filter for ABS, ASA and other filaments that smell</span><select id="exFilter" onchange="saveExtras()"><option value="off">Off</option><option value="after">After the print</option><option value="during">During and after</option></select></label>
+            <p class="hint">After a print the filter runs for 10 minutes. During one it also takes warm air away, which can make large ABS parts come loose. To dry the filament before a print, choose Later in the print dialog.</p>
+          </div>
+          <div class="card" data-home>
+            <div class="card-head"><h2>Backup</h2></div>
+            <div class="card-sep"></div>
+            <p class="hint">Settings, calibrated filaments, slots, spool amounts, counters and the list of prints in one file. Passwords and the Wi-Fi are not in it. The bed and the vibration are measured anew.</p>
+            <div class="btn-row">
+              <button class="btn btn-primary" onclick="saveBackup()">Save a backup</button>
+              <button class="btn btn-plain" onclick="document.getElementById('backupFile').click()">Put one back</button>
+              <input type="file" id="backupFile" accept=".json,application/json" style="display:none" onchange="restoreBackup(this)" />
+            </div>
+          </div>
+          <div class="card" data-home>
             <div class="card-head">
               <h2>Messages to your phone <button class="help-btn" onclick="openNotifyHelp()" aria-label="How to set this up" title="How to set this up">?</button></h2>
               <label class="toggle-lbl"><input type="checkbox" id="notifyOn" /> Send messages</label>
@@ -620,7 +737,7 @@
             <p class="muted" id="notifyNote"></p>
             <button class="btn btn-plain" id="notifyAccept" onclick="acceptOwnCert()" hidden>Accept and try again</button>
           </div>
-          <div class="card" id="screenCard"><div class="card-head"><h2>Printer screen</h2><button class="btn btn-sm btn-plain" onclick="loadScreen()">Refresh</button></div><div class="card-sep"></div>
+          <div class="card" id="screenCard" data-home><div class="card-head"><h2>Printer screen</h2><button class="btn btn-sm btn-plain" onclick="loadScreen()">Refresh</button></div><div class="card-sep"></div>
             <img id="screenImg" class="screen-view" alt="What the printer's touchscreen shows" onclick="tapScreen(event)" />
             <p class="muted" id="screenNote">A click on the picture is a tap on the printer.</p>
           </div>
@@ -628,14 +745,14 @@
             <div class="progress-bar"><div class="progress-fill" id="storageFill" style="width:0%"></div></div>
             <div class="facts" id="storageFacts"></div>
           </div>
-          <div class="card"><div class="card-head"><h2>Restart and restore</h2></div><div class="card-sep"></div>
+          <div class="card" data-home><div class="card-head"><h2>Restart and restore</h2></div><div class="card-sep"></div>
             <div class="btn-row">
               <button class="btn btn-plain" onclick="restartFirmware()">Firmware Restart</button>
               <button class="btn btn-plain" onclick="confirmReboot()">Reboot Printer</button>
               <button class="btn btn-danger-outline" onclick="confirmRestoreStock()">Restore Stock Firmware</button>
             </div>
           </div>
-          <div class="card" id="engineCard">
+          <div class="card" id="engineCard" data-home>
             <div class="card-head">
               <h2>Motion engine <span class="mini-tag">Test</span></h2>
               <button class="btn btn-sm btn-plain" onclick="loadEngine()">Refresh</button>
@@ -651,7 +768,7 @@
             </div>
             <div id="engineMsg" class="muted" style="margin-top:8px"></div>
           </div>
-          <div class="card">
+          <div class="card" data-home>
             <div class="card-head">
               <h2>Live Zero-Cloud Privacy Audit</h2>
               <button class="btn btn-sm btn-plain" onclick="loadPrivacy()">Re-Verify</button>
@@ -659,7 +776,7 @@
             <div class="card-sep"></div>
             <div id="privacyReport" class="audit-list">Running audit…</div>
           </div>
-          <div class="card span-2">
+          <div class="card span-2" data-home>
             <div class="card-head">
               <h2>printer.cfg Editor</h2>
               <div class="btn-group">
@@ -686,6 +803,7 @@
           <output id="dialogLayerOut">--</output>
           <input type="range" id="dialogLayer" min="1" max="1" value="1" aria-label="Layer" oninput="scrubDialog(this.value)" />
           <button class="btn btn-sm btn-plain" onclick="toggleDialogTypes()">Types</button>
+          <button class="btn btn-sm btn-plain" onclick="addDialogPause()" title="Pause before the layer the slider shows">Pause here</button>
         </div>
       </div>
       <div class="dialog-side">
@@ -700,9 +818,11 @@
           <label class="line"><span>Measure vibration</span><input type="checkbox" class="switch" id="dlgVib" /></label>
         </div>
         <label class="line"><span>Record a timelapse</span><input type="checkbox" class="switch" id="dlgTimelapse" /></label>
+        <div class="pause-row" id="dialogPauses" hidden></div>
         <div class="muted" id="dialogNote"></div>
         <div class="dialog-actions">
           <button class="btn btn-plain" onclick="document.getElementById('printDialog').close()">Close</button>
+          <button class="btn btn-plain" onclick="openLater()">Later</button>
           <button class="btn btn-primary" id="dialogPrint" onclick="printFromDialog()"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M7 5l12 7-12 7V5z"/></svg>Print</button>
         </div>
       </div>
@@ -739,6 +859,16 @@
     </div>
   </dialog>
 
+  <!-- The printer has a password -->
+  <dialog id="loginDialog" class="dialog dialog-small" aria-labelledby="loginTitle" oncancel="event.preventDefault()">
+    <form class="dialog-side" onsubmit="login(event)">
+      <h2 id="loginTitle">This printer has a password</h2>
+      <input type="password" id="loginPass" autocomplete="current-password" aria-label="Password" />
+      <div class="muted" id="loginNote">Forgotten? Take it away on the printer's screen: Settings, Network.</div>
+      <div class="dialog-actions"><button class="btn btn-primary" type="submit">Log in</button></div>
+    </form>
+  </dialog>
+
   <!-- What is in a slot of the ACE -->
   <dialog id="slotDialog" class="dialog dialog-small" aria-labelledby="slotTitle">
     <div class="dialog-side">
@@ -748,6 +878,9 @@
       <div class="swatches" id="slotColors"></div>
       <label class="line"><span>Exact colour</span><input type="color" id="slotColor" oninput="pickSlotColor(this.value)" /></label>
       <div class="muted" id="slotOrca"></div>
+      <label class="line"><span>Left on the spool</span><span class="left-row"><input type="number" id="slotLeft" min="0" max="5000" step="10" placeholder="not known" /> g
+        <button type="button" class="btn btn-sm btn-plain" onclick="document.getElementById('slotLeft').value = 1000">Full</button></span></label>
+      <p class="hint">Say it once. Every print is taken off, and you are told before a print that needs more than there is.</p>
       <div class="dialog-actions">
         <button class="btn btn-plain" onclick="document.getElementById('slotDialog').close()">Cancel</button>
         <button class="btn btn-plain" id="slotTag" onclick="saveSlot(true)" hidden>Read the tag</button>
@@ -757,6 +890,43 @@
   </dialog>
 
   <!-- How something ended. Stays until it is confirmed here or on the printer. -->
+  <dialog id="laterDialog" class="dialog dialog-small" aria-labelledby="laterTitle">
+    <div class="dialog-side">
+      <h2 id="laterTitle">Print it later</h2>
+      <div class="muted" id="laterName"></div>
+      <div class="sub-h">On the waiting list</div>
+      <p class="hint">You start it yourself, when the plate is empty.</p>
+      <div class="btn-row"><button class="btn btn-plain" onclick="addToQueue()">Put it on the list</button></div>
+      <div class="card-sep"></div>
+      <div class="sub-h">By itself</div>
+      <label class="line"><span>At</span><input type="time" id="laterTime" value="06:00" oninput="laterLook()" /></label>
+      <label class="line" id="laterDryRow"><span>Dry the filament before</span><select id="laterDry" onchange="laterLook()"><option value="0">No</option><option value="4">4 hours</option><option value="6">6 hours</option><option value="8">8 hours</option><option value="12">12 hours</option></select></label>
+      <div class="muted" id="laterWhen"></div>
+      <label class="toggle-lbl"><input type="checkbox" id="laterEmpty" /> The plate is empty now and stays empty until then</label>
+      <div class="muted warn" id="laterNote"></div>
+      <div class="dialog-actions">
+        <button class="btn btn-plain" onclick="document.getElementById('laterDialog').close()">Close</button>
+        <button class="btn btn-primary" onclick="planLater()">Plan it</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="unclogDialog" class="dialog dialog-small" aria-labelledby="unclogTitle">
+    <div class="dialog-side">
+      <h2><span id="unclogTitle">Unclog the nozzle</span> <span class="mini-tag hot-tag" id="unclogHot" hidden>Hot</span></h2>
+      <div id="unclogText"></div>
+      <div id="unclogStart">
+        <label class="line"><span>What was printed last?</span><select id="unclogKind"><option>PLA</option><option>PETG</option><option>ABS</option><option>ASA</option><option>TPU</option></select></label>
+        <button class="btn btn-primary" onclick="startUnclog()">Begin</button>
+      </div>
+      <div class="btn-row" id="unclogButtons"></div>
+      <div class="dialog-actions">
+        <button class="btn btn-danger-outline" id="unclogStop" onclick="stopUnclog()" hidden>Stop</button>
+        <button class="btn btn-plain" onclick="document.getElementById('unclogDialog').close()">Close</button>
+      </div>
+    </div>
+  </dialog>
+
   <dialog id="noticeDialog" class="dialog dialog-small" aria-labelledby="noticeTitle">
     <div class="dialog-side">
       <h2 id="noticeTitle"></h2>
@@ -833,8 +1003,10 @@ actions:
   <div id="toast" class="toast" role="status"></div>
   <script src="viewer3d.js"></script>
   <script src="app.js"></script>
+  <script src="access.js"></script>
   <script src="device.js"></script>
   <script src="library.js"></script>
+  <script src="more.js"></script>
   <script src="calibrate.js"></script>
 </body>
 </html>

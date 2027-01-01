@@ -82,6 +82,9 @@ type S1Print struct {
 	stage     string
 	message   string // the last M117 text
 	z_max     float64
+
+	gcode_move *GCodeMove
+	power      s1_power // extras_s1_power.go
 }
 
 func NewS1Print(config *ConfigWrapper) *S1Print {
@@ -148,6 +151,19 @@ func NewS1Print(config *ConfigWrapper) *S1Print {
 	// A job that was cancelled or that failed leaves the printer safe.
 	self.printer.Register_event_handler("virtual_sdcard:after_cancel", self.handle_job_stopped)
 	self.printer.Register_event_handler("virtual_sdcard:after_error", self.handle_job_stopped)
+
+	// The place of the print is kept for the case that the power goes.
+	self.gcode_move, _ = self.printer.Lookup_object("gcode_move", nil).(*GCodeMove)
+	self.printer.Register_event_handler("project:ready", self.power_ready)
+	self.printer.Register_event_handler("virtual_sdcard:start_print", self.power_new_job)
+	self.printer.Register_event_handler("virtual_sdcard:paused", self.power_paused)
+	self.printer.Register_event_handler("virtual_sdcard:cancel_print", self.power_job_over)
+	self.printer.Register_event_handler("virtual_sdcard:finish_print", self.power_job_over)
+	self.printer.Register_event_handler("virtual_sdcard:error_print", func([]interface{}) error {
+		// a printer that has shut down still stands where it was
+		self.power.keep = self.printer.Is_shutdown()
+		return self.power_job_over(nil)
+	})
 	return self
 }
 
@@ -531,13 +547,6 @@ func (self *S1Print) Cmd_M117(argv interface{}) error {
 	return nil
 }
 
-func (self *S1Print) Cmd_SDCARD_RESUME_PRINT(argv interface{}) error {
-	if s1_number(argv.(*GCodeCommand).Get_commandline(), "enable", 0) != 0 {
-		panic("There is no interrupted print to continue: this program keeps no power loss record yet")
-	}
-	return nil
-}
-
 // Cmd_TOUCH_CHECK proves the nozzle's touch sensor without moving
 // anything.  It switches the sensor on the way a touch does, watches the
 // line the sensor drives, and says how often that line went high.  The
@@ -627,7 +636,7 @@ func (self *S1Print) handle_set_extru_diameter(web_request *WebRequest) (interfa
 }
 
 func (self *S1Print) handle_query_resume(web_request *WebRequest) (interface{}, error) {
-	web_request.Send(map[string]interface{}{"hasResume": 0})
+	web_request.Send(self.power_offer())
 	return nil, nil
 }
 

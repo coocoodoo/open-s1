@@ -17,7 +17,7 @@ function renderResume(data) {
   if (!r) return;
   $('resumeTitle').textContent = 'Print was interrupted';
   $('resumeFile').textContent = shortName(r.file);
-  $('resumeFacts').textContent = `Stopped at layer ${r.layer} of ${r.layers}, ${Math.round(r.progress * 100)}% done`;
+  $('resumeFacts').textContent = `Stopped at layer ${r.layer} of ${r.layers}, ${Math.round(r.progress * 100)}% done` + (r.engine === 'open' ? '. The printer changes to the Open S1 engine for it' : '');
   showImage($('resumePic'), r.preview ? previewURL(r.preview, 'png') : '');
 }
 

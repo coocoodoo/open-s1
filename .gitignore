@@ -17,6 +17,12 @@ printer.cfg.bak
 settings.json
 notify.json
 history.json
+auth.json
+spools.json
+pauses.json
+queue.json
+lock.json
+outside.json
 *.gcode
 
 # local tools

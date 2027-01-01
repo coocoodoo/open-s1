@@ -135,6 +135,11 @@ func (a *TouchApp) changedRows(now time.Time) (y0, y1 int) {
 }
 
 func (a *TouchApp) flush(out screenOut) {
+	if a.rest.resting && a.rest.level == 0 && !a.rest.soft {
+		a.stale = true // the lamp is off: nobody sees a picture, and the print can use the time
+		return
+	}
+	a.stale = false
 	a.health.begin("drawing " + a.pageKey())
 	a.render()
 	if y0, y1 := a.changedRows(time.Now()); y1 > y0 {
@@ -146,7 +151,14 @@ func (a *TouchApp) flush(out screenOut) {
 func (a *TouchApp) touch(ev TouchEvent) (acted bool) {
 	a.srv.updates.used()
 	a.health.begin(fmt.Sprintf("a touch at %d,%d on %s", ev.X, ev.Y, a.pageKey()))
-	acted = a.handleTouch(ev)
+	now := time.Now()
+	a.srv.extras.touched(now)
+	if a.restTouch(ev, now) {
+		a.pressedID = ""
+		acted = true
+	} else {
+		acted = a.handleTouch(ev)
+	}
 	a.health.end(false)
 	return acted
 }
@@ -177,10 +189,14 @@ func (a *TouchApp) loop(ctx context.Context, out screenOut, touches <-chan Touch
 			a.touch(ev)
 			a.flush(out)
 		case reply := <-a.snaps:
+			if a.stale {
+				a.render()
+			}
 			reply <- append([]byte(nil), a.canvas.Img.Pix...)
 		case <-a.redraw:
 			a.flush(out)
 		case <-tick:
+			a.checkRest(time.Now())
 			a.flush(out)
 		}
 	}

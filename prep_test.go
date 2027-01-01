@@ -56,6 +56,7 @@ type fakeEngine struct {
 	busy     chan struct{}       // until it is closed the engine is changing the filament: M900 waits
 
 	maps           []float64 // height at the homing point in the next bed maps
+	flush          float64   // filament_hub/get_config, when it is set
 	homed          string
 	touches        int
 	pressed        bool // below the plate
@@ -187,6 +188,14 @@ func (e *fakeEngine) serve(c net.Conn) {
 				e.shutdown = false
 			}
 			e.restartLocked()
+		case "filament_hub/get_config":
+			if e.flush > 0 {
+				result = map[string]any{"auto_refill": 1, "flush_multiplier": e.flush}
+			}
+		case "filament_hub/set_config":
+			if v, ok := req.Params["flush_multiplier"]; ok {
+				e.flush = toFloat(v)
+			}
 		case "print/query_resume_print":
 			if e.hung {
 				e.mu.Unlock()
@@ -680,6 +689,12 @@ func newTestServer(t *testing.T, status map[string]any) (*OpenS1Server, *fakeEng
 	srv.hms = NewHMSService(srv, dir)
 	srv.cal = NewCalMemory(dir)
 	srv.slots = newSlotMemory(dir)
+	srv.spools = newSpoolBook(dir)
+	srv.pauses = newPausePlan(dir)
+	srv.auth = newWebAuth(dir)
+	srv.queue = newPrintList(dir)
+	srv.lock = newScreenLock(dir)
+	srv.outside = newOutsideDoor(srv, dir)
 	srv.klipper.onScriptDone = srv.noteMesh
 	srv.klipper.reconnect = 20 * time.Millisecond
 	srv.settings.Update(func(c *OpenS1Settings) { c.AutoCalibrate = false }) // see calibrate_test.go
@@ -774,7 +789,7 @@ func TestReportedPrintIsRejectedRawAndStartsAfterPreparation(t *testing.T) {
 	}
 	b, _ := os.ReadFile(path)
 	got := string(b)
-	for _, want := range []string{"\nG9111 bedTemp=65 extruderTemp=220\n", "\nT0\n", "\nM84\n", "G1 X120 Y120 E1.5\n"} {
+	for _, want := range []string{"\nG9111 bedTemp=65 extruderTemp=220\n", "\nT0\n", "\n;84\n", "G1 X120 Y120 E1.5\n"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("prepared file is missing %q", want)
 		}

@@ -3,7 +3,7 @@
 
     pretend_printer.py --config printer.cfg --dictionary chip.dict.json
                        --dir /tmp/pretend [--sensors temperature_sensors.cfg]
-                       [--heat-speed 1] [--filament 0|1] [--ace 0|1]
+                       [--heat-speed 1] [--filament 0|1] [--ace 0..4]
 
 For every "[mcu ...]" section of the printer config it opens a pseudo
 serial port and answers there like the chip's firmware would: it serves
@@ -362,13 +362,23 @@ class World:
         sx, sy, sz = cfg["stepper_x"], cfg["stepper_y"], cfg["stepper_z"]
         self.lim = {"x": (float(sx["position_min"]), float(sx["position_max"]) + 1.0),
                     "y": (float(sy["position_min"]), float(sy["position_max"]) + 1.0)}
-        self.pos = {"x": 150.0, "y": 140.0, "z": 12.0, "e": 0.0}
+        # START_Z=<mm>: how high the nozzle stands when the power comes on
+        self.pos = {"x": 150.0, "y": 140.0, "z": float(os.environ.get("START_Z") or 12.0), "e": 0.0}
         self.z_top = float(sz["position_max"]) + 5.0
         self.gauge = Gauge()
         self.heat_speed = args.heat_speed
         self.heaters = {"extruder": Heater("extruder", 6.0, 0.016, 2.5),
                         "heater_bed": Heater("heater_bed", 1.0, 0.006, 6.0)}
+        # START_WARM=<nozzle>:<bed>: warm already, which saves minutes
+        for heater, warm in zip(self.heaters.values(), (os.environ.get("START_WARM") or "").split(":")):
+            if warm:
+                heater.core = heater.temp = float(warm)
         self.filament = bool(args.filament)
+        # FILAMENT_END=<mm>:<seconds>: without an ACE, the filament ends after so much and is new again later
+        end = [float(v) for v in (os.environ.get("FILAMENT_END") or "").split(":") if v]
+        self.ends_after, self.new_at = (end if len(end) == 2 else None), None
+        self.laid = {}  # mm of filament pushed out above the bed, by height
+        self.rows = {}  # the same by height and Y, for files that print lines along X
         self.events, self.touches = [], []
         self.deepest_press = 0.0
         self.path = None  # the filament model of the pretend ACE, if there is one
@@ -398,8 +408,17 @@ class World:
             p["z"] += mm
         elif role == "e":
             p["e"] += mm
+            if mm > 0 and p["y"] < 240.0:  # not over the waste chute
+                z = round(p["z"], 2)
+                self.laid[z] = self.laid.get(z, 0.0) + mm
+                row = f"{z:.1f}/{round(p['y'])}"
+                self.rows[row] = self.rows.get(row, 0.0) + mm
             if self.path:
                 self.path.extruder_moves(mm)
+            elif self.ends_after and self.filament and p["e"] >= self.ends_after[0]:
+                self.filament, self.new_at = False, time.time() + self.ends_after[1]
+                self.ends_after = None
+                self.note("the spool on the holder ran out")
             return
         for axis in ("x", "y"):
             lo, hi = self.lim[axis]
@@ -436,6 +455,9 @@ class World:
         """The level of one of the head's switches."""
         if role == "cutter":
             return self.cutter_down
+        if self.new_at and time.time() >= self.new_at:
+            self.filament, self.new_at = True, None
+            self.note("new filament was pushed into the head")
         return self.path.at_switch() if self.path else self.filament
 
 
@@ -1238,7 +1260,7 @@ def main():
     ap.add_argument("--sensors", default="")
     ap.add_argument("--heat-speed", type=float, default=1.0, help="how many times faster than real heat moves")
     ap.add_argument("--filament", type=int, default=0, help="1: filament is in the head's sensor")
-    ap.add_argument("--ace", type=int, default=0, help="1: a pretend ACE Pro is plugged in (pretend_ace.py)")
+    ap.add_argument("--ace", type=int, default=0, choices=range(5), help="how many pretend ACE Pros are plugged in (pretend_ace.py)")
     ap.add_argument("--seconds", type=float, default=0, help="stop after this long (0: run until stopped)")
     ap.add_argument("--tmc-fail-rate", type=float, default=float(os.environ.get("PRETEND_TMC_FAIL_RATE") or 0.0),
                     help="opt-in TMC UART read corruption rate 0..1 (env: PRETEND_TMC_FAIL_RATE)")
@@ -1309,7 +1331,7 @@ def main():
     ace = None
     if args.ace:
         import pretend_ace
-        ace = pretend_ace.Ace(world, args.dir, log)
+        ace = pretend_ace.Aces(args.ace, world, args.dir, log)
         world.path = ace.path
 
     # the engine's copy of the config: same, but with the pretend ports
@@ -1342,7 +1364,8 @@ def main():
     end = last + args.seconds if args.seconds else None
     fds = {c.master: c for c in chips}
     if ace:
-        fds[ace.master] = ace
+        for one in ace.all:
+            fds[one.master] = one
     while end is None or time.monotonic() < end:
         ready, _, _ = select.select(list(fds), [], [], 0.001)
         now = time.monotonic()
@@ -1400,6 +1423,8 @@ def main():
                 "touch_count": len(world.touches),
                 "events": world.events[-40:],
                 "cutter_down": world.cutter_down,
+                "laid_mm": {str(z): round(mm, 1) for z, mm in sorted(world.laid.items()) if mm > 0.5},
+                "laid_rows": {row: round(mm, 1) for row, mm in world.rows.items() if mm > 0.05},
                 "cutter_presses": world.cutter_presses,
                 "cutter_low_y": None if world.cutter_low_y is None else round(world.cutter_low_y, 3),
                 "ace": ace.state() if ace else None,

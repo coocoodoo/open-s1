@@ -3,8 +3,11 @@ package main
 import (
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestEveryTuneCanBeReadAndLastsAboutHalfAMinute(t *testing.T) {
@@ -215,4 +218,100 @@ func TestTheTouchscreenStepsThroughTheTunes(t *testing.T) {
 	if nextTuneKey("no such tune") != "ode" || tuneShortTitle("no such tune") != "Ode to Joy" {
 		t.Error("an unknown name must give the first tune")
 	}
+}
+
+// Seen on the printer on 2026-12-31: no tune after a real print. The motors were off before the filament
+// was pulled back, and between "printing" and "complete" the engine says "standby" for some seconds.
+func TestTheTunePlaysWhileThePrintWaitsAtItsEnd(t *testing.T) {
+	old := motorsWait
+	motorsWait = 10 * time.Millisecond
+	defer func() { motorsWait = old }()
+	for _, tighten := range []bool{true, false} {
+		srv, eng, _ := fourSlots(t)
+		srv.settings.Update(func(c *OpenS1Settings) { c.FinishTune, c.TightenSpool = true, tighten })
+		name := "part.gcode"
+		_ = os.WriteFile(filepath.Join(srv.gcodeDir, name), []byte("G1 X1 Y1\nM104 S0\nM84\n"), 0644)
+		srv.waitAtEnd(name)
+		b, _ := os.ReadFile(filepath.Join(srv.gcodeDir, name))
+		at := strings.Index(string(b), endWaitMark)
+		if at < 0 {
+			t.Fatal("the print does not wait")
+		}
+		setHub(srv, eng, "0-0", 1)
+		step := func(state, file string, z, flow float64, pos int) {
+			eng.mu.Lock()
+			eng.setLocked("extruder", "temperature", 200.0)
+			eng.setLocked("print_stats", "state", state)
+			eng.setLocked("print_stats", "filename", file)
+			eng.setLocked("gcode_move", "extrude_factor", flow)
+			eng.setLocked("virtual_sdcard", "file_position", pos)
+			eng.setLocked("toolhead", "homed_axes", "xyz")
+			eng.setLocked("toolhead", "position", []any{47.0, 276.0, z, 0.0})
+			eng.setLocked("toolhead", "axis_maximum", []any{265.0, 277.0, 253.0, 0.0})
+			eng.mu.Unlock()
+			srv.klipper.pollOnce()
+			srv.tickJobClock()
+			srv.tickSlack()
+			srv.tickTune(time.Now())
+			time.Sleep(10 * time.Millisecond)
+		}
+		tunes := func() int { return strings.Count(eng.sent(), "SAVE_GCODE_STATE NAME=opens1_tune\n") }
+		step("standby", "", 0, 1, 0)
+		step("printing", name, 0.2, 1, 5)
+		step("printing", name, 22.1, 1, 10)
+		if tunes() != 0 {
+			t.Fatal("played during the print")
+		}
+		step("printing", name, 22.1, endWaitFlow, at+60)
+		waitFor(t, "the tune", func() bool { return tunes() == 1 })
+		waitFor(t, "the end of it", func() bool { return strings.HasSuffix(eng.sent(), "M104 S0") && !srv.tuneRuns() })
+		if tighten {
+			sentInOrder(t, eng.sent(), "CUT_FILAMENT", "NAME=opens1_tune\n", strokeGcode(0, parkStrokes))
+		} else {
+			sentInOrder(t, eng.sent(), "G1 E-4 ", "NAME=opens1_tune\n", "G1 E4 ")
+		}
+		// The engine heats for a moment, and goes on waiting: no second tune.
+		step("heating", name, 22.1, endWaitFlow, at+70)
+		step("printing", name, 22.1, endWaitFlow, at+80)
+		for i := 0; i < 3; i++ {
+			step("standby", "", 4, 1, 0)
+			if j := srv.jobStatus(); !j.Active || j.File != name || j.Stage != "Print is done" || j.Progress != 1 || j.CanStop {
+				t.Errorf("before the engine says how it ended: %+v", j)
+			}
+		}
+		step("complete", name, 4, 1, 0)
+		if j := srv.jobStatus(); j.Active || j.Stage != "Finished" {
+			t.Errorf("after the end: %+v", j)
+		}
+		// The file no longer switches the motors off: homing again would surprise a hand at the part.
+		waitFor(t, "the motors", func() bool { return strings.HasSuffix(strings.TrimRight(eng.sent(), "\n-"), "M84") })
+		srv.tickTune(time.Now().Add(time.Minute))
+		time.Sleep(50 * time.Millisecond)
+		if n := tunes(); n != 1 {
+			t.Errorf("played %d times (unloading: %v)", n, tighten)
+		}
+	}
+}
+
+// A print whose file does not wait gets its tune afterwards, if the engine still knows where it is.
+func TestTheTuneAfterStandby(t *testing.T) {
+	srv, eng, _ := fourSlots(t)
+	srv.settings.Update(func(c *OpenS1Settings) { c.FinishTune = true })
+	now := time.Now()
+	step := func(state string, z float64) {
+		eng.mu.Lock()
+		eng.setLocked("print_stats", "state", state)
+		eng.setLocked("print_stats", "filename", "part.gcode")
+		eng.setLocked("toolhead", "homed_axes", "xyz")
+		eng.setLocked("toolhead", "position", []any{47.0, 276.0, z, 0.0})
+		eng.setLocked("toolhead", "axis_maximum", []any{265.0, 277.0, 253.0, 0.0})
+		eng.mu.Unlock()
+		srv.klipper.pollOnce()
+		now = now.Add(time.Second)
+		srv.tickTune(now)
+	}
+	for _, s := range []string{"standby", "printing", "printing", "standby", "standby", "complete", "complete", "complete", "complete", "complete"} {
+		step(s, 20)
+	}
+	waitFor(t, "the tune", func() bool { return strings.Contains(eng.sent(), "SAVE_GCODE_STATE NAME=opens1_tune\n") })
 }

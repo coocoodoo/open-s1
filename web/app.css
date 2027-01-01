@@ -100,6 +100,7 @@ body {
 .card-head h2 { margin: 0; font-size: 15.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 8px; }
 .card-sep { height: 1px; background: var(--divider); margin: 12px 0; }
 .sub-h { font-size: 13px; font-weight: 600; color: var(--text); margin: 4px 0 8px; }
+.mini-tag:empty { display: none; }
 .mini-tag {
   font-size: 10.5px; font-weight: 600; color: var(--accent); background: var(--accent-bg);
   padding: 2px 7px; border-radius: 999px;
@@ -159,6 +160,7 @@ body {
 .temp-readout { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .temp-readout small { font-size: 12.5px; color: var(--muted); font-weight: 400; }
 .temp-input-row { display: flex; gap: 6px; }
+select { background: var(--input-bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font: inherit; font-size: 12.5px; }
 input[type="number"], input[type="text"], input[type="password"], input[type="search"], .file-bar select, .wifi-form select {
   background: var(--input-bg); border: 1px solid var(--border); color: var(--text);
   border-radius: 6px; padding: 6px 9px; font-size: 12.5px; width: 100%;
@@ -294,6 +296,9 @@ canvas { width: 100%; background: var(--canvas-bg); border-radius: 8px; display:
 .ace-slot-top { font-weight: 600; }
 .ace-slot-st { font-size: 12.5px; color: var(--muted); }
 .ace-slot-card.current .ace-slot-st { color: var(--accent); }
+.ace-slot-left { font-size: 12.5px; }
+.left-row { display: flex; align-items: center; gap: 8px; }
+.left-row input { width: 110px; }
 .spool { width: min(84px, 90%); height: auto; margin: 4px 0; }
 .spool .back { fill: #4a4a4a; } .spool .front { fill: #6b6b6b; } .spool .hole { fill: var(--surface); }
 .spool.loaded .front { stroke: var(--accent); stroke-width: 3; }
@@ -467,3 +472,35 @@ canvas { width: 100%; background: var(--canvas-bg); border-radius: 8px; display:
 .help ol { margin: 0 0 10px; padding-left: 20px; }
 .help li { margin-bottom: 10px; line-height: 1.5; }
 .help pre { margin: 8px 0; padding: 10px 12px; overflow-x: auto; background: var(--canvas-bg); border: 1px solid var(--border); border-radius: 8px; font-size: 12px; line-height: 1.45; }
+
+/* Pauses before a layer */
+.pause-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; font-size: 14px; }
+.pause-row[hidden] { display: none; }
+.pause-row input { width: 90px; }
+.pause-why { margin-top: 12px; color: var(--amber); }
+.pause-chip { border: 1px solid var(--border); background: var(--surface-alt); color: inherit; border-radius: 14px; padding: 3px 10px; margin-right: 6px; font: inherit; font-size: 13px; cursor: pointer; }
+.ai-box { margin: 4px 0 14px; }
+.ai-box summary { cursor: pointer; font-size: 14px; }
+.ai-box input { flex: 1; min-width: 180px; }
+#dialogNote.warn { color: var(--amber); }
+
+/* Waiting list, phone, helper */
+.queue-item { display: grid; grid-template-columns: 56px minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 8px 0; border-top: 1px solid var(--divider); overflow-wrap: anywhere; }
+.queue-item:first-child { border-top: 0; }
+.queue-pic { width: 56px; height: 56px; display: grid; place-items: center; color: var(--muted); }
+.queue-pic img, .queue-pic svg { max-width: 100%; max-height: 100%; }
+.queue-box { margin-top: 12px; border-top: 1px solid var(--divider); padding-top: 8px; display: grid; gap: 6px; }
+.card > .line select, .card > .line input[type="time"] { width: auto; background: var(--input-bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; font: inherit; }
+.queue-box[hidden], #aceTabs[hidden], .qr-row[hidden], #laterDryRow[hidden], #unclogStart[hidden] { display: none; }
+#aceTabs { margin-bottom: 10px; }
+.qr-row { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 16px; align-items: start; margin: 0 0 14px; overflow-wrap: anywhere; }
+.qr { width: 150px; height: 150px; border-radius: 8px; background: #fff; }
+.long-code { display: block; overflow-wrap: anywhere; user-select: all; }
+.hot-tag { color: var(--danger); background: var(--danger-bg); }
+#unclogText p { margin: 0 0 10px; line-height: 1.5; }
+body.outside [data-home] { display: none; }
+@media (max-width: 760px) {
+  .queue-item { grid-template-columns: 44px minmax(0, 1fr); } .queue-pic { width: 44px; height: 44px; }
+  .queue-item > .btn-row, .queue-item > .btn { grid-column: 1 / -1; }
+  .qr-row { grid-template-columns: 110px minmax(0, 1fr); } .qr { width: 110px; height: 110px; }
+}

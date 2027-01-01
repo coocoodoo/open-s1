@@ -718,10 +718,11 @@ func (s *OpenS1Server) registerMoonrakerRoutes(mux *http.ServeMux) {
 				Filename    string      `json:"filename"`
 				Slots       map[int]int `json:"slots"`       // optional: tool index -> ACE slot (0-based)
 				Calibration string      `json:"calibration"` // optional: auto, skip or manual
+				PauseAt     []int       `json:"pause_at"`    // optional: layers to pause before
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			fn = body.Filename
-			opt.Slots, opt.Calibration = body.Slots, body.Calibration
+			opt.Slots, opt.Calibration, opt.PauseAt = body.Slots, body.Calibration, body.PauseAt
 		}
 		if err := s.startPrintFile(fn, opt); err != nil {
 			s.writeError(w, http.StatusBadRequest, err.Error())

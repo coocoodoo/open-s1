@@ -39,6 +39,14 @@ type OpenS1Settings struct {
 	SpaghettiSensitivity int     `json:"spaghetti_sensitivity"` // 1..100 (default 60)
 	SpaghettiAutoPause   bool    `json:"spaghetti_auto_pause"`  // auto PAUSE on sustained anomaly
 	UpdateMode           string  `json:"update_mode"`           // off, tell or auto, see updates.go
+	FirstLayerCheck      bool    `json:"first_layer_check"`     // stop before layer 2 and look with the camera, see layer_check.go
+	FailureAI            string  `json:"failure_ai"`            // address of a server that looks for failures, see failure_ai.go
+	LightOnPrint         bool    `json:"light_on_print"`        // the light goes on when a print is prepared, see auto_extras.go
+	LightOffMinutes      int     `json:"light_off_minutes"`     // and off this long after it; 0 = never
+	AirFilter            string  `json:"air_filter"`            // off, after or during prints with filaments that smell
+	ScreenMinutes        int     `json:"screen_minutes"`        // the touchscreen rests after this long without a touch; 0 = never, see screen_rest.go
+	ScreenRest           string  `json:"screen_rest"`           // what it does then: dim or off
+	ScreenBright         int     `json:"screen_bright"`         // percent
 }
 
 type SettingsStore struct {
@@ -74,7 +82,55 @@ func defaultSettings() OpenS1Settings {
 		SpaghettiSensitivity: 60,
 		SpaghettiAutoPause:   false,
 		UpdateMode:           updatesOff,
+		AirFilter:            filterOff,
+		ScreenMinutes:        10,
+		ScreenRest:           screenDim,
+		ScreenBright:         100,
 	}
+}
+
+// repair replaces what makes no sense in settings that come from a file.
+func (c *OpenS1Settings) repair() {
+	if c.MeshGridSize < 5 || c.MeshGridSize > 9 {
+		c.MeshGridSize = 5
+	}
+	if c.SpeedMode == "" {
+		c.SpeedMode = "standard"
+	}
+	if c.AceFlushMultiplier <= 0 {
+		c.AceFlushMultiplier = 1.0
+	}
+	if _, ok := tuneByKey(c.FinishTuneName); !ok {
+		c.FinishTuneName = "ode"
+	}
+	if c.TimelapseMode == "" {
+		c.TimelapseMode = "smooth"
+	}
+	if c.TimelapseFPS <= 0 {
+		c.TimelapseFPS = 24
+	}
+	if c.SpaghettiSensitivity <= 0 {
+		c.SpaghettiSensitivity = 60
+	}
+	c.FirstLayerTrim = clampF(c.FirstLayerTrim, -maxZTrim, maxZTrim)
+	c.UpdateMode = updateMode(c.UpdateMode)
+	c.repairExtras()
+	if server, err := notifyServer(c.FailureAI); err != nil || server != c.FailureAI {
+		c.FailureAI = ""
+	}
+}
+
+func (c *OpenS1Settings) repairExtras() {
+	c.AirFilter = filterMode(c.AirFilter)
+	c.LightOffMinutes = min(max(c.LightOffMinutes, 0), 240)
+	c.ScreenMinutes = min(max(c.ScreenMinutes, 0), 240)
+	if c.ScreenRest != screenOff {
+		c.ScreenRest = screenDim
+	}
+	if c.ScreenBright <= 0 {
+		c.ScreenBright = 100
+	}
+	c.ScreenBright = min(max(c.ScreenBright, screenLeast), 100)
 }
 
 func NewSettingsStore(otaDir string) *SettingsStore {
@@ -85,28 +141,7 @@ func NewSettingsStore(otaDir string) *SettingsStore {
 	{
 		loaded := defaultSettings() // settings that are new in this version keep their default
 		if loadSaved(st.path, &loaded) {
-			if loaded.MeshGridSize < 5 || loaded.MeshGridSize > 9 {
-				loaded.MeshGridSize = 5
-			}
-			if loaded.SpeedMode == "" {
-				loaded.SpeedMode = "standard"
-			}
-			if loaded.AceFlushMultiplier <= 0 {
-				loaded.AceFlushMultiplier = 1.0
-			}
-			if _, ok := tuneByKey(loaded.FinishTuneName); !ok {
-				loaded.FinishTuneName = "ode"
-			}
-			if loaded.TimelapseMode == "" {
-				loaded.TimelapseMode = "smooth"
-			}
-			if loaded.TimelapseFPS <= 0 {
-				loaded.TimelapseFPS = 24
-			}
-			if loaded.SpaghettiSensitivity <= 0 {
-				loaded.SpaghettiSensitivity = 60
-			}
-			loaded.UpdateMode = updateMode(loaded.UpdateMode)
+			loaded.repair()
 			st.data = loaded
 		}
 	}
@@ -155,6 +190,7 @@ func (s *SettingsStore) Update(fn func(*OpenS1Settings)) OpenS1Settings {
 	if s.data.SpaghettiSensitivity > 100 {
 		s.data.SpaghettiSensitivity = 100
 	}
+	s.data.repairExtras()
 	out := s.data
 	s.mu.Unlock()
 

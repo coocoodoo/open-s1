@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -55,6 +56,7 @@ type slackWatch struct {
 	unloading bool   // at the end of a print
 	file      string // the print that waits for it, and where
 	waitsAt   int64
+	endRun    int    // the print, see printRun, whose file had to wait at its end
 	endFile   string // the print whose part is finished, and from where in the file
 	endAt     int64
 }
@@ -122,10 +124,13 @@ func (w *slackWatch) look(slots []AceSlot, rest bool, now time.Time) int {
 func (s *OpenS1Server) tickSlack() {
 	st := s.klipper.GetStatusSnapshot()
 	s.unloadAfterPrint(st)
-	slots, _, hub := hubState(st)
-	dryer, _ := hub["dryer_status"].(map[string]any)
-	drying := toString(dryer["status"])
-	rest := s.activePrintState() == "" && s.prep.snapshot()["active"] != true && (drying == "" || drying == "stop") && pathFree(st)
+	slots, _, _ := hubState(st)
+	drying := false
+	for _, b := range aceBoxes(st) {
+		on, _, _ := boxDrying(b)
+		drying = drying || on
+	}
+	rest := s.activePrintState() == "" && s.prep.snapshot()["active"] != true && !drying && pathFree(st)
 	slot := s.slack.look(slots, rest, time.Now())
 	if slot < 0 || !s.settings.Get().TightenSpool || s.busyReason() != "" {
 		return
@@ -183,7 +188,10 @@ func strokeGcode(slot int, strokes []int) string {
 
 // unloadSlot takes the filament of a slot out of the toolhead. The nozzle has to be hot. Whatever goes
 // wrong on the way, the engine's own command can still do it.
-func (s *OpenS1Server) unloadSlot(slot int) error {
+func (s *OpenS1Server) unloadSlot(slot int) error { return s.unloadSlotAnd(slot, func() {}) }
+
+// unloadSlotAnd calls out as soon as the filament has left the toolhead, before the long way back.
+func (s *OpenS1Server) unloadSlotAnd(slot int, out func()) error {
 	engine := "UNWIND_FILAMENT " + slotID(slot)
 	present, _ := inToolhead(s.poll())
 	if !s.settings.Get().TightenSpool || !present {
@@ -204,6 +212,7 @@ func (s *OpenS1Server) unloadSlot(slot int) error {
 		log.Printf("[spool] slot %d is not pulled back in pieces: %v", slot+1, err)
 		return s.klipper.RunGcode(engine)
 	}
+	out()
 	engine += " CUT=0" // done already
 	if err := s.klipper.RunGcode(strokeGcode(slot, unloadPieces) + "\n" + engine); err != nil {
 		log.Printf("[spool] slot %d: the engine pulls back the rest: %v", slot+1, err)
@@ -249,6 +258,56 @@ func endWaitGcode() string {
 	return endWaitMark + "\n" + fmt.Sprintf("M104 S%d\nM221 S%.0f\n", endWaitTemp, endWaitFlow*100) + strings.Repeat("G4 P1000\n", endWait) + "M221 S100\nM104 S0\n"
 }
 
+var motorsOff = regexp.MustCompile(`(?m)^M(84|18)\b`)
+
+// motorsStayOn takes the slicer's "motors off" out of the end of a print file, by making it a comment.
+// With the motors off the engine no longer knows where the head and the plate are. Seen on 2026-12-31:
+// it said 4 mm above a cube of 20 mm, and the tune at the end was never played after a real print. Put
+// behind the wait instead, it made the engine home once more two minutes after the last line, when
+// somebody was taking the part out. Now nothing moves there, and releaseMotors does it in the end.
+func motorsStayOn(name string) error {
+	f, err := os.OpenFile(name, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	waits, _, err := findEndWait(f)
+	if err != nil || waits < 0 {
+		return err
+	}
+	from := max(0, waits-4096)
+	b := make([]byte, waits-from+2048)
+	n, err := f.ReadAt(b, from)
+	if err != nil && err != io.EOF {
+		return err
+	}
+	for _, m := range motorsOff.FindAllIndex(b[:n], -1) {
+		if _, err := f.WriteAt([]byte(";"), from+int64(m[0])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// releaseMotors switches the motors off after a print whose file no longer does it. The engine may
+// have done so itself by then.
+func (s *OpenS1Server) releaseMotors(run int) {
+	time.Sleep(motorsWait)
+	w := &s.slack
+	w.mu.Lock()
+	ours := w.endRun == run
+	w.mu.Unlock()
+	th, _ := s.poll()["toolhead"].(map[string]any)
+	if !ours || toString(th["homed_axes"]) == "" || s.busyReason() != "" || s.tuneRuns() {
+		return
+	}
+	if err := s.klipper.RunGcode("M84"); err != nil {
+		log.Printf("[print] the motors stay on: %v", err)
+	}
+}
+
+var motorsWait = 5 * time.Second
+
 // findEndWait looks at the end of a print file: where it waits (or -1), and where that belongs.
 func findEndWait(f *os.File) (waits, end int64, err error) {
 	size, err := f.Seek(0, io.SeekEnd)
@@ -280,13 +339,19 @@ func (s *OpenS1Server) waitAtEnd(rel string) {
 	}
 	defer f.Close()
 	waits, end, err := findEndWait(f)
-	if err != nil || waits >= 0 || !s.settings.Get().TightenSpool {
+	if cfg := s.settings.Get(); err != nil || !cfg.TightenSpool && !cfg.FinishTune {
 		return
 	}
 	old := s.preview.KeyFor(rel)
-	if err := insertInFile(f, name, end, "\n"+endWaitGcode()); err != nil {
-		log.Printf("[spool] the print does not wait at its end: %v", err) // the engine unloads
-		return
+	if waits < 0 {
+		if err := insertInFile(f, name, end, "\n"+endWaitGcode()); err != nil {
+			log.Printf("[spool] the print does not wait at its end: %v", err) // the engine unloads
+			return
+		}
+	}
+	_ = f.Close()
+	if err := motorsStayOn(name); err != nil {
+		log.Printf("[spool] the motors go off before the tune: %v", err)
 	}
 	s.preview.Rekey(old, s.preview.KeyFor(rel))
 }
@@ -310,15 +375,16 @@ func (s *OpenS1Server) unloadAfterPrint(st map[string]any) {
 		w.mu.Unlock()
 		return
 	}
-	if strings.HasPrefix(state, "paus") || strings.HasPrefix(state, "cancel") || file == "" || ownJob(file) || math.Abs(toFloat(gm["extrude_factor"])-endWaitFlow) > 0.001 || !s.settings.Get().TightenSpool {
+	if strings.HasPrefix(state, "paus") || strings.HasPrefix(state, "cancel") || file == "" || ownJob(file) || math.Abs(toFloat(gm["extrude_factor"])-endWaitFlow) > 0.001 {
 		return
 	}
 	slot := s.currentSlot(st)
 	present, _ := inToolhead(st)
-	w := &s.slack
+	unload := s.settings.Get().TightenSpool && slot >= 0 && present
+	w, run := &s.slack, s.printRun()
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.unloading || slot < 0 || !present {
+	if w.unloading || !unload && !s.tuneIsDue() {
 		return
 	}
 	if w.file != file { // the user may have chosen the same factor, so the place counts, too
@@ -331,12 +397,16 @@ func (s *OpenS1Server) unloadAfterPrint(st map[string]any) {
 	if w.waitsAt < 0 || int64(toFloat(sd["file_position"])) < w.waitsAt {
 		return
 	}
-	w.unloading = true
+	w.unloading, w.endRun = true, run
 	w.endFile, w.endAt = file, w.waitsAt
 	go func() {
-		log.Printf("[spool] the print is done, slot %d is unloaded", slot+1)
-		if err := s.unloadSlot(slot); err != nil {
-			log.Printf("[spool] left to the engine: %v", err)
+		if unload {
+			log.Printf("[spool] the print is done, slot %d is unloaded", slot+1)
+			if err := s.unloadSlotAnd(slot, func() { s.tuneAtEnd(false) }); err != nil {
+				log.Printf("[spool] left to the engine: %v", err)
+			}
+		} else {
+			s.tuneAtEnd(true)
 		}
 		_ = s.klipper.RunGcode("M104 S0")
 		w.mu.Lock()

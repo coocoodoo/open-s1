@@ -42,6 +42,7 @@ type GcodeAnalysis struct {
 	FilamentTypes  []string       `json:"filament_types,omitempty"`
 	FilamentColors [][3]int       `json:"filament_colors,omitempty"`
 	FilamentNames  []string       `json:"filament_names,omitempty"` // of the slicer's presets: "Generic PLA Silk"
+	FilamentGrams  []float64      `json:"filament_grams,omitempty"` // what the slicer counted, see needs
 	Tools          []int          `json:"tools"`
 	NativeStart    bool           `json:"native_start"`
 	StartMacro     string         `json:"start_macro,omitempty"`
@@ -55,6 +56,7 @@ type GcodeAnalysis struct {
 	SetsPressure   bool           `json:"sets_pressure"`         // the file sets its own pressure advance
 	FlowTest       bool           `json:"flow_test,omitempty"`
 	LongRetract    float64        `json:"long_retract,omitempty"` // mm, the longest pull-back of the filament in one move
+	Pauses         int            `json:"pauses,omitempty"`       // pauses the file has by itself, see pause_at.go
 
 	startLine     int  // 1-based line of the start macro
 	endLine       int  // 1-based line of the end macro
@@ -70,6 +72,8 @@ type GcodeAnalysis struct {
 	cfgBedTemp    float64
 	cmdNozzleTemp float64
 	cmdBedTemp    float64
+	pauseLines    []int   // 1-based lines that ask for a pause in words Anycubic's engine drops
+	pauseMarks    []int64 // where the marks for it are, in bytes
 }
 
 var (
@@ -171,6 +175,12 @@ func AnalyzeGcode(path string, whitelist []string) (*GcodeAnalysis, error) {
 
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 256*1024), 4*1024*1024)
+	var at int64 // behind the line that is looked at
+	sc.Split(func(data []byte, end bool) (int, []byte, error) {
+		used, line, err := bufio.ScanLines(data, end)
+		at += int64(used)
+		return used, line, err
+	})
 	for sc.Scan() {
 		n++
 		raw := bytes.TrimSpace(sc.Bytes())
@@ -178,6 +188,11 @@ func AnalyzeGcode(path string, whitelist []string) (*GcodeAnalysis, error) {
 			continue
 		}
 		if raw[0] == ';' {
+			if bytes.HasPrefix(raw, []byte(pauseMark)) {
+				a.pauseMarks = append(a.pauseMarks, at)
+				a.Pauses++
+				continue
+			}
 			a.readComment(string(raw))
 			continue
 		}
@@ -249,6 +264,11 @@ func AnalyzeGcode(path string, whitelist []string) (*GcodeAnalysis, error) {
 			if m := reSParam.FindStringSubmatch(upper); m != nil && a.cmdBedTemp == 0 {
 				a.cmdBedTemp, _ = strconv.ParseFloat(m[1], 64)
 			}
+		}
+		if pauseWords[word] && (a.NativeStart || a.startLine > 0 || a.firstExtrude > 0) { // before the start it is a wait for a button
+			a.pauseLines = append(a.pauseLines, n)
+			a.Pauses++
+			continue
 		}
 		if sdLineRuns(upper, whitelist) {
 			continue
@@ -418,6 +438,11 @@ func (a *GcodeAnalysis) readComment(line string) {
 		}
 	case "filament_colour":
 		a.FilamentColors = parseHexColors(val)
+	case "filament used [g]":
+		a.FilamentGrams = nil
+		for _, p := range strings.Split(val, ",") {
+			a.FilamentGrams = append(a.FilamentGrams, firstFloat(p))
+		}
 	case "filament_flow_ratio":
 		a.FlowRatios = nil
 		for _, p := range strings.Split(val, ",") {
@@ -541,10 +566,26 @@ func PrepareGcode(path string, a *GcodeAnalysis, needTool bool) ([]string, error
 		replace[a.endLine] = append([]string{gcodePreparedMarker + " end: replaces " + a.EndMacro}, nativeEndSequence...)
 		notes = append(notes, "replaced the "+strings.Fields(a.EndMacro)[0]+" macro with the Kobra S1 end sequence")
 	}
+	for _, n := range a.pauseLines {
+		replace[n] = []string{pauseMark, "M400", pauseWaitLine}
+	}
+	if n := len(a.pauseLines); n > 0 {
+		notes = append(notes, fmt.Sprintf("the file pauses %s by itself", timesText(n)))
+	}
 	if len(notes) == 0 {
 		return nil, nil
 	}
 	return notes, rewriteGcodeLines(path, replace, insertAfter)
+}
+
+func timesText(n int) string {
+	switch n {
+	case 1:
+		return "once"
+	case 2:
+		return "twice"
+	}
+	return fmt.Sprintf("%d times", n)
 }
 
 func rewriteGcodeLines(path string, replace, insertAfter map[int][]string) error {

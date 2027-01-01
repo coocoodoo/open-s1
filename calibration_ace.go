@@ -217,6 +217,7 @@ func (s *OpenS1Server) GetACEProConfig() map[string]any {
 		"clog_detect":      cfg.AceClogDetect,
 		"tighten_spool":    cfg.TightenSpool,
 		"enable_rfid":      true,
+		"can_watch_stuck":  engineLooksAfter(s.klipper.GetStatusSnapshot(), "stuck"),
 	}
 	// Query live gklib filament_hub/get_config if supported
 	if raw, err := s.klipper.Call("filament_hub/get_config", nil, 3*time.Second); err == nil {
@@ -236,6 +237,9 @@ func (s *OpenS1Server) GetACEProConfig() map[string]any {
 	if fh, ok := st["filament_hub"].(map[string]any); ok {
 		if ar, ok := fh["auto_refill"]; ok {
 			out["auto_refill"] = toFloat(ar) != 0
+		}
+		if v, ok := fh["stuck_detect"]; ok {
+			out["clog_detect"] = toFloat(v) != 0
 		}
 		if hubs, ok := fh["filament_hubs"].([]any); ok && len(hubs) > 0 {
 			if h0, ok := hubs[0].(map[string]any); ok {
@@ -410,16 +414,13 @@ func (s *OpenS1Server) registerCalibrationAndACERoutes(mux *http.ServeMux) {
 		})
 
 		// Push live config to gklib filament_hub/set_config
-		params := map[string]any{"id": 0}
+		params := map[string]any{}
 		if body.AutoRefill != nil {
 			ar := 0
 			if *body.AutoRefill {
 				ar = 1
 			}
 			params["auto_refill"] = ar
-		}
-		if body.FlushMultiplier != nil {
-			params["flush_multiplier"] = updated.AceFlushMultiplier
 		}
 		if body.EnableRFID != nil {
 			rf := 0
@@ -428,22 +429,18 @@ func (s *OpenS1Server) registerCalibrationAndACERoutes(mux *http.ServeMux) {
 			}
 			params["enable_rfid"] = rf
 		}
+		if body.ClogDetect != nil && engineLooksAfter(s.klipper.GetStatusSnapshot(), "stuck") {
+			params["stuck_detect"] = boolInt(*body.ClogDetect)
+		}
 		var warnings []string
-		if len(params) > 1 {
-			if _, err := s.klipper.Call("filament_hub/set_config", params, 5*time.Second); err != nil {
+		if len(params) > 0 {
+			if _, err := s.setHubConfig(params); err != nil {
 				warnings = append(warnings, "set_config: "+err.Error())
 			}
 		}
-		// Persist flush_multiplier into printer.cfg if changed so it survives gklib restart
 		if body.FlushMultiplier != nil {
-			if b, err := os.ReadFile(s.printerCfg); err == nil {
-				re := regexp.MustCompile(`(?m)^(\s*flush_multiplier\s*[:=]\s*)([0-9.]+)`)
-				if re.Match(b) {
-					patched := re.ReplaceAllString(string(b), fmt.Sprintf("${1}%.2f", updated.AceFlushMultiplier))
-					if err := writeFileAtomic(s.printerCfg, []byte(patched)); err != nil {
-						warnings = append(warnings, "printer.cfg: "+err.Error())
-					}
-				}
+			if err := s.setPurge(updated.AceFlushMultiplier); err != nil {
+				warnings = append(warnings, "purge amount: "+err.Error())
 			}
 		}
 

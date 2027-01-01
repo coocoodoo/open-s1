@@ -67,6 +67,9 @@ func (s *OpenS1Server) tickJobClock() {
 		if endStates[state] {
 			c.ending = 0
 			defer s.printEnded(state, c.file, toString(ps["message"]), c.elapsed)
+			if state == "complete" {
+				go s.releaseMotors(c.run + 1)
+			}
 		}
 	}
 }
@@ -98,6 +101,10 @@ type JobStatus struct {
 	CanSkip   bool     `json:"can_skip"`   // a calibration step can be left out now
 	Task      bool     `json:"task"`       // not a print but leveling, loading and the like
 	CanStop   bool     `json:"can_stop"`
+	Why       string   `json:"why,omitempty"` // why it is paused
+	PauseAt   []int    `json:"pause_at"`      // layers it will pause before
+	// what the camera saw of the first layer, when it was asked to look
+	FirstLayer *layerVerdict `json:"first_layer,omitempty"`
 }
 
 var stageNames = map[string]string{
@@ -105,6 +112,17 @@ var stageNames = map[string]string{
 	"cancelled": "Cancelled", "error": "Stopped", "standby": "Ready", "": "Ready",
 	"leveling": "Leveling the bed", "resonance": "Measuring vibration", "flow_cali": "Measuring flow",
 	"ace_drying": "Drying filament", "heating": "Heating", "heatingonpause": "Heating", "onpause": "Pausing", "fod": "Checking the plate",
+}
+
+// printEnding is the print whose last line is done while the engine only says "standby": it has not
+// said yet how the print ended.
+func (s *OpenS1Server) printEnding(state string) string {
+	s.clock.mu.Lock()
+	defer s.clock.mu.Unlock()
+	if state != "standby" || !s.clock.active && s.clock.ending == 0 || ownJob(s.clock.file) {
+		return ""
+	}
+	return s.clock.file
 }
 
 func (s *OpenS1Server) jobStatus() JobStatus {
@@ -118,6 +136,13 @@ func (s *OpenS1Server) jobStatus() JobStatus {
 	j.SpeedMode, j.Speed = speedMode(st)
 	j.Active = s.activePrintState() != ""
 	j.Paused = j.State == "paused"
+	if j.Paused {
+		j.Why = s.pauseReason(st)
+	}
+	if file, layers := s.pauses.shown(); samePrintFile(file, j.File) {
+		j.PauseAt = layers
+	}
+	j.FirstLayer = s.layerVerdict(j.File)
 	j.CanStop = j.Active
 	if ownJob(j.File) && !j.Active { // nothing the user has to know about
 		j.File, j.State = "", "standby"
@@ -126,7 +151,14 @@ func (s *OpenS1Server) jobStatus() JobStatus {
 	if j.Stage == "" {
 		j.Stage = strings.ReplaceAll(j.State, "_", " ")
 	}
+	// The last line is done, but the engine has not said yet how the print ended.
+	ending := false
+	if file := s.printEnding(j.State); file != "" {
+		ending = true
+		j.File, j.State, j.Stage, j.Active, j.CanStop = file, "printing", "Print is done", true, false
+	}
 	if prep["active"] == true {
+		ending = false
 		j.State, j.Stage, j.File, j.Active = "preparing", toString(prep["stage"]), toString(prep["file"]), true
 		j.Paused = false
 		j.CanSkip = prep["can_skip"] == true
@@ -178,11 +210,14 @@ func (s *OpenS1Server) jobStatus() JobStatus {
 	} else if j.Progress > 0.03 && j.Elapsed > 60 {
 		j.Remaining = int(float64(j.Elapsed) * (1 - j.Progress) / j.Progress)
 	}
-	if j.State == "complete" {
+	if j.State == "complete" || ending {
 		j.Progress, j.Remaining, j.Layer = 1, 0, j.Layers
 	} else if j.Active && !j.Paused && s.slack.partDone(j.File, j.FilePos) {
 		// Seen on 2026-12-27: "Printing, 99%" stayed for three minutes after the last layer.
 		j.Stage, j.Progress, j.Remaining = "Print is done, rolling up the spool", 1, 0
+		if s.tuneRuns() {
+			j.Stage = "Print is done, playing the tune"
+		}
 		if j.Layers > 0 {
 			j.Layer = j.Layers
 		}
@@ -419,5 +454,9 @@ func (s *OpenS1Server) everySecond(now time.Time) {
 	s.tickSlack()
 	s.tickTune(now)
 	s.tickIdleHeat(now)
+	s.tickSpools(now)
+	s.tickPauses()
+	s.tickExtras(now)
+	s.tickQueue(now)
 	s.history.tick()
 }

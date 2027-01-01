@@ -1,5 +1,60 @@
 # Changelog
 
+## 1.5.0 (2026-12-31)
+
+Everything in this version has been tested on a computer, against a pretend printer and with real pictures from the
+printer's camera. On a real printer, with Anycubic's engine, these have been tried so far: a print from the waiting
+list, the camera's check of the first layer, the tune at the end, the light, the screen at rest and the backup. Stay near it the first time you use something else.
+
+- **A password for the web page.** Until now everybody on your network could use the printer. Set a password on the web
+  page under System or on the touchscreen under Settings, Network. OrcaSlicer and other programs then need the key that
+  is shown there. Forgotten? The touchscreen takes the password away.
+- **The camera checks the first layer.** Switch it on, and a print stops before its second layer for about a minute. The
+  camera compares the plate with the print file. If the layer is there, the print goes on by itself. If a good part of
+  it is missing, it stays paused and tells you. It works with coloured filament. White, grey and black look too much
+  like the plate, and then the check is left out and says so.
+- **Better failure detection.** The camera now looks for plastic on the plate where the print has none, such as strands
+  or a part that was dragged away. Before, it only noticed when the whole picture changed a lot. On your own computer
+  you can also run the trained network of the open source project Obico, which works with every colour. The guide says how.
+- **Filament left on each spool.** Enter how much is on a spool, on the printer or on the web page. Every print is
+  subtracted. A print that needs more than is left says so before it starts, and nothing is refused.
+- **Pause before a layer.** Choose one or more layers in the print dialog or while it prints, to change the colour or to
+  put something in. Pauses that were set in the slicer work now, too.
+- **Backup and restore.** Settings, calibrated filaments, slots, spool amounts, counters and the list of prints in one
+  file, on the web page under System. Passwords and the Wi-Fi are not in it.
+- **Automatic refill and stuck spools.** The switch for the refill now really tells the motion engine, also after a
+  restart. Before, the screen could say "on" while the printer had it off. A second switch lets the printer notice a
+  spool that is stuck or tangled. A paused print says why it is paused.
+- **A waiting list, and prints that start later.** Press "Later" at a file: put it on the list, or let it start by itself
+  at a time you choose, with the filament dried before if you like. The next print of the list starts with one press once
+  you say that the plate is empty. A planned print is dropped as soon as anything else is printed in the meantime.
+- **Light and air by themselves.** The light can go on for a print and off some time after it. For ABS, ASA and other
+  filaments that smell, the air filter can run for ten minutes after the print, or slowly during it as well. All of
+  this is off until you switch it on.
+- **The touchscreen rests.** After ten minutes without a touch it gets dark, and a touch or a message wakes it. You can
+  change the time, the brightness, or have it go off. With a PIN it locks as well. The emergency stop works without the
+  PIN.
+- **A helper for a clogged nozzle.** Under Settings, Unclog or on the web page it leads you from a hot push over a needle
+  to a cold pull. The printer heats, pushes and cools, and only moves after you have said that your hands are out.
+- **The page on your phone, also from outside.** A code on the touchscreen opens the page on your phone, and from the home
+  screen it looks like an app. If you switch it on, the page can also be reached from outside your home without a VPN,
+  through a server on the internet. That needs the password, and updates, the password, the backup and printer.cfg stay
+  closed from there.
+- **More than one ACE Pro.** The slots of a second ACE are 5 to 8. Both screens, the dryer, the refill and the open engine
+  work with up to four of them. Tried with two pretend ones only.
+- **Fixed:** the touchscreen could show another purge amount than the one the printer used at a colour change. Both screens
+  show the engine's own number now, and a change stays after switching the printer off and on.
+- **Fixed:** a message such as "Open S1 is updated" could lie over Pause and Stop on the touchscreen for a whole print.
+  Good news waits there until the print is over now. Problems are still shown at once.
+- **Fixed:** the tune at the end was never played after a real print, only with the test button. It plays as soon as the
+  filament is out of the nozzle now. Files that are on the printer already are adjusted when they are printed the next
+  time. After the tune the head stays where it is, so nothing moves while you take the part out.
+- **Fixed:** the touchscreen said "Ready to print" for some seconds before "Finished".
+- **The open engine caught up.** It pauses when a spool runs out, goes on with another slot that holds the same filament,
+  notices filament that does not move, goes on after a power cut and pauses exactly before a chosen layer. Update the
+  engine's files on the web page to get this. After a power cut Open S1 changes to that engine by itself when the print
+  was running on it and you choose to continue.
+
 ## 1.4.2 (2026-12-30)
 
 - **What you say is in a slot counts for both motion engines.** Each engine keeps a list of its own, and after switching

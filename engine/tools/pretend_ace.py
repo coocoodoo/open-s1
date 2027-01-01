@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Pretend ACE Pro: the filament hub of the pretend printer.
 
-Used by pretend_printer.py when it is started with "--ace 1".  It opens one
-more pseudo serial port (<dir>/by-id/usb-ANYCUBIC_ACE_PRETEND-if00) and
+Used by pretend_printer.py when it is started with "--ace 1" (or 2, 3, 4 for
+several of them, whose filaments share one tube; slots count on: the second
+one has 4 to 7).  It opens one more pseudo serial port (<dir>/by-id/usb-ANYCUBIC_ACE_PRETEND-if00) and
 answers there in the hub's version 1 wire format:
 
     FF AA <length, 2 bytes, low first> <JSON> <checksum, 2 bytes, low first> FE
@@ -26,10 +27,14 @@ gear and nozzle, and pressing the cutter's lever shortens it to "cutter".
 
 Environment:
     ACE_PATH=<mm>       hub to head switch (default 1900; shorter runs faster)
-    ACE_SLOTS=<list>    four slots, "type:r,g,b" or "empty", separated by ";"
+    ACE_SLOTS=<list>    four slots for each ACE, "type:r,g,b" or "empty", separated by ";"
                         (default "PLA:230,40,40;PLA:40,60,230;empty;PETG:250,250,250")
+    ACE_LATE=<s>        the last ACE is plugged in only so many seconds after the start
     ACE_LOADED=<slot>   this slot starts loaded to the nozzle
     ACE_SHORT=<slot>:<mm>  this slot has only so much filament left on its spool
+    ACE_NEW_SPOOL=<slot>:<s>  so many seconds after that spool ran empty a new one is put in
+    ACE_JAM=<mm>:<mm>   after so much came out the filament is stuck, until the
+                        extruder has slipped by the second length
     ACE_DROP=<n>        leave every n-th request without an answer
     ACE_ASSIST=ready    report "ready" while helping the extruder (default:
                         "busy" with the action "assisting")
@@ -108,6 +113,9 @@ class Path:
         self.cuts = 0
         self.empty_cuts = 0
         self.jam = False
+        jam = [float(v) for v in (os.environ.get("ACE_JAM") or "").split(":") if v]
+        self.stuck_after, self.stuck_for = jam if len(jam) == 2 else (None, 0.0)
+        self.slipped = 0.0
 
     def tail(self, i):
         """Where slot i's filament ends (below 0: still on the spool)."""
@@ -158,6 +166,12 @@ class Path:
         self._set(i, new)
 
     def extruder_moves(self, mm):
+        if self.stuck_after is not None and self.pushed_out >= self.stuck_after:
+            self.slipped += max(mm, 0.0)
+            if self.slipped < self.stuck_for:
+                return
+            self.note(f"the filament was stuck for {self.slipped:.0f} mm and is free again")
+            self.stuck_after = None
         for i, tip in enumerate(self.tips):
             if tip is None or tip < self.gear - 0.01 or self.tail(i) >= self.gear:
                 continue
@@ -189,26 +203,56 @@ class Path:
         self.note("cutter pressed: no filament under the blade")
 
 
-class Ace:
-    def __init__(self, world, run_dir, log):
-        self.world, self.log = world, log
+class Aces:
+    """All of them, and the one tube they share."""
+
+    def __init__(self, count, world, run_dir, log):
         text = os.environ.get("ACE_SLOTS") or "PLA:230,40,40;PLA:40,60,230;empty;PETG:250,250,250"
-        self.slots = []
-        for part in (text.split(";") + ["empty"] * 4)[:4]:
+        slots = []
+        for part in (text.split(";") + ["empty"] * 4 * count)[:4 * count]:
             part = part.strip()
             if not part or part == "empty":
-                self.slots.append(None)
+                slots.append(None)
                 continue
             kind, _, rgb = part.partition(":")
-            colour = [int(v) for v in rgb.split(",")] if rgb else [255, 255, 255]
-            self.slots.append({"type": kind, "color": colour})
+            slots.append({"type": kind, "color": [int(v) for v in rgb.split(",")] if rgb else [255, 255, 255]})
         loaded = os.environ.get("ACE_LOADED")
         short = None
         if os.environ.get("ACE_SHORT"):
             slot, _, mm = os.environ["ACE_SHORT"].partition(":")
             short = (int(slot), float(mm))
-        self.path = Path(float(os.environ.get("ACE_PATH") or "1900"), self.slots,
+        self.path = Path(float(os.environ.get("ACE_PATH") or "1900"), slots,
                          int(loaded) if loaded not in (None, "") else None, world.note, short)
+        self.late = float(os.environ.get("ACE_LATE") or 0)
+        self.all = [Ace(n, slots[4 * n:4 * n + 4], self.path, world, run_dir, log, plug=not (self.late and n == count - 1))
+                    for n in range(count)]
+        self.age = 0.0
+
+    def tick(self, now, dt):
+        self.age += dt
+        if self.late and self.age >= self.late:
+            self.late = 0
+            self.all[-1].plug_in()
+        for ace in self.all:
+            ace.tick(now, dt)
+
+    def state(self):
+        out = self.all[0].state()
+        for ace in self.all[1:]:
+            more = ace.state()
+            out["requests"] = {k: out["requests"].get(k, 0) + more["requests"].get(k, 0)
+                               for k in {**out["requests"], **more["requests"]}}
+            out["refused"] += more["refused"]
+            out["last_requests"] = out["last_requests"][-20:] + more["last_requests"][-20:]
+            out["action"] = out["action"] or more["action"]
+        out["dryer"] = [ace.dryer for ace in self.all] if len(self.all) > 1 else out["dryer"]
+        return out
+
+
+class Ace:
+    def __init__(self, number, slots, path, world, run_dir, log, plug=True):
+        self.number, self.slots, self.path = number, slots, path
+        self.world, self.log = world, log
         self.drop = int(os.environ.get("ACE_DROP") or 0)
         self.assist_busy = (os.environ.get("ACE_ASSIST") or "busy") != "ready"
         self.action = None  # {"name", "index", "speed", "left"}
@@ -216,6 +260,11 @@ class Ace:
         self.dry_left = 0.0
         self.temp = 26.0
         self.rfid = 1
+        new = os.environ.get("ACE_NEW_SPOOL") or ""
+        self.new_spool = (int(new.split(":")[0]), float(new.split(":")[1])) if new else None
+        if self.new_spool and self.new_spool[0] // 4 != number:
+            self.new_spool = None
+        self.empty_at = None
         self.count = 0
         self.seen, self.history, self.refused = {}, [], 0
         self.rx = b""
@@ -226,17 +275,22 @@ class Ace:
         os.set_blocking(self.master, False)
         by_id = os.path.join(run_dir, "by-id")
         os.makedirs(by_id, exist_ok=True)
-        self.link = os.path.join(by_id, "usb-ANYCUBIC_ACE_PRETEND-if00")
-        if os.path.islink(self.link) or os.path.exists(self.link):
-            os.remove(self.link)
-        os.symlink(os.ttyname(self.slave), self.link)
+        self.link = os.path.join(by_id, "usb-ANYCUBIC_ACE_PRETEND%s-if00" % ("" if number == 0 else "_%d" % (number + 1)))
+        if plug:
+            self.plug_in()
         self.reqlog = open(os.path.join(run_dir, "ace.log"), "a", encoding="utf-8")
         log(f"pretend ACE at {self.link}: path {self.path.switch:.0f} mm, tracker at {self.path.tracker:.0f},"
             f" tips {self.path.tips}")
 
+    def plug_in(self):
+        if os.path.islink(self.link) or os.path.exists(self.link):
+            os.remove(self.link)
+        os.symlink(os.ttyname(self.slave), self.link)
+        self.world.note(f"ACE {self.number} is plugged in")
+
     # ---- what the hub says about itself ---------------------------------
     def slot_status(self, i):
-        if self.slots[i] is None or self.path.tail(i) > 0:
+        if self.slots[i] is None or self.path.tail(4 * self.number + i) > 0:
             return "empty"
         if self.action and self.action["index"] == i:
             return {"feeding": "feeding", "unwinding": "rollback", "assisting": "assisting"}[self.action["name"]]
@@ -270,9 +324,10 @@ class Ace:
             method, params = req.get("method", ""), req.get("params") or {}
             self.seen[method] = self.seen.get(method, 0) + 1
             if method != "get_status":
-                self.history.append(f"{method} {json.dumps(params, separators=(',', ':'))}" if params else method)
+                name = method if self.number == 0 else f"[{self.number}] {method}"
+                self.history.append(f"{name} {json.dumps(params, separators=(',', ':'))}" if params else name)
                 del self.history[:-60]
-                self.reqlog.write(f"{time.strftime('%H:%M:%S')} {method} {json.dumps(params)}\n")
+                self.reqlog.write(f"{time.strftime('%H:%M:%S')} {'' if self.number == 0 else 'ACE %d: ' % self.number}{method} {json.dumps(params)}\n")
                 self.reqlog.flush()
             if self.drop and self.count % self.drop == 0:
                 continue
@@ -291,7 +346,7 @@ class Ace:
         if method == "get_status":
             return 0, "success", self.status()
         if method == "get_info":
-            return 0, "success", {"id": 0, "slots": 4, "SN": "PRETEND000000001", "date": "2026-01-01",
+            return 0, "success", {"id": 0, "slots": 4, "SN": "PRETEND%09d" % (self.number + 1), "date": "2026-01-01",
                                   "model": "Anycubic Color Engine Pro", "firmware": "V1.3.84",
                                   "structure_version": "0"}
         if method in ("enable_rfid", "disable_rfid"):
@@ -348,12 +403,20 @@ class Ace:
 
     # ---- time -----------------------------------------------------------
     def tick(self, now, dt):
+        if self.new_spool:
+            slot, wait = self.new_spool
+            if self.path.tail(slot) > self.path.switch:
+                self.empty_at = self.empty_at or now
+                if now - self.empty_at >= wait:
+                    self.path.tips[slot], self.path.length[slot] = self.path.park, None
+                    self.world.note(f"a new spool was put into slot {slot}")
+                    self.new_spool = None
         a = self.action
         if a and a["name"] in ("feeding", "unwinding"):
             step = min(a["speed"] * dt, a["left"])
             a["left"] -= step
-            self.path.hub_moves(a["index"], step if a["name"] == "feeding" else -step)
-            if a["left"] <= 1e-9 or (a["name"] == "unwinding" and self.path.tips[a["index"]] <= 0.0):
+            self.path.hub_moves(4 * self.number + a["index"], step if a["name"] == "feeding" else -step)
+            if a["left"] <= 1e-9 or (a["name"] == "unwinding" and self.path.tips[4 * self.number + a["index"]] <= 0.0):
                 self.action = None
         if self.dryer["status"] == "drying":
             self.dry_left -= dt

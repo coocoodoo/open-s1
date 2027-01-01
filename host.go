@@ -59,6 +59,17 @@ func folderSize(dir string) (bytes int64, files int) {
 	return bytes, files
 }
 
+// printFiles counts what can be printed. The printer keeps a small file with the slots beside each.
+func printFiles(dir string) (n int) {
+	_ = filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.EqualFold(filepath.Ext(d.Name()), ".gcode") {
+			n++
+		}
+		return nil
+	})
+	return n
+}
+
 type storageInfo struct {
 	Total     uint64 `json:"total"`
 	Free      uint64 `json:"free"`
@@ -73,7 +84,8 @@ type storageInfo struct {
 func (s *OpenS1Server) storage() storageInfo {
 	var i storageInfo
 	i.Total, i.Free, _ = diskUsage(s.gcodeDir)
-	i.Gcode, i.GcodeN = folderSize(s.gcodeDir)
+	i.Gcode, _ = folderSize(s.gcodeDir)
+	i.GcodeN = printFiles(s.gcodeDir)
 	if s.vision != nil {
 		i.Timelapse, i.TimelapsN = folderSize(s.vision.dir)
 		_, i.Internal, _ = diskUsage(s.vision.dir)

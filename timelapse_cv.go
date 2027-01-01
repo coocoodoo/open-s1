@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"image"
 	"image/jpeg"
 	"io"
 	"log"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -306,6 +308,10 @@ func AnalyzeFrameCV(jpg []byte, prevGrid []uint8) (CVMetrics, []uint8, error) {
 	if err != nil {
 		return CVMetrics{}, nil, err
 	}
+	return analyzeImageCV(img, prevGrid)
+}
+
+func analyzeImageCV(img image.Image, prevGrid []uint8) (CVMetrics, []uint8, error) {
 	b := img.Bounds()
 	srcW, srcH := b.Dx(), b.Dy()
 	if srcW < 32 || srcH < 32 {
@@ -415,15 +421,27 @@ type VisionService struct {
 	inPrint         bool // a job is running or paused
 	wasPaused       bool
 	cvFile          string // file the CV baseline belongs to
+
+	snap     func() ([]byte, error) // replaced in tests
+	watch    *plateWatch            // nil: not possible for this print, see watchFor
+	watchKey string                 // the print it belongs to
+	method   string                 // how the last look was judged: "plate", "server" or "picture"
+	stray    int                    // cells with plastic where none belongs
+	ai       aiMemory
+	aiScore  float64
+	aiError  string
+	picture  []byte // the last one that was looked at, for the server that looks for failures
 }
 
 func NewVisionService(srv *OpenS1Server, otaDir string) *VisionService {
 	dir := filepath.Join(otaDir, "timelapses")
 	_ = os.MkdirAll(dir, 0755)
-	return &VisionService{
+	v := &VisionService{
 		srv: srv,
 		dir: dir,
 	}
+	v.snap = func() ([]byte, error) { return srv.camera.CaptureSnapshot(snapshotWait) }
+	return v
 }
 
 func (v *VisionService) Start(ctx context.Context) {
@@ -682,84 +700,188 @@ func (v *VisionService) ListTimelapses() []TimelapseEntry {
 	return out
 }
 
+// watchFor gives the watch over the plate for a print; nil while it is being made, or when the
+// camera cannot tell the filament from the plate.
+func (v *VisionService) watchFor(file string) *plateWatch {
+	v.mu.Lock()
+	if file == "" || v.watchKey == file {
+		defer v.mu.Unlock()
+		return v.watch
+	}
+	v.watchKey, v.watch = file, nil
+	v.mu.Unlock()
+	inBackground(func() {
+		w := v.newWatch(file)
+		if w == nil {
+			return
+		}
+		v.mu.Lock()
+		if v.watchKey == file {
+			v.watch = w
+		}
+		v.mu.Unlock()
+	})
+	return nil
+}
+
+func (v *VisionService) newWatch(file string) *plateWatch {
+	full, clean, err := v.srv.safeGcodePath(file)
+	if err != nil {
+		return nil
+	}
+	colours := v.srv.jobStatus().Colors
+	if !allColoursSeen(colours) || slices.ContainsFunc(colours, orangeLike) {
+		return nil
+	}
+	_, touched, err := firstLayerCells(full)
+	if err != nil {
+		return nil
+	}
+	return newPlateWatch(touched, ParseGcodeFootprintCached(full, clean).Objects, colours)
+}
+
+// RunSpaghettiScan takes one look at a running print. There are three ways to judge it, and the
+// best ones that are possible are used: plastic on the plate where the print has none (coloured
+// filament), a trained server in the own network when there is one, and otherwise only how much the
+// whole picture changes, which notices big failures at best.
 func (v *VisionService) RunSpaghettiScan(allowAutoPause bool) (map[string]any, error) {
-	jpg, err := v.srv.camera.CaptureSnapshot(snapshotWait)
+	jpg, err := v.snap()
+	if err != nil {
+		return nil, err
+	}
+	img, err := jpeg.Decode(bytes.NewReader(jpg))
 	if err != nil {
 		return nil, err
 	}
 	v.mu.Lock()
 	prev := v.prevGrid
+	v.picture = jpg
 	v.mu.Unlock()
-
-	metrics, grid, err := AnalyzeFrameCV(jpg, prev)
+	metrics, grid, err := analyzeImageCV(img, prev)
 	if err != nil {
 		return nil, err
 	}
-
 	cfg := v.srv.settings.Get()
-	// Sensitivity 10..100 -> anomaly threshold ratio 2.6 down to 1.35
-	sensNorm := float64(cfg.SpaghettiSensitivity) / 100.0
-	edgeThresholdRatio := 2.6 - sensNorm*1.25
-	deltaThreshold := 26.0 - sensNorm*14.0
+	st := v.srv.klipper.GetStatusSnapshot()
+	ps, _ := st["print_stats"].(map[string]any)
+
+	// Only while it prints: in a pause the head stands elsewhere, and hands are in the picture.
+	watch := v.watchFor(toString(ps["filename"]))
+	place, placed := headPlace(st)
+	stray, judged, failed := 0, false, false
+	if watch != nil && placed && place[2] > 0 {
+		if look, err := plateFrom(img, place[2]); err == nil && look.light > 12 {
+			v.mu.Lock()
+			stray, judged = watch.step(look, place[2]), true
+			failed = watch.failed(stray, watchNeeds(cfg.SpaghettiSensitivity))
+			v.mu.Unlock()
+		}
+	}
+	aiSum, aiAsked, aiErr := 0.0, false, error(nil)
+	if cfg.FailureAI != "" {
+		aiAsked = true
+		var address string
+		if address, aiErr = v.srv.failurePicture(); aiErr == nil {
+			aiSum, aiErr = askFailureAI(cfg.FailureAI, address)
+		}
+	}
 
 	v.mu.Lock()
-	v.prevGrid = grid
-	v.lastMetrics = metrics
-	v.lastCVCheck = time.Now()
+	defer func() { v.mu.Unlock() }()
+	v.prevGrid, v.lastMetrics, v.lastCVCheck = grid, metrics, time.Now()
+	v.stray, v.aiError = stray, ""
+	text := ""
+	picture := v.pictureScoreLocked(metrics, cfg.SpaghettiSensitivity)
+	switch {
+	case judged:
+		v.method = "plate"
+		need := watchNeeds(cfg.SpaghettiSensitivity)
+		v.anomalyScore = math.Round(clampF(float64(stray)/float64(need)*65, 0, 100))
+		if failed {
+			text = "The camera sees plastic on the plate where the print has none."
+		}
+	default:
+		v.method, v.anomalyScore = "picture", picture
+		if v.anomalyStreak >= 3 {
+			text = "The camera sees something that does not look like the print."
+		}
+	}
+	if aiErr != nil {
+		v.aiError = sentence(aiErr.Error())
+	} else if aiAsked {
+		v.aiScore = math.Round(v.ai.add(aiSum, cfg.SpaghettiSensitivity))
+		if !judged {
+			v.method, v.anomalyScore, text = "server", v.aiScore, ""
+		}
+		if v.aiScore >= 65 {
+			v.method, v.anomalyScore, text = "server", v.aiScore, "The server that watches the pictures sees a failure."
+		}
+	}
+	if text != "" && !v.alertActive {
+		v.alertActive, v.alertMessage = true, text
+		log.Printf("[cv] ALERT: %s (%s, score %.0f, %d stray cells)", text, v.method, v.anomalyScore, stray)
+		TriggerBuzzer(350)
+		pause := allowAutoPause && cfg.SpaghettiAutoPause
+		alert := Notice{Title: "The print may have failed", Text: text + " Have a look at it.", Print: true}
+		if pause {
+			alert.Text = text + " It is being paused."
+			v.srv.pauses.setWhy(text)
+		}
+		v.srv.notify.push(alert)
+		if pause {
+			log.Printf("[cv] pausing the print")
+			go func() { _ = v.srv.klipper.RunGcode("PAUSE") }()
+		}
+	}
+	return v.spaghettiStatusLocked(cfg), nil
+}
+
+// pictureScoreLocked is the old way: how much more edges the picture has than at first, and how
+// much it changes from one look to the next.
+func (v *VisionService) pictureScoreLocked(metrics CVMetrics, sensitivity int) float64 {
+	// Sensitivity 10..100 -> anomaly threshold ratio 2.6 down to 1.35
+	sensNorm := float64(sensitivity) / 100.0
+	edgeThresholdRatio := 2.6 - sensNorm*1.25
+	deltaThreshold := 26.0 - sensNorm*14.0
 
 	// Build adaptive baseline from first 5 frames (or gently adapt when calm)
 	if v.baselineSamples < 5 {
 		v.baselineEdge = (v.baselineEdge*float64(v.baselineSamples) + metrics.EdgeDensity) / float64(v.baselineSamples+1)
 		v.baselineSamples++
-		v.anomalyScore = 0
-	} else {
-		base := math.Max(v.baselineEdge, 1.5)
-		edgeRatio := metrics.EdgeDensity / base
-		score := 0.0
-		if edgeRatio > 1.1 {
-			score += clampF((edgeRatio-1.1)/(edgeThresholdRatio-1.0)*65.0, 0, 75)
-		}
-		if metrics.FrameDelta > 4.0 {
-			score += clampF((metrics.FrameDelta-4.0)/math.Max(4.0, deltaThreshold)*35.0, 0, 35)
-		}
-		// Dark/unlit chamber guard (brightness < 12 -> ignore)
-		if metrics.Brightness < 12 {
-			score = 0
-		}
-		v.anomalyScore = math.Round(clampF(score, 0, 100)*10) / 10
-
-		if v.anomalyScore >= 65.0 {
-			v.anomalyStreak++
-		} else {
-			v.anomalyStreak = 0
-			// Slowly track normal print growth
-			v.baselineEdge = v.baselineEdge*0.92 + metrics.EdgeDensity*0.08
-		}
-		if v.anomalyStreak >= 3 && !v.alertActive {
-			v.alertActive = true
-			v.alertMessage = fmt.Sprintf("Possible spaghetti / print detachment detected (score %.0f/100, edges %.1f%% vs %.1f%% baseline)",
-				v.anomalyScore, metrics.EdgeDensity, v.baselineEdge)
-			log.Printf("[cv] ALERT: %s", v.alertMessage)
-			TriggerBuzzer(350)
-			alert := Notice{Title: "The print may have failed", Text: "The camera sees something that does not look like the print. Have a look at it.", Print: true}
-			if allowAutoPause && cfg.SpaghettiAutoPause {
-				alert.Text = "The camera sees something that does not look like the print. It is being paused."
-			}
-			v.srv.notify.push(alert)
-			if allowAutoPause && cfg.SpaghettiAutoPause {
-				log.Printf("[cv] Auto-pausing print due to sustained spaghetti alert")
-				go func() { _ = v.srv.klipper.RunGcode("PAUSE") }()
-			}
-		}
+		return 0
 	}
-	v.mu.Unlock()
-	return v.GetSpaghettiStatus(), nil
+	base := math.Max(v.baselineEdge, 1.5)
+	edgeRatio := metrics.EdgeDensity / base
+	score := 0.0
+	if edgeRatio > 1.1 {
+		score += clampF((edgeRatio-1.1)/(edgeThresholdRatio-1.0)*65.0, 0, 75)
+	}
+	if metrics.FrameDelta > 4.0 {
+		score += clampF((metrics.FrameDelta-4.0)/math.Max(4.0, deltaThreshold)*35.0, 0, 35)
+	}
+	// Dark/unlit chamber guard (brightness < 12 -> ignore)
+	if metrics.Brightness < 12 {
+		score = 0
+	}
+	score = math.Round(clampF(score, 0, 100)*10) / 10
+	if score >= 65.0 {
+		v.anomalyStreak++
+	} else {
+		v.anomalyStreak = 0
+		// Slowly track normal print growth
+		v.baselineEdge = v.baselineEdge*0.92 + metrics.EdgeDensity*0.08
+	}
+	return score
 }
 
 func (v *VisionService) GetSpaghettiStatus() map[string]any {
+	cfg := v.srv.settings.Get()
 	v.mu.RLock()
 	defer v.mu.RUnlock()
-	cfg := v.srv.settings.Get()
+	return v.spaghettiStatusLocked(cfg)
+}
+
+func (v *VisionService) spaghettiStatusLocked(cfg OpenS1Settings) map[string]any {
 	var lastCheck string
 	if !v.lastCVCheck.IsZero() {
 		lastCheck = v.lastCVCheck.Format("15:04:05")
@@ -776,6 +898,10 @@ func (v *VisionService) GetSpaghettiStatus() map[string]any {
 		"alert_message":    v.alertMessage,
 		"metrics":          v.lastMetrics,
 		"last_check":       lastCheck,
+		"method":           v.method,
+		"stray_cells":      v.stray,
+		"server":           cfg.FailureAI,
+		"server_error":     v.aiError,
 		"recording":        v.writer != nil,
 		"recording_file":   v.recordingFile,
 		"frames_recorded":  v.framesRecorded,
@@ -796,9 +922,24 @@ func (v *VisionService) resetSpaghettiLocked() {
 	v.anomalyStreak = 0
 	v.alertActive = false
 	v.alertMessage = ""
+	v.watch, v.watchKey, v.method, v.stray = nil, "", "", 0
+	v.ai, v.aiScore, v.aiError = aiMemory{}, 0, ""
 }
 
 func (s *OpenS1Server) registerVisionRoutes(mux *http.ServeMux) {
+	// The picture that was looked at last. The server that looks for failures loads it from here.
+	mux.HandleFunc(failurePicturePath, func(w http.ResponseWriter, r *http.Request) {
+		s.vision.mu.RLock()
+		jpg := s.vision.picture
+		s.vision.mu.RUnlock()
+		if len(jpg) == 0 {
+			s.writeError(w, http.StatusNotFound, "no picture has been looked at yet")
+			return
+		}
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(jpg)
+	})
 	mux.HandleFunc("/opens1/timelapse/list", func(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, http.StatusOK, map[string]any{
 			"files":  s.vision.ListTimelapses(),

@@ -107,6 +107,8 @@ func (self *PauseResume) Cmd_PAUSE(gcmd interface{}) error {
 	self.Send_pause_command()
 	self.Gcode.Run_script_from_command("SAVE_GCODE_STATE NAME=PAUSE_STATE")
 	self.Is_paused = true
+	// the nozzle leaves the part (extras_s1_watch.go)
+	self.Printer.Send_event("virtual_sdcard:paused", nil)
 
 	return nil
 }
@@ -130,7 +132,12 @@ func (self *PauseResume) Cmd_RESUME(gcmd interface{}) error {
 	}
 	zero := 0.0
 	velocity := gcmd.(*GCodeCommand).Get_float("VELOCITY", self.Recover_velocity, &zero, &zero, &zero, &zero)
-	self.Gcode.Run_script_from_command(fmt.Sprintf("RESTORE_GCODE_STATE NAME=PAUSE_STATE MOVE=1 MOVE_SPEED=%.4f", velocity))
+	if hub, _ := self.Printer.Lookup_object("filament_hub", nil).(*S1Hub); hub != nil && hub.parked() && self.Sd_paused {
+		// It stands over the waste chute and goes back by a way of its own.
+		self.Gcode.Run_script_from_command("RESTORE_GCODE_STATE NAME=PAUSE_STATE MOVE=0")
+	} else {
+		self.Gcode.Run_script_from_command(fmt.Sprintf("RESTORE_GCODE_STATE NAME=PAUSE_STATE MOVE=1 MOVE_SPEED=%.4f", velocity))
+	}
 	self.Send_resume_command()
 	self.Is_paused = false
 	return nil

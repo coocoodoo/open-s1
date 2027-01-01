@@ -13,9 +13,12 @@
 #   HEAT_SPEED=<n>     heat moves n times faster than real (default 1; the
 #                      printer's own heater tuning only settles at 1)
 #   FILAMENT=1         filament is in the head
-#   ACE=1              a pretend ACE Pro is plugged in (tools/pretend_ace.py
+#   ACE=1              a pretend ACE Pro is plugged in, 2 to 4: several (tools/pretend_ace.py
 #                      lists its own settings: ACE_PATH, ACE_SLOTS, ACE_LOADED ...)
 #   LAST_Z=<mm>        bed height on record before the engine starts
+#   POWER_CUT=1        at the end everything stops in one moment
+#   RESUME_FROM=<folder>  put the power loss record of another run in place
+#   START_Z=<mm>       how high the nozzle stands at the start
 #   ARM=1              run the printer build (dist/arm) under qemu-arm
 #   KEEP=1             do not rebuild the engine first
 #   RUN=<folder>       where to run (default /tmp/open-s1-pretend)
@@ -46,7 +49,7 @@ if [ -n "${MUTABLE:-}" ]; then
   export USE_MUTABLE_CONFIG=1
 fi
 
-if [ "${ACE:-0}" = 1 ]; then
+if [ "${ACE:-0}" != 0 ]; then
   # the engine looks for the hub's port in this folder instead of /dev/serial/by-id
   export S1_ACE_SCAN_DIR="$RUN/by-id"
 fi
@@ -62,6 +65,8 @@ cd "$RUN" || exit 1
 OUT="$RUN/stdout.log"
 [ "${QUIET:-0}" = 1 ] && OUT=/dev/null
 export LAST_Z_FILE="$RUN/last_z"
+export S1_RESUME_FILE="${S1_RESUME_FILE:-$RUN/resume.json}"
+[ -n "${RESUME_FROM:-}" ] && cp "$RESUME_FROM"/resume*.json "$RESUME_FROM"/ams_config.cfg "$RUN/" 2>/dev/null
 [ -n "${LAST_Z:-}" ] && printf '%s' "$LAST_Z" >"$LAST_Z_FILE"
 if [ "$TARGET" = arm ]; then
   TC="${ARMTC:-$HOME/rv1106-toolchain/arm-rockchip830-linux-uclibcgnueabihf}"
@@ -79,7 +84,10 @@ echo "== requests"
 REQUESTS="$REQ" WIDTH="${WIDTH:-300}" python3 "$SRC/tools/dry_client.py" "$RUN/uds"
 echo "== client exit code: $?"
 
-if kill -0 "$ENGINE" 2>/dev/null; then
+if [ "${POWER_CUT:-0}" = 1 ]; then
+  echo "== the power goes"
+  kill -9 "$SIM" "$ENGINE" 2>/dev/null; sleep 0.3
+elif kill -0 "$ENGINE" 2>/dev/null; then
   echo "== engine still running at the end (good)"
   kill "$ENGINE" 2>/dev/null; sleep 0.5; kill -9 "$ENGINE" 2>/dev/null
 else

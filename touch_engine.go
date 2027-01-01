@@ -6,12 +6,14 @@ import (
 	"net/http"
 )
 
-// Settings, Print options: the second page chooses the engine that drives the motors and heaters.
+// Settings, Print options: the last page chooses the engine that drives the motors and heaters.
 
 // optionPager turns the pages of the print options.
+var optionPages = [3]string{"print", "camera", "engine"}
+
 func (a *TouchApp) optionPager(page int) {
-	a.stepper(pageR-170, 14, 170, "po_pg", fmt.Sprintf("%d / 2", page),
-		func() { a.open("settings", "print") }, func() { a.open("settings", "engine") })
+	a.stepper(pageR-170, 14, 170, "po_pg", fmt.Sprintf("%d / 3", page),
+		func() { a.open("settings", optionPages[max(page-2, 0)]) }, func() { a.open("settings", optionPages[min(page, 2)]) })
 }
 
 // engineChoices holds the text in lines that fit: breaking it anew for every picture takes the
@@ -25,14 +27,14 @@ var engineChoices = []struct {
 		[]string{"The engine the printer came with.", "It does everything: leveling, flow", "and vibration tests, and it goes on", "after a power cut."},
 		"Use Anycubic's engine?", "The printer homes again before the next move."},
 	{"open", "Open S1",
-		[]string{"The open source engine, still a test.", "It prints, levels the bed and works", "with the ACE Pro. It cannot go on", "after a power cut.",
+		[]string{"The open source engine, still a test.", "It prints, levels the bed, works with", "the ACE Pro, pauses when a spool runs", "out and goes on after a power cut.",
 			"", "After an emergency stop, switch the", "printer off and on."},
 		"Use the Open S1 engine?", "The printer homes again before the next move. If this engine does not start, Anycubic's comes back by itself."},
 }
 
 func (a *TouchApp) pageEngine(f *touchFrame) {
 	a.header("Motion engine", a.toSettings)
-	a.optionPager(2)
+	a.optionPager(3)
 	c, th, v := a.canvas, f.th, a.srv.engineNow()
 
 	const cardY, cardH = 72, 306

@@ -399,25 +399,24 @@ func (self *GCodeMove) Cmd_SET_GCODE_OFFSET(argv interface{}) {
 	}
 }
 
+// save_state copies the coordinate state, as SAVE_GCODE_STATE keeps it.
+func (self *GCodeMove) save_state() *Saved_states {
+	return &Saved_states{
+		Absolute_coord:   self.absolute_coord,
+		Absolute_extrude: self.absolute_extrude,
+		Base_position:    append([]float64{}, self.base_position...),
+		Last_position:    append([]float64{}, self.last_position...),
+		Homing_position:  append([]float64{}, self.homing_position...),
+		Speed:            self.speed,
+		Speed_factor:     self.speed_factor,
+		Extrude_factor:   self.extrude_factor,
+	}
+}
+
 func (self *GCodeMove) Cmd_SAVE_GCODE_STATE(argv interface{}) {
 	gcmd := argv.(*GCodeCommand)
 	state_name := gcmd.Get("NAME", "default", nil, nil, nil, nil, nil)
-	base_position_back := make([]float64, len(self.base_position))
-	last_position_back := make([]float64, len(self.last_position))
-	homing_position_back := make([]float64, len(self.homing_position))
-	copy(base_position_back, self.base_position)
-	copy(last_position_back, self.last_position)
-	copy(homing_position_back, self.homing_position)
-	sta := &Saved_states{}
-	sta.Absolute_coord = self.absolute_coord
-	sta.Absolute_extrude = self.absolute_extrude
-	sta.Base_position = base_position_back
-	sta.Last_position = last_position_back
-	sta.Homing_position = homing_position_back
-	sta.Speed = self.speed
-	sta.Speed_factor = self.speed_factor
-	sta.Extrude_factor = self.extrude_factor
-	self.Saved_states[state_name] = sta
+	self.Saved_states[state_name] = self.save_state()
 }
 
 func (self *GCodeMove) Cmd_RESTORE_GCODE_STATE(argv interface{}) {

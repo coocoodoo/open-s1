@@ -24,6 +24,7 @@ import (
 type PrintOptions struct {
 	Slots       map[int]int // tool index -> ACE slot index (hub*4 + slot); empty means automatic
 	Calibration string      // auto, skip or manual; empty means what the settings say
+	PauseAt     []int       // layers to pause before
 }
 
 // printPrep tracks the print being prepared. The zero value is ready to use.
@@ -208,7 +209,7 @@ func (s *OpenS1Server) busyReason() string {
 	if st := s.activePrintState(); st != "" {
 		return "a print is active (" + st + ")"
 	}
-	if s.resuming() {
+	if s.resumeBlocks() {
 		return "the interrupted print is being continued"
 	}
 	return ""
@@ -272,6 +273,9 @@ func (s *OpenS1Server) startPrintFile(rel string, opts ...PrintOptions) (err err
 		return err
 	}
 	s.notices.remove(func(n Notice) bool { return n.Print }) // how the last print ended is old news now
+	s.otherPrint()                                           // the planned one started already, or its plate is taken now
+	s.extrasForPrint(spools)
+	s.pauses.begin(clean, opt.PauseAt, analysis.pauseMarks, s.armLayerCheck(clean, full, analysis, spools))
 	fp := ParseGcodeFootprintCached(full, clean)
 	area := areaFor(fp)
 	steps := s.calibrationPlan(analysis, fp, spools, s.calibrationMode(opt.Calibration))
@@ -449,6 +453,13 @@ func (s *OpenS1Server) prepareForPrint(full string, opt PrintOptions) (*GcodeAna
 	notes, err := PrepareGcode(full, a, aceActive)
 	if err != nil {
 		return nil, nil, err
+	}
+	if len(a.pauseLines) > 0 { // the file was written anew: where are the marks now?
+		again, err := AnalyzeGcode(full, loadSDWhitelist(s.printerCfg))
+		if err != nil {
+			return nil, nil, err
+		}
+		a.pauseMarks = again.pauseMarks
 	}
 	s.preview.Rekey(oldKey, s.preview.KeyFor(rel))
 	if aceActive {
@@ -677,6 +688,9 @@ func (s *OpenS1Server) registerPrintRoutes(mux *http.ServeMux) {
 			out["error"] = err.Error()
 		}
 		mapping, _ := out["mapping"].(map[int]int)
+		if short := s.shortSpools(a, slots, mapping, aceActive); len(short) > 0 {
+			out["short"] = short
+		}
 		ext, _ := s.klipper.GetStatusSnapshot()["extruder"].(map[string]any)
 		spools := jobSpools(a, slots, mapping, firstPositive(toFloat(ext["Nozzle_diameter"]), a.NozzleDiameter))
 		fp := ParseGcodeFootprintCached(full, clean)
@@ -758,6 +772,7 @@ const maxRequestBody = 4 << 20 // the largest request is a printer.cfg, a few ki
 // largeBody names the routes that take a file.
 func largeBody(path string) bool {
 	return path == "/server/files/upload" || path == "/api/files/local" || strings.HasPrefix(path, "/opens1/ota/") ||
+		path == "/opens1/backup" ||
 		path == "/opens1/engine/file" // the open engine's program is 8.6 MB; the first try on the printer was refused
 }
 

@@ -105,9 +105,20 @@ func TestUnloadingAfterAPrint(t *testing.T) {
 		srv.waitAtEnd(name)
 		srv.waitAtEnd(name) // printed again
 		b, _ := os.ReadFile(full)
-		if s := string(b); strings.Count(s, endWaitMark) != 1 || !strings.HasSuffix(s, "\nM221 S100\nM104 S0\n"+tail) || !strings.HasPrefix(s, "G1 X1 Y1\nM104 S0\nM84\n") {
+		if s := string(b); strings.Count(s, endWaitMark) != 1 || !strings.HasSuffix(s, "\nM221 S100\nM104 S0\n"+tail) || !strings.HasPrefix(s, "G1 X1 Y1\nM104 S0\n;84\n") || strings.Contains(s, "M84") {
 			t.Errorf("%s:\n%s", name, s)
 		}
+		// Prepared by an older version: the motors went off before the wait, or behind it.
+		first := string(b)
+		for _, before := range []string{strings.Replace(first, "\n;84\n", "\nM84; disable motors\n", 1), strings.Replace(first, "M221 S100\nM104 S0\n", "M221 S100\nM104 S0\nM84\n", 1)} {
+			_ = os.WriteFile(full, []byte(before), 0644)
+			srv.waitAtEnd(name)
+			b, _ = os.ReadFile(full)
+			if want := strings.ReplaceAll(before, "\nM84", "\n;84"); string(b) != want || want == before {
+				t.Errorf("%s from an older version:\n%s", name, b)
+			}
+		}
+		_ = os.WriteFile(full, []byte(first), 0644)
 	}
 	setHub(srv, eng, "0-0", 1)
 	b, _ := os.ReadFile(filepath.Join(srv.gcodeDir, "orca.gcode"))

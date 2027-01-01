@@ -76,13 +76,13 @@ func printing(a *TouchApp, eng *fakeEngine) {
 		map[string]any{"current_layer": float64(in.Layers) * 0.45, "file_position": 42.0, "file_size": 100.0, "remain_time": 6700.0})
 }
 
-var touchPages = []string{"home", "home/files", "home/file", "home/parts", "control", "control/fans", "control/speed", "control/motion",
-	"control/nozzle", "control/bed", "control/preheat", "control/height", "filament", "filament/dryer", "filament/options", "filament/slot", "settings",
-	"settings/calibration", "settings/flowcal", "settings/flowtest", "settings/layertest", "settings/ghosttest", "settings/filaments", "settings/level", "settings/print", "settings/engine", "settings/network", "settings/wifi", "settings/wifikey", "settings/wifigo", "settings/device", "settings/update", "health"}
+var touchPages = []string{"home", "home/files", "home/file", "home/parts", "home/pauses", "home/queue", "home/later", "control", "control/fans", "control/speed", "control/motion",
+	"control/nozzle", "control/bed", "control/preheat", "control/height", "filament", "filament/dryer", "filament/options", "filament/slot", "filament/spool", "settings",
+	"settings/calibration", "settings/flowcal", "settings/flowtest", "settings/layertest", "settings/ghosttest", "settings/filaments", "settings/level", "settings/print", "settings/camera", "settings/engine", "settings/network", "settings/wifi", "settings/wifikey", "settings/wifigo", "settings/webkey", "settings/device", "settings/update", "settings/extras", "settings/screen", "settings/pin", "settings/phone", "settings/unclog", "health"}
 
 func (a *TouchApp) show(page string) {
 	a.tab, a.sub, _ = strings.Cut(page, "/")
-	if page == "home/file" && a.selected == nil {
+	if (page == "home/file" || page == "home/later") && a.selected == nil {
 		files, _ := a.files()
 		a.selected = &files[0]
 	}
@@ -133,6 +133,11 @@ func TestEveryTouchFunctionIsStillThere(t *testing.T) {
 		a.cachedFiles = files
 		a.cacheMu.Unlock()
 		a.fileSource, a.selected, a.modal, a.dismissed, a.slot = "internal", &files[0], nil, "", 0
+		if page == "home/queue" && len(a.srv.queue.items()) == 0 {
+			if err := a.srv.queueAdd(queuedPrint{File: files[0].Path}); err != nil {
+				t.Fatal(err)
+			}
+		}
 		a.show(page)
 	}
 	tapAll := func(page string) {
@@ -142,7 +147,7 @@ func TestEveryTouchFunctionIsStillThere(t *testing.T) {
 			ids = append(ids, b.ID)
 		}
 		for _, id := range ids {
-			if strings.HasPrefix(id, "nav_") || id == "p_go" || id == "j_again" || id == "p_del" {
+			if strings.HasPrefix(id, "nav_") || id == "p_go" || id == "j_again" || id == "p_del" || id == "q_go" || id == "un_go" {
 				continue
 			}
 			fresh(page)
@@ -250,7 +255,7 @@ func TestEveryTouchFunctionIsStillThere(t *testing.T) {
 	}
 	for _, id := range []string{"home/files f_usb", "home/files f_int", "home/files f_ref", "home/files f_next", "control c_light", "settings st_4", "settings st_5",
 		"filament/dryer d_t0", "filament/dryer d_t2", "filament/options o_ref", "filament/options o_pg+", "settings/level l_ad", "settings/level l_qc", "settings/level l_n+",
-		"settings/print po_3", "settings/print po_a", "settings/print po_4", "home/file p_c0", "home/file p_c1", "home/file p_c2", "home/file p_0", "settings/flowtest ft_go", "settings/layertest ft_go", "settings/ghosttest ft_go", "settings/calibration cal_7", "settings/level l_cl", "settings/calibration cal_1", "settings/flowcal fc_go", "settings/flowcal fc_0", "settings/flowcal fc_t+", "settings/filaments fl_a0", "settings/filaments fl_d0", "home/parts o_mesh", "home estop", "home j_parts", "home s_gauge", "control/speed sp_ludicrous"} {
+		"settings/print po_3", "settings/print po_a", "settings/camera pc_0", "settings/camera pc_1", "settings/camera pc_2", "settings/network w_pw", "settings/screen sc_t1", "settings/screen sc_b-", "settings/screen sc_m+", "settings/screen sc_r1", "settings/screen sc_pin", "settings/pin kb_new1", "settings/extras x_on", "settings/extras x_off+", "settings/extras x_f1", "settings/phone ph_on", "settings/unclog un_k1", "settings st_8", "settings st_9", "settings st_10", "settings st_11", "home/later l_add", "home/later l_go", "home/later l_d1", "home/queue q_x0", "home/file p_later", "filament/spool l_0", "filament a_ext", "filament/spool l_s0", "filament/slot s_left", "home/file p_c0", "home/file p_c1", "home/file p_c2", "home/file p_0", "settings/flowtest ft_go", "settings/layertest ft_go", "settings/ghosttest ft_go", "settings/calibration cal_7", "settings/level l_cl", "settings/calibration cal_1", "settings/flowcal fc_go", "settings/flowcal fc_0", "settings/flowcal fc_t+", "settings/filaments fl_a0", "settings/filaments fl_d0", "home/parts o_mesh", "home estop", "home j_parts", "home s_gauge", "control/speed sp_ludicrous"} {
 		if !seen[id] {
 			t.Errorf("button %q is gone", id)
 		}

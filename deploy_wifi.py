@@ -80,7 +80,7 @@ def make_ota_bundle(arm_bin: str, include_scripts: bool) -> tuple[bytes, str]:
     return bundle, sha
 
 
-def push_bundle(ip: str, port: int, bundle: bytes, bundle_sha: str, token: str):
+def push_bundle(ip: str, port: int, bundle: bytes, bundle_sha: str, token: str, key: str = ""):
     url = f"http://{ip}:{port}/opens1/ota/bundle"
     print(f"[3/4] Uploading OTA bundle over Wi-Fi to {url}...")
     headers = {
@@ -89,6 +89,8 @@ def push_bundle(ip: str, port: int, bundle: bytes, bundle_sha: str, token: str):
     }
     if token:
         headers["X-OpenS1-Token"] = token
+    if key:
+        headers["X-Api-Key"] = key
 
     req = urllib.request.Request(url, data=bundle, headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=60) as resp:
@@ -96,14 +98,15 @@ def push_bundle(ip: str, port: int, bundle: bytes, bundle_sha: str, token: str):
         print("      Printer response:", body)
 
 
-def verify_live(ip: str, port: int, expected_build_id: str, expected_bin_sha: str):
+def verify_live(ip: str, port: int, expected_build_id: str, expected_bin_sha: str, key: str = ""):
     url = f"http://{ip}:{port}/opens1/ota/status"
     print(f"[4/4] Waiting for Kobra S1 to restart opens1-daemon and verifying live status...")
     time.sleep(2.5)
+    headers = {"X-Api-Key": key} if key else {}
     deadline = time.time() + 30
     while time.time() < deadline:
         try:
-            with urllib.request.urlopen(url, timeout=4) as resp:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=4) as resp:
                 st = json.loads(resp.read().decode("utf-8"))
                 if st.get("build_id") == expected_build_id or st.get("binary_sha256") == expected_bin_sha:
                     print(f"[SUCCESS] Printer is LIVE on Wi-Fi update! build_id={st.get('build_id')} sha256={st.get('binary_sha256','')[:16]}...")
@@ -112,7 +115,7 @@ def verify_live(ip: str, port: int, expected_build_id: str, expected_bin_sha: st
                         treq = urllib.request.Request(
                             f"http://{ip}:{port}/opens1/time",
                             data=json.dumps({"unix": int(time.time())}).encode("utf-8"),
-                            headers={"Content-Type": "application/json"},
+                            headers={"Content-Type": "application/json", **headers},
                             method="POST",
                         )
                         urllib.request.urlopen(treq, timeout=4).read()
@@ -130,14 +133,15 @@ def main():
     ap.add_argument("--ip", required=True, help="Local IP address of your Kobra S1")
     ap.add_argument("--port", type=int, default=80, help="HTTP port (80 or 7125)")
     ap.add_argument("--token", default="", help="Optional X-OpenS1-Token if configured")
+    ap.add_argument("--key", default="", help="The key from System, Password for this page, when the web page has a password")
     ap.add_argument("--binary-only", action="store_true", help="Only update opens1-daemon (skip scripts)")
     args = ap.parse_args()
 
     build_id = datetime.now().strftime("wifi-%Y%m%d-%H%M%S")
     arm_bin, bin_sha = build_arm_binary(build_id)
     bundle, bundle_sha = make_ota_bundle(arm_bin, include_scripts=not args.binary_only)
-    push_bundle(args.ip, args.port, bundle, bundle_sha, args.token)
-    verify_live(args.ip, args.port, build_id, bin_sha)
+    push_bundle(args.ip, args.port, bundle, bundle_sha, args.token, args.key)
+    verify_live(args.ip, args.port, build_id, bin_sha, args.key)
 
 
 if __name__ == "__main__":

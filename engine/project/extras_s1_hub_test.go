@@ -3,9 +3,11 @@ package project
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -71,42 +73,188 @@ func TestHubTakeFramesInPieces(t *testing.T) {
 	}
 }
 
-func TestHubPickPort(t *testing.T) {
+func hub_paths(ports []hub_port) string {
+	names := []string{}
+	for _, port := range ports {
+		names = append(names, filepath.Base(port.path))
+	}
+	return strings.Join(names, " ")
+}
+
+func TestHubFindPorts(t *testing.T) {
 	dir := t.TempDir()
 	touch := func(name string) {
 		if err := os.WriteFile(filepath.Join(dir, name), nil, 0644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if port, other := hub_pick_port("", filepath.Join(dir, "missing"), "usb-ANYCUBIC_ACE"); port != "" || other != "" {
-		t.Fatalf("no folder: %q %q", port, other)
+	find := func() ([]hub_port, string) { return hub_find_ports(nil, dir, "", "usb-ANYCUBIC_ACE") }
+	if ports, other := hub_find_ports(nil, filepath.Join(dir, "missing"), "", "usb-ANYCUBIC_ACE"); len(ports) != 0 || other != "" {
+		t.Fatalf("no folder: %v %q", ports, other)
 	}
 	touch("usb-Klipper_stm32f103xe_12345-if00")
-	if port, other := hub_pick_port("", dir, "usb-ANYCUBIC_ACE"); port != "" || other != "" {
-		t.Fatalf("only a chip: %q %q", port, other)
+	if ports, other := find(); len(ports) != 0 || other != "" {
+		t.Fatalf("only a chip: %v %q", ports, other)
 	}
 	touch("usb-1a86_USB_Single_Serial_5A7C-if00")
-	port, other := hub_pick_port("", dir, "usb-ANYCUBIC_ACE")
-	if port != "" || other == "" {
-		t.Fatalf("second generation must not be opened: port %q other %q", port, other)
+	if ports, other := find(); len(ports) != 0 || other == "" {
+		t.Fatalf("second generation must not be opened: %v other %q", ports, other)
 	}
 	touch("usb-ANYCUBIC_ACE_1-if00")
-	port, other = hub_pick_port("", dir, "usb-ANYCUBIC_ACE")
-	if port != filepath.Join(dir, "usb-ANYCUBIC_ACE_1-if00") || other != "" {
-		t.Fatalf("first generation: port %q other %q", port, other)
+	if ports, other := find(); hub_paths(ports) != "usb-ANYCUBIC_ACE_1-if00" || other != "" {
+		t.Fatalf("first generation: %v other %q", ports, other)
 	}
-	if port, _ := hub_pick_port("/dev/ttyACM3", dir, "usb-ANYCUBIC_ACE"); port != "/dev/ttyACM3" {
-		t.Fatalf("fixed port: %q", port)
+	touch("usb-ANYCUBIC_ACE_2-if00")
+	if ports, _ := find(); hub_paths(ports) != "usb-ANYCUBIC_ACE_1-if00 usb-ANYCUBIC_ACE_2-if00" {
+		t.Fatalf("two: %v", ports)
+	}
+	if ports, _ := hub_find_ports([]string{"", "/dev/ttyACM3"}, dir, "", "usb-ANYCUBIC_ACE"); hub_paths(ports) != "ttyACM3" {
+		t.Fatalf("fixed port: %v", ports)
+	}
+}
+
+// Two ACEs with the same name: the folder of names has room for one of them.
+func TestHubFindPortsWithOneName(t *testing.T) {
+	root := t.TempDir()
+	names, sys, dev := filepath.Join(root, "by-id"), filepath.Join(root, "tty"), filepath.Join(root, "dev")
+	for _, dir := range []string{names, sys, dev} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plug := func(tty string, place string, name string) {
+		device := filepath.Join(root, "devices", place)
+		port := filepath.Join(device, filepath.Base(place)+":1.0")
+		if err := os.MkdirAll(port, 0755); err != nil {
+			t.Fatal(err)
+		}
+		for name, text := range map[string]string{"idVendor": "28e9\n", "idProduct": "018a\n", "manufacturer": "ANYCUBIC\n", "product": name + "\n"} {
+			if err := os.WriteFile(filepath.Join(device, name), []byte(text), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.MkdirAll(filepath.Join(sys, tty), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(port, filepath.Join(sys, tty, "device")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dev, tty), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plug("ttyACM0", "1-1/1-1.2/1-1.2.4", "ACE")      // behind the other one
+	plug("ttyACM1", "1-1/1-1.2/1-1.2.1", "Toolhead") // something else with the same USB chip
+	plug("ttyACM2", "1-1/1-1.3", "ACE")
+	if err := os.Symlink(filepath.Join(dev, "ttyACM0"), filepath.Join(names, "usb-ANYCUBIC_ACE_1-if00")); err != nil {
+		t.Fatal(err)
+	}
+	ports, _ := hub_find_ports(nil, names, sys, "usb-ANYCUBIC_ACE")
+	if len(ports) != 2 || ports[0].place != "1-1.3" || ports[0].path != "/dev/ttyACM2" || ports[1].place != "1-1.2.4" {
+		t.Fatalf("ports %v", ports)
+	}
+}
+
+func TestHubNumbersOfTheAces(t *testing.T) {
+	a, b, c := hub_port{"/a", "1-1.2"}, hub_port{"/b", "1-1.3"}, hub_port{"/c", "1-1.2.1"}
+	show := func(m map[int]hub_port) string {
+		out := ""
+		for n := 0; n < hub_boxes; n++ {
+			if p, ok := m[n]; ok {
+				out += fmt.Sprintf("%d%s ", n, p.path)
+			}
+		}
+		return strings.TrimSpace(out)
+	}
+	for _, x := range []struct {
+		what  string
+		ports []hub_port
+		known map[string]int
+		taken map[int]bool
+		want  string
+	}{
+		{"the first time", []hub_port{a, b}, nil, nil, "0/a 1/b"},
+		{"as they were", []hub_port{a, b}, map[string]int{"1-1.3": 0, "1-1.2": 1}, nil, "0/b 1/a"},
+		{"the second one alone", []hub_port{b}, map[string]int{"1-1.2": 0, "1-1.3": 1}, nil, "1/b"},
+		{"moved to another socket", []hub_port{c}, map[string]int{"1-1.2": 0}, nil, "0/c"},
+		{"one more", []hub_port{c}, map[string]int{"1-1.2": 0}, map[int]bool{0: true}, "1/c"},
+		{"a record that makes no sense", []hub_port{a, b}, map[string]int{"1-1.2": 9, "1-1.3": -1}, nil, "0/a 1/b"},
+		{"two on one number", []hub_port{a, b}, map[string]int{"1-1.2": 1, "1-1.3": 1}, nil, "0/b 1/a"},
+		{"no room", []hub_port{a}, nil, map[int]bool{0: true, 1: true, 2: true, 3: true}, ""},
+	} {
+		if got := show(hub_number_ports(x.ports, x.known, x.taken)); got != x.want {
+			t.Errorf("%s: %q, want %q", x.what, got, x.want)
+		}
+	}
+}
+
+func TestHubPlacesAreKept(t *testing.T) {
+	own := filepath.Join(t.TempDir(), "ams_config.cfg")
+	hub := &S1Hub{settings: map[string]interface{}{}, own_settings: own}
+	hub.note_place("1-1.2", 0)
+	hub.note_place("1-1.3", 1)
+	hub.note_place("1-1.4", 1) // the second one moved
+	again := &S1Hub{settings: hub_load_settings(own, "")}
+	if got := again.places(); len(got) != 2 || got["1-1.2"] != 0 || got["1-1.4"] != 1 {
+		t.Fatalf("places %v", got)
+	}
+}
+
+func TestHubSlotsOfTwoAces(t *testing.T) {
+	hub := &S1Hub{settings: map[string]interface{}{}, cur_slot: -1}
+	fill := func(n int, kinds ...string) {
+		all := []interface{}{}
+		for i, kind := range kinds {
+			status := "ready"
+			if kind == "" {
+				status = "empty"
+			}
+			all = append(all, map[string]interface{}{"index": float64(i), "status": status, "type": kind, "color": []interface{}{1., 2., 3.}})
+		}
+		hub.boxes[n] = &hub_box{hub: hub, number: n, status: map[string]interface{}{"slots": all}}
+	}
+	fill(0, "PLA", "", "ABS", "PETG")
+	fill(1, "TPU", "PLA", "", "ASA")
+	hub.settings["filaments"] = map[string]interface{}{"5": map[string]interface{}{"type": "PLA Silk"}}
+	if got := fmt.Sprint(hub.slots()); got != "[0 1 2 3 4 5 6 7]" {
+		t.Fatalf("slots %s", got)
+	}
+	for slot, want := range map[int]string{0: "PLA", 2: "ABS", 4: "TPU", 5: "PLA Silk", 7: "ASA", 8: "", -1: ""} {
+		if kind, _ := hub.slot_look(slot); kind != want {
+			t.Errorf("slot %d holds %q, want %q", slot, kind, want)
+		}
+	}
+	for slot, want := range map[int]string{0: "", 7: "", 8: hub_err_no_hub, 16: hub_err_hub_id, -1: hub_err_hub_id} {
+		if got := hub.check_slot(slot); got != want {
+			t.Errorf("slot %d: %q, want %q", slot, got, want)
+		}
+	}
+	if !hub.slot_empty(1) || !hub.slot_empty(6) || !hub.slot_empty(9) || hub.slot_empty(4) {
+		t.Error("empty slots")
+	}
+	if !hub.has_slots(5, map[int]int{0: 1}) || hub.has_slots(5, map[int]int{0: 8}) || hub.has_slots(12, nil) {
+		t.Error("which ACEs a print needs")
+	}
+	hub.filament_present, hub.settings["filament_index"] = 1, 5.
+	hub.recall_current(0)
+	if hub.cur_slot != -1 {
+		t.Error("the first ACE does not know about slot 6")
+	}
+	hub.recall_current(1)
+	if hub.cur_slot != 5 {
+		t.Errorf("slot %d is in the head", hub.cur_slot)
+	}
+	// The ACE whose filament is in the tube is gone: nothing may say that it was pulled back.
+	hub.boxes[1] = nil
+	if got := hub.unwind_to_safe(5); got != hub_err_disconnected {
+		t.Errorf("pulled back by an ACE that is gone: %q", got)
 	}
 }
 
 func TestHubSlotName(t *testing.T) {
-	for _, c := range []struct {
-		ace, index int
-		want       string
-	}{{0, 1, "0-1"}, {0, 0, "0-0"}, {2, 3, "2-3"}, {-1, -1, ""}, {0, -1, ""}, {-1, 2, ""}} {
-		if got := hub_slot_name(c.ace, c.index); got != c.want {
-			t.Errorf("hub_slot_name(%d, %d) = %q, want %q", c.ace, c.index, got, c.want)
+	for slot, want := range map[int]string{0: "0-0", 1: "0-1", 11: "2-3", 4: "1-0", -1: ""} {
+		if got := hub_slot_name(slot); got != want {
+			t.Errorf("hub_slot_name(%d) = %q, want %q", slot, got, want)
 		}
 	}
 }

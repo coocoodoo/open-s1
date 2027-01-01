@@ -213,6 +213,11 @@ func (a *TouchApp) padPage(f *touchFrame, p padTest) {
 		c.DrawTTF(pageX, 76+i*24, FontMD, l, th.Muted)
 	}
 	slots, ace := aceSlots(f.st)
+	if ace {
+		box, boxes := a.shownBox(f.st)
+		slots = slotsOfBox(slots, box.ID)
+		a.boxPicker(Rect{pageR - min(len(boxes)*110, 440), 12, min(len(boxes)*110, 440), 46}, "ft_b", f.st)
+	}
 	var labels []string
 	var pick []int
 	kinds := []string{"PLA", "PETG", "ABS", "ASA", "TPU"}
@@ -305,8 +310,16 @@ func filamentText(f FilamentCal) string {
 func (a *TouchApp) pageFlowCal(f *touchFrame) {
 	a.header("Flow calibration", a.toCalibration)
 	c, th := a.canvas, f.th
-	all, external := a.srv.flowChoices(f.st)
-	all = append(all[:minInt(len(all), 4)], external[a.flowKind])
+	every, external := a.srv.flowChoices(f.st)
+	box, boxes := a.shownBox(f.st)
+	var all []flowChoice
+	for _, ch := range every {
+		if ch.Slot/4 == box.ID {
+			all = append(all, ch)
+		}
+	}
+	all = append(all, external[a.flowKind])
+	a.boxPicker(Rect{pageR - min(len(boxes)*110, 440), 12, min(len(boxes)*110, 440), 46}, "fc_b", f.st)
 	if a.flowPick < 0 || a.flowPick >= len(all) || all[a.flowPick].Why != "" {
 		a.flowPick, a.flowTemp = firstFlowChoice(all), 0
 	}

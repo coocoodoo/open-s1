@@ -122,7 +122,26 @@ func (self *IdleTimeout) Check_idle_timeout(eventtime float64) float64 {
 	}
 
 	// Idle timeout has elapsed
+	if pr, _ := self.printer.Lookup_object("pause_resume", nil).(*PauseResume); pr != nil && pr.Is_paused {
+		// A paused print waits for somebody, maybe until the morning.  With
+		// the motors off its place would be lost, and with the bed cold the
+		// part.  Whoever parked the nozzle decides what may cool down.
+		self.pause_long()
+		return eventtime + self.idle_timeout
+	}
 	return self.transition_idle_state(eventtime)
+}
+
+func (self *IdleTimeout) pause_long() {
+	defer func() {
+		if err := recover(); err != nil {
+			if err == "exit" {
+				panic(err)
+			}
+			logger.Error("idle timeout in a pause", err)
+		}
+	}()
+	self.printer.Send_event("idle_timeout:pause_long", nil)
 }
 
 func (self *IdleTimeout) Timeout_handler(eventtime float64) float64 {

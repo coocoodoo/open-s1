@@ -416,6 +416,10 @@ func (s *OpenS1Server) registerObjectsAndMeshRoutes(mux *http.ServeMux) {
 			s.writeError(w, http.StatusBadRequest, "invalid JSON")
 			return
 		}
+		if fromOutside(r) { // who the printer talks to and what it installs is decided at home
+			delete(patch, "update_mode")
+			delete(patch, "failure_ai")
+		}
 		updated := s.settings.Update(func(cfg *OpenS1Settings) {
 			if v, ok := patch["adaptive_mesh_enabled"].(bool); ok {
 				cfg.AdaptiveMeshEnabled = v
@@ -427,6 +431,19 @@ func (s *OpenS1Server) registerObjectsAndMeshRoutes(mux *http.ServeMux) {
 			}
 			if v, ok := patch["idle_heat_minutes"].(float64); ok {
 				cfg.IdleHeatMinutes = int(clampF(v, 0, 240))
+			}
+			if v, ok := patch["light_on_print"].(bool); ok {
+				cfg.LightOnPrint = v
+			}
+			for key, dst := range map[string]*int{"light_off_minutes": &cfg.LightOffMinutes, "screen_minutes": &cfg.ScreenMinutes, "screen_bright": &cfg.ScreenBright} {
+				if v, ok := patch[key].(float64); ok {
+					*dst = int(clampF(v, 0, 240)) // each is put in its range when it is saved
+				}
+			}
+			for key, dst := range map[string]*string{"air_filter": &cfg.AirFilter, "screen_rest": &cfg.ScreenRest} {
+				if v, ok := patch[key].(string); ok {
+					*dst = v
+				}
 			}
 			if v, ok := patch["print_auto_level"].(bool); ok {
 				cfg.PrintAutoLevel = v
@@ -480,6 +497,14 @@ func (s *OpenS1Server) registerObjectsAndMeshRoutes(mux *http.ServeMux) {
 			}
 			if v, ok := patch["spaghetti_auto_pause"].(bool); ok {
 				cfg.SpaghettiAutoPause = v
+			}
+			if v, ok := patch["first_layer_check"].(bool); ok {
+				cfg.FirstLayerCheck = v
+			}
+			if v, ok := patch["failure_ai"].(string); ok {
+				if server, err := notifyServer(v); err == nil {
+					cfg.FailureAI = server
+				}
 			}
 		})
 		s.writeJSON(w, http.StatusOK, updated)

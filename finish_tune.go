@@ -242,6 +242,72 @@ type tuneWatch struct {
 	watched bool      // that print was seen from its start
 	since   time.Time //
 	playing bool
+	played  int // the print that has had its tune already, see tuneAtEnd and printRun
+	waited  int // looks at "standby", which the engine shows before it says how the print ended
+}
+
+// printRun counts the prints, from 1. The engine's state alone does not tell a new print from one that
+// heats once more.
+func (s *OpenS1Server) printRun() int {
+	s.clock.mu.Lock()
+	defer s.clock.mu.Unlock()
+	return s.clock.run + 1
+}
+
+// tuneIsDue says whether the print that ends now still has to get its tune.
+func (s *OpenS1Server) tuneIsDue() bool {
+	w, run := &s.tune, s.printRun()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return s.settings.Get().FinishTune && w.watched && w.top > 0 && w.played != run && !w.playing
+}
+
+func (s *OpenS1Server) tuneRuns() bool {
+	s.tune.mu.Lock()
+	defer s.tune.mu.Unlock()
+	return s.tune.playing
+}
+
+// tuneAtEnd plays the tune while the print waits at its very end, see endWaitGcode: the part is done,
+// and the engine still knows where the plate is. loaded says that there is filament in the nozzle.
+func (s *OpenS1Server) tuneAtEnd(loaded bool) {
+	if !s.tuneIsDue() {
+		return
+	}
+	w, run := &s.tune, s.printRun()
+	w.mu.Lock()
+	w.playing, w.played = true, run
+	top := w.top
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		w.playing = false
+		w.mu.Unlock()
+	}()
+	cfg := s.settings.Get()
+	t, ok := tuneByKey(cfg.FinishTuneName)
+	st := s.poll()
+	if state := s.activePrintState(); !ok || state == "" || strings.HasPrefix(state, "cancel") || strings.HasPrefix(state, "paus") {
+		return
+	}
+	script, err := tuneScript(t, st, tuneFullStep, top)
+	if err != nil {
+		log.Printf("[tune] not played: %v", err)
+		return
+	}
+	pull := func(mm, speed int) string { // nothing may drip on the part on the way
+		if !loaded {
+			return ""
+		}
+		return fmt.Sprintf("SAVE_GCODE_STATE NAME=opens1_tune_pull\nM83\nG1 E%d F%d\nRESTORE_GCODE_STATE NAME=opens1_tune_pull\n", mm, speed)
+	}
+	log.Printf("[tune] playing %q above a print of %.1f mm", t.Key, top)
+	if err := s.klipper.RunGcode(pull(-4, 1800) + script + "\n" + pull(4, 300)); err != nil {
+		log.Printf("[tune] cut short: %v", err)
+		if end := s.klipper.RunGcode(tuneCleanUp(script)); end != nil {
+			log.Printf("[tune] after a tune that was cut short: %v", end)
+		}
+	}
 }
 
 // playTune plays now. It refuses while the printer does anything else.
@@ -299,7 +365,7 @@ func tuneCleanUp(script string) string {
 }
 
 // tickTune plays the chosen tune once after a print that ended well, as soon
-// as the printer has nothing else to do (the filament is pulled back first).
+// as the printer has nothing else to do, if it was not played at the end of the print file already.
 // Never after a cancelled or failed print, and not after Open S1's own jobs.
 func (s *OpenS1Server) tickTune(now time.Time) {
 	cfg := s.settings.Get()
@@ -307,8 +373,14 @@ func (s *OpenS1Server) tickTune(now time.Time) {
 	ps, _ := st["print_stats"].(map[string]any)
 	th, _ := st["toolhead"].(map[string]any)
 	state, file := toString(ps["state"]), toString(ps["filename"])
-	w := &s.tune
+	w, run := &s.tune, s.printRun()
 	w.mu.Lock()
+	if state == "standby" && (w.last == "printing" || w.last == "paused") && w.waited < endingTicks {
+		w.waited++
+		w.mu.Unlock()
+		return
+	}
+	w.waited = 0
 	if state != w.last {
 		was := w.last
 		w.last = state
@@ -317,6 +389,9 @@ func (s *OpenS1Server) tickTune(now time.Time) {
 			// Seen from its start only if Open S1 looked at the printer before it began.
 			w.top, w.watched, w.pending = 0, was != "", false
 		case state == "complete" && (was == "printing" || was == "paused") && cfg.FinishTune && file != "" && !ownJob(file):
+			if w.played == run {
+				break
+			}
 			if w.watched && w.top > 0 {
 				w.pending, w.since = true, now
 			} else {

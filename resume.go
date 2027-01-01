@@ -3,8 +3,11 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
+	"math"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -17,6 +20,10 @@ import (
 //
 //	print/query_resume_print            the saved record, or an error when there is none
 //	SDCARD_RESUME_PRINT enable=1 / 0    continue, or throw the record away
+//
+// The open engine does the same and keeps its record in files of its own. After a power cut it is
+// always Anycubic's engine that runs, which knows nothing of them. So Open S1 looks for them itself,
+// and changes to the open engine before the print goes on.
 
 type ResumeInfo struct {
 	File     string  `json:"file"`
@@ -24,7 +31,8 @@ type ResumeInfo struct {
 	Progress float64 `json:"progress"` // 0..1
 	Layer    int     `json:"layer"`
 	Layers   int     `json:"layers"`
-	Elapsed  int     `json:"elapsed"` // seconds
+	Elapsed  int     `json:"elapsed"`          // seconds
+	Engine   string  `json:"engine,omitempty"` // "open" when the open engine has to continue it
 }
 
 type resumeOffer struct {
@@ -32,7 +40,77 @@ type resumeOffer struct {
 	asked   time.Time
 	settled bool // answered, or a print has run since the start: whatever is saved is not a power cut
 	running bool // the engine is working through the resume
+	passing bool // the change to the open engine that belongs to it is under way
 	info    *ResumeInfo
+}
+
+// openRecordPath is where the open engine writes its place down while it prints.
+var openRecordPath = "/useremain/cache/open_s1_resume.json"
+
+func openRecordJob() string { return strings.TrimSuffix(openRecordPath, ".json") + "_job.json" }
+
+// openRecord reads the record of the open engine; nil when there is none.
+func (s *OpenS1Server) openRecord() *ResumeInfo {
+	var job struct {
+		Version int    `json:"version"`
+		ID      int64  `json:"id"`
+		Path    string `json:"path"`
+		Size    int64  `json:"size"`
+	}
+	var place struct {
+		ID       int64   `json:"id"`
+		Position int64   `json:"position"`
+		Total    float64 `json:"total"`
+		Paused   float64 `json:"paused"`
+		Init     float64 `json:"init"`
+		Layers   int     `json:"layers"`
+		Layer    int     `json:"layer"`
+	}
+	for path, into := range map[string]any{openRecordJob(): &job, openRecordPath: &place} {
+		raw, err := os.ReadFile(path)
+		if err != nil || json.Unmarshal(raw, into) != nil {
+			return nil
+		}
+	}
+	if job.Version != 1 || job.ID != place.ID || place.Position <= 0 || job.Size <= 0 {
+		return nil
+	}
+	if ownJob(filepath.ToSlash(job.Path)) {
+		dropOpenRecord()
+		return nil
+	}
+	clean := s.recordedFile(job.Path)
+	if clean == "" {
+		return nil
+	}
+	if full, _, err := s.safeGcodePath(clean); err != nil || fileSize(full) != job.Size {
+		return nil // another file by the same name
+	}
+	return &ResumeInfo{File: clean, Progress: clampF(float64(place.Position)/float64(job.Size), 0, 1), Layer: place.Layer,
+		Layers: place.Layers, Elapsed: int(math.Max(0, place.Total-place.Paused-place.Init)), Engine: "open"}
+}
+
+func fileSize(path string) int64 {
+	if st, err := os.Stat(path); err == nil {
+		return st.Size()
+	}
+	return -1
+}
+
+func dropOpenRecord() {
+	_ = os.Remove(openRecordPath)
+	_ = os.Remove(openRecordJob())
+}
+
+// recordedFile finds the file a record names; "" when it is gone.
+func (s *OpenS1Server) recordedFile(path string) string {
+	path = filepath.ToSlash(path)
+	for _, rel := range []string{strings.TrimPrefix(path, strings.TrimSuffix(filepath.ToSlash(s.gcodeDir), "/")+"/"), filepath.Base(path)} {
+		if full, c, err := s.safeGcodePath(rel); err == nil && fileExists(full) {
+			return c
+		}
+	}
+	return ""
 }
 
 // tickResume runs once a second. The daemon always restarts together with the printer, so the
@@ -49,6 +127,7 @@ func (s *OpenS1Server) tickResume() {
 	active := s.activePrintState() != "" && !ownJob(toString(ps["filename"])) || prep["active"] == true && prep["task"] != true
 	r := &s.resume
 	r.mu.Lock()
+	first := active && !r.settled
 	if active {
 		r.settled, r.info = true, nil
 	}
@@ -57,11 +136,27 @@ func (s *OpenS1Server) tickResume() {
 		r.asked = time.Now()
 	}
 	r.mu.Unlock()
+	if first {
+		inBackground(func() {
+			// Another print has begun, so the bed no longer stands where the record says. The open
+			// engine sees to its own record.
+			if s.whichEngine() == "stock" {
+				dropOpenRecord()
+			}
+		})
+	}
 	if !due {
 		return
 	}
 	inBackground(func() { // not in the loop that runs once a second, see tickZTrim
 		info, err := s.queryResume()
+		if err == nil && info == nil && s.whichEngine() != "open" {
+			if info = s.openRecord(); info != nil {
+				if key := s.preview.KeyFor(info.File); s.preview.Ready(key) {
+					info.Preview = key
+				}
+			}
+		}
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		if !r.settled && err == nil {
@@ -97,13 +192,7 @@ func (s *OpenS1Server) queryResume() (*ResumeInfo, error) {
 	if ownJob(path) { // a calibration is simply started again
 		return nil, s.klipper.RunGcode("SDCARD_RESUME_PRINT enable=0")
 	}
-	clean := ""
-	for _, rel := range []string{strings.TrimPrefix(path, strings.TrimSuffix(filepath.ToSlash(s.gcodeDir), "/")+"/"), filepath.Base(path)} {
-		if full, c, err := s.safeGcodePath(rel); err == nil && fileExists(full) {
-			clean = c
-			break
-		}
-	}
+	clean := s.recordedFile(path)
 	if clean == "" {
 		return nil, nil // the file is gone, so there is nothing to continue
 	}
@@ -130,9 +219,11 @@ func (s *OpenS1Server) resumeInfo() *ResumeInfo {
 
 // answerResume continues the interrupted print or forgets it.
 func (s *OpenS1Server) answerResume(goOn bool) error {
-	if s.resumeInfo() == nil {
+	offer := s.resumeInfo()
+	if offer == nil {
 		return errors.New("there is no interrupted print")
 	}
+	other := offer.Engine == "open" && s.whichEngine() != "open"
 	if why := s.busyReason(); why != "" {
 		return errors.New(why)
 	}
@@ -142,7 +233,13 @@ func (s *OpenS1Server) answerResume(goOn bool) error {
 		r.mu.Unlock()
 		return errors.New("the print is already being continued")
 	}
-	r.running = true
+	if other && !goOn {
+		r.settled, r.info = true, nil
+		r.mu.Unlock()
+		dropOpenRecord()
+		return nil
+	}
+	r.running, r.passing = true, other
 	r.mu.Unlock()
 
 	cmd := "SDCARD_RESUME_PRINT enable=0"
@@ -154,9 +251,23 @@ func (s *OpenS1Server) answerResume(goOn bool) error {
 	var told sync.Mutex // guards late, and the handing over of the result
 	late := false       // the user was told "it goes on" already
 	go func() {
-		err := s.klipper.RunGcode(cmd) // heating is part of it, so this can take minutes
+		var err error
+		if other {
+			log.Printf("[resume] the print was running on the open engine")
+			if code, why := s.claimSwitch("open"); code != http.StatusAccepted {
+				err = errors.New(why)
+			} else if err = s.doSwitch("open"); err != nil {
+				err = fmt.Errorf("the open engine is needed for it. %s", sentence(err.Error()))
+			}
+			r.mu.Lock()
+			r.passing = false
+			r.mu.Unlock()
+		}
+		if err == nil {
+			err = s.klipper.RunGcode(cmd) // heating is part of it, so this can take minutes
+		}
 		r.mu.Lock()
-		r.running = false
+		r.running, r.passing = false, false
 		if err == nil {
 			r.settled, r.info = true, nil
 		}
@@ -197,6 +308,14 @@ func (s *OpenS1Server) answerResume(goOn bool) error {
 }
 
 var resumeAnswerWait = 5 * time.Second // shortened by tests
+
+// resumeBlocks says whether nothing else may begin because of it. The change of the engine that
+// belongs to it may.
+func (s *OpenS1Server) resumeBlocks() bool {
+	s.resume.mu.Lock()
+	defer s.resume.mu.Unlock()
+	return s.resume.running && !s.resume.passing
+}
 
 func (s *OpenS1Server) resuming() bool {
 	s.resume.mu.Lock()

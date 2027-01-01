@@ -1,6 +1,9 @@
 package main
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+)
 
 // "What is in this slot": the material and colour of a spool that the ACE cannot read by itself.
 
@@ -25,9 +28,10 @@ func (a *TouchApp) editSlot(sl AceSlot) {
 func (a *TouchApp) pageSlot(f *touchFrame) {
 	e := a.edit
 	if e == nil {
-		a.edit = &slotEdit{slot: a.slot}
+		at := a.box*4 + a.slot
+		a.edit = &slotEdit{slot: at}
 		e = a.edit
-		if sl, ok := findSlot(f.st, a.slot); ok {
+		if sl, ok := findSlot(f.st, at); ok {
 			_, g := kindOf(sl.Type)
 			e.slot, e.kind, e.group, e.color = sl.Index, sl.Type, max(g, 0), sl.Color
 		}
@@ -57,8 +61,13 @@ func (a *TouchApp) pageSlot(f *touchFrame) {
 			line(316+i*20, FontSM, l, th.Text)
 		}
 	}
+	amount := "How much is left"
+	if g, known := a.srv.spools.left(fmt.Sprint(slot)); known {
+		amount = fmt.Sprintf("%.0f g left", g)
+	}
+	a.btn(Rect{pageX, 362, left, 44}, "s_left", "", amount, btnPlain, func() { a.extSpool = false; a.open("filament", "spool") })
 	if sl, ok := findSlot(f.st, e.slot); ok && sl.Tagged {
-		a.btn(Rect{pageX, 404, left, 52}, "s_tag", "", "Read the tag", btnPlain, func() {
+		a.btn(Rect{pageX, 414, left, 44}, "s_tag", "", "Read the tag", btnPlain, func() {
 			a.toFilament()
 			a.run(fmt.Sprintf("Slot %d is what the tag of the spool says", slot+1), func() error { return a.srv.useSpoolTag(slot) })
 		})
@@ -103,4 +112,50 @@ func (a *TouchApp) pageSlot(f *touchFrame) {
 	half := (w - gap) / 2
 	a.btn(Rect{x0, 408, half, 48}, "s_dark", "minus", "Darker", btnPlain, func() { e.color = tint(e.color, false) })
 	a.btn(Rect{x0 + half + gap, 408, half, 48}, "s_light", "plus", "Lighter", btnPlain, func() { e.color = tint(e.color, true) })
+}
+
+// pageSpool is where the user says how much is on the spool. What is printed is taken off by itself.
+func (a *TouchApp) pageSpool(f *touchFrame) {
+	c, th := a.canvas, f.th
+	slot := a.slot
+	if a.edit != nil {
+		slot = a.edit.slot
+	}
+	key, title, back := fmt.Sprint(slot), fmt.Sprintf("Left on the spool in slot %d", slot+1), func() { a.open("filament", "slot") }
+	if a.extSpool {
+		key, title, back = holderSpool, "Left on the spool on the holder", a.toFilament
+	}
+	left, known := a.srv.spools.left(key)
+	a.header(title, back)
+	big, note := "Not known", "Weigh the spool or guess once. Every print is taken off by itself."
+	if known {
+		big = fmt.Sprintf("%.0f g", left)
+		if sl, ok := findSlot(f.st, slot); ok && sl.Type != "" && !a.extSpool {
+			note = fmt.Sprintf("About %.0f m of %s. Every print is taken off by itself.", left/gramsOf(1000, sl.Type), sl.Type)
+		}
+	}
+	c.DrawTTFCentered(Rect{pageX, 96, pageW, 60}, FontHuge, big, th.Text)
+	c.DrawTTFCentered(Rect{pageX, 162, pageW, 24}, FontMD, note, th.Muted)
+	set := func(g float64) func() {
+		return func() {
+			if g >= 0 {
+				g = math.Min(g, mostOnSpool)
+			}
+			if err := a.srv.spools.set(key, g); err != nil {
+				a.toast(sentence(err.Error()))
+			}
+		}
+	}
+	const gap = 12
+	w := (pageW - 3*gap) / 4
+	for i, d := range []float64{-100, -10, 10, 100} {
+		a.btn(Rect{pageX + i*(w+gap), 216, w, 72}, fmt.Sprintf("l_%d", i), "", fmt.Sprintf("%+.0f g", d), btnPlain, set(math.Max(0, math.Round(left)+d)))
+	}
+	for i, o := range []struct {
+		text string
+		g    float64
+	}{{"Full, 1 kg", fullSpool}, {"Half", fullSpool / 2}, {"A quarter", fullSpool / 4}, {"Not known", -1}} {
+		a.btn(Rect{pageX + i*(w+gap), 304, w, 72}, fmt.Sprintf("l_s%d", i), "", o.text, btnPlain, set(o.g))
+	}
+	c.DrawTTFCentered(Rect{pageX, 404, pageW, 24}, FontMD, "Before a print that needs more than there is, the printer says so.", th.Muted)
 }

@@ -155,6 +155,7 @@ func StartBootSplash(ctx context.Context) *BootSplash {
 	if screen = openScreen(); screen == nil {
 		return nil
 	}
+	setBacklight(100) // it may have ended while the screen was resting
 	readDisplay = screen.Shown
 	return startSplash(ctx, screen.w, screen.h, screen)
 }

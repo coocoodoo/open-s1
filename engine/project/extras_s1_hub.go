@@ -22,11 +22,15 @@ package project
 //	               SET_CURRENT_FILAMENT, ACE_STATUS, ACE_INFO,
 //	               TEST_HUB ACTION=14|15, T0..T15
 //
-// It talks to the ACE over the wire format of extras_ace_commun.go.
+// It talks to the ACE over the wire format of extras_ace_commun.go; the
+// links, and how several ACEs are told apart: extras_s1_box.go.
+//
+// What happens when the filament runs out or does not follow, and in a pause:
+// extras_s1_watch.go.
 //
 // Not in this version; each of these refuses or is skipped with one line,
-// never done half-way: runout and automatic refill, slot recalibration, the
-// stuck and tangle checks, switching RFID, flow calibration inside a change,
+// never done half-way: slot recalibration, switching RFID, flow calibration
+// inside a change,
 // the slicer's flush table, a second-generation ACE, TEST_HUB actions other
 // than 14 and 15, filament_hub/popup and filament_hub/set_feed_check.
 //
@@ -41,12 +45,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 
-	"k3c/common/constants"
 	"k3c/common/logger"
 	"k3c/common/utils/object"
 )
@@ -158,42 +159,13 @@ func hub_take_frames(buf []byte) (payloads [][]byte, rest []byte) {
 	}
 }
 
-// hub_pick_port names the port of a first-generation ACE: the fixed one, or
-// the first entry of dir that starts with prefix.  "other" is an entry that
-// looks like a second-generation ACE, which this program cannot talk to.
-func hub_pick_port(fixed string, dir string, prefix string) (port string, other string) {
-	if fixed != "" {
-		return fixed, ""
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return "", ""
-	}
-	names := []string{}
-	for _, entry := range entries {
-		names = append(names, entry.Name())
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		if strings.HasPrefix(name, prefix) || strings.HasPrefix(name, "usb-ANYCUBIC_AMS") {
-			return filepath.Join(dir, name), ""
-		}
-	}
-	for _, name := range names {
-		if strings.Contains(name, "usb-1a86_USB_Single_Serial") || strings.Contains(name, "usb-wch.cn_") {
-			other = filepath.Join(dir, name)
-		}
-	}
-	return "", other
-}
-
 // hub_slot_name is how the status names a loaded slot: "<ace>-<index>", or
 // "" when nothing is known to be loaded.
-func hub_slot_name(ace int, index int) string {
-	if ace < 0 || index < 0 {
+func hub_slot_name(slot int) string {
+	if slot < 0 {
 		return ""
 	}
-	return fmt.Sprintf("%d-%d", ace, index)
+	return fmt.Sprintf("%d-%d", slot/hub_box_slots, slot%hub_box_slots)
 }
 
 // hub_purge_length says how much filament to push out after a load.
@@ -413,10 +385,11 @@ type S1Hub struct {
 	reactor IReactor
 
 	// where the ACE is
-	fixed_port string
-	prefix     string
-	scan_dir   string
-	baud       int
+	fixed_ports []string
+	prefix      string
+	scan_dir    string
+	sys_dir     string
+	baud        int
 
 	// saved settings
 	stock_settings string
@@ -456,20 +429,11 @@ type S1Hub struct {
 	y_min           float64
 	z_max           float64
 
-	// the link
-	com         *AceCommun
-	fdh         *ReactorFileHandler
-	rx          []byte
-	next_id     int
-	replies     map[int]map[string]interface{}
-	poll_id     int
-	info_id     int
-	poll_misses int
-	empty_reads int
-	timer       *ReactorTimer
-	ace_status  map[string]interface{}
-	ace_info    map[string]interface{}
-	said        map[string]bool
+	// the links to the ACEs (extras_s1_box.go)
+	boxes   [hub_boxes]*hub_box // by number; nil: not there
+	scan_at float64
+	timer   *ReactorTimer
+	said    map[string]bool
 
 	// inputs
 	filament_present int
@@ -478,8 +442,7 @@ type S1Hub struct {
 	tracker          *FilamentTracker
 
 	// what is loaded, and the job
-	cur_ace        int
-	cur_index      int
+	cur_slot       int
 	feed_assist    bool
 	print_with_ace bool
 	stop_print     bool
@@ -488,6 +451,11 @@ type S1Hub struct {
 	mapping        map[int]int
 	pending_slot   int
 	last_error     string
+
+	has_switch   bool // the head has a filament switch
+	stuck_length float64
+	stuck_count  int
+	watch        hub_watch
 }
 
 func NewS1Hub(config *ConfigWrapper) *S1Hub {
@@ -503,14 +471,14 @@ func NewS1Hub(config *ConfigWrapper) *S1Hub {
 		return strings.TrimSpace(v)
 	}
 
-	self.fixed_port = s("serial")
+	self.fixed_ports = []string{s("serial"), s("serial1")}
 	self.prefix = s("serial_prefix")
 	if self.prefix == "" {
 		self.prefix = "usb-ANYCUBIC_ACE"
 	}
 	self.scan_dir = os.Getenv("S1_ACE_SCAN_DIR")
 	if self.scan_dir == "" {
-		self.scan_dir = "/dev/serial/by-id"
+		self.scan_dir, self.sys_dir = "/dev/serial/by-id", "/sys/class/tty"
 	}
 	self.baud = int(f("v1_baud", 115200))
 
@@ -554,6 +522,8 @@ func NewS1Hub(config *ConfigWrapper) *S1Hub {
 	self.flush_max = f("flush_volume_max", 800.)
 	self.flush_mult = f("flush_multiplier", 1.)
 	self.tracker_enable = config.Getboolean("filament_tracker_enable", false, true)
+	self.stuck_length = f("stuck_detection_length", 40.)
+	self.stuck_count = int(math.Max(1, f("stuck_detection_count", 2)))
 
 	self.diameter = 1.75
 	if config.Has_section("extruder") {
@@ -567,16 +537,15 @@ func NewS1Hub(config *ConfigWrapper) *S1Hub {
 		self.z_max = config.Getsection("stepper_z").Getfloat("position_max", 250., 0, 0, 0, 0, false)
 	}
 
-	self.replies = map[int]map[string]interface{}{}
 	self.said = map[string]bool{}
-	self.poll_id, self.info_id = -1, -1
-	self.cur_ace, self.cur_index = -1, -1
+	self.cur_slot = -1
 	self.t_index, self.pending_slot = -1, -1
 
 	// The two switches of the head are plain buttons.  The cutter's switch
 	// only counts its changes: nothing ever stops a move on it.
 	buttons := self.printer.Load_object(config, "buttons", object.Sentinel{}).(*PrinterButtons)
 	if pin := s("switch_pin"); pin != "" {
+		self.has_switch = true
 		buttons.Register_buttons([]string{pin}, self.note_filament_present)
 	}
 	if pin := s("cutter_pin"); pin != "" {
@@ -594,9 +563,9 @@ func NewS1Hub(config *ConfigWrapper) *S1Hub {
 	g.Register_command("ACE_STATUS", self.Cmd_ACE_STATUS, true, "Show the hub's status")
 	g.Register_command("ACE_INFO", self.Cmd_ACE_INFO, true, "Show what the ACE says about itself")
 	g.Register_command("TEST_HUB", self.Cmd_TEST_HUB, false, "ACTION=14: the ACE feeds, ACTION=15: the ACE pulls back")
-	for _, name := range []string{"REFILL_FILAMENT", "RUNOUT_PAUSE", "SWITCH_FILAMENT"} {
-		g.Register_command(name, self.Cmd_not_yet, false, "Not part of this program yet")
-	}
+	g.Register_command("RUNOUT_PAUSE", self.Cmd_RUNOUT_PAUSE, false, "Pause the print as if the spool had run out")
+	g.Register_command("REFILL_FILAMENT", self.Cmd_REFILL_FILAMENT, false, "Go on with another slot of the same material and colour")
+	g.Register_command("SWITCH_FILAMENT", self.Cmd_not_yet, false, "Not part of this program yet")
 	for n := 0; n < hub_tools; n++ {
 		tool := n
 		g.Register_command(fmt.Sprintf("T%d", n), func(argv interface{}) error { return self.Cmd_T(tool) }, false,
@@ -649,202 +618,11 @@ func (self *S1Hub) say(format string, args ...interface{}) {
 	self.gcode.Respond_info("ACE: "+text, false)
 }
 
-func (self *S1Hub) connected() bool {
-	return self.com != nil
-}
-
-func (self *S1Hub) handle_ready([]interface{}) error {
-	if self.printer.Get_start_args()["debugoutput"] != nil {
-		return nil
-	}
-	if obj, ok := self.printer.Lookup_object("filament_tracker", nil).(*FilamentTracker); ok {
-		self.tracker = obj
-	}
-	self.timer = self.reactor.Register_timer(self.tick, constants.NOW)
-	return nil
-}
-
-func (self *S1Hub) handle_disconnect([]interface{}) error {
-	self.drop_link("")
-	return nil
-}
-
-// tick looks for the ACE while there is none and asks for its status while
-// there is one.  It never waits: answers come in through on_readable.
-func (self *S1Hub) tick(eventtime float64) (next float64) {
-	defer func() {
-		if err := recover(); err != nil {
-			logger.Errorf("filament hub: %v", err)
-			self.drop_link("")
-			next = eventtime + hub_rescan_time
-		}
-	}()
-	if !self.connected() {
-		port, other := hub_pick_port(self.fixed_port, self.scan_dir, self.prefix)
-		if port == "" {
-			if other != "" {
-				self.once("gen2 "+other, "%s looks like a second-generation ACE, which this program cannot talk to yet", other)
-			}
-			return eventtime + hub_rescan_time
-		}
-		com := NewAceCommunication(port, self.baud)
-		if err := com.Connect(); err != nil {
-			self.once("open "+port, "cannot open %s: %v", port, err)
-			return eventtime + hub_rescan_time
-		}
-		self.com, self.rx, self.poll_id, self.poll_misses, self.empty_reads = com, nil, -1, 0, 0
-		self.fdh = self.reactor.Register_fd(com.Fd(), self.on_readable, func(float64) interface{} { return nil })
-		self.info_id = self.send("get_info", nil)
-		logger.Infof("filament hub: ACE at %s", port)
-		delete(self.said, "open "+port)
-		return eventtime + 0.2
-	}
-	if self.poll_id >= 0 {
-		self.poll_misses++
-		if self.poll_misses >= hub_request_sends {
-			self.drop_link("the ACE stopped answering")
-			return eventtime + hub_rescan_time
-		}
-	}
-	self.poll_id = self.send("get_status", nil)
-	return eventtime + hub_poll_time
-}
-
-func (self *S1Hub) drop_link(why string) {
-	if self.com == nil {
-		return
-	}
-	if why != "" {
-		logger.Errorf("filament hub: %s, link closed", why)
-	}
-	if self.fdh != nil {
-		self.reactor.Unregister_fd(self.fdh)
-		self.fdh = nil
-	}
-	func() {
-		defer func() { recover() }()
-		self.com.Disconnect()
-	}()
-	self.com = nil
-	self.ace_status, self.ace_info = nil, nil
-	self.feed_assist = false
-	self.poll_id, self.info_id = -1, -1
-}
-
-func (self *S1Hub) send(method string, params map[string]interface{}) int {
-	if self.com == nil {
-		return -1
-	}
-	self.next_id++
-	id := self.next_id
-	req := map[string]interface{}{"id": id, "method": method}
-	if len(params) > 0 {
-		req["params"] = params
-	}
-	raw, _ := json.Marshal(req)
-	if _, err := syscall.Write(self.com.Fd(), hub_frame(raw)); err != nil {
-		self.drop_link("write: " + err.Error())
-		return -1
-	}
-	return id
-}
-
-func (self *S1Hub) on_readable(eventtime float64) interface{} {
-	if self.com == nil {
-		return nil
-	}
-	buf := make([]byte, 4096)
-	n, err := syscall.Read(self.com.Fd(), buf)
-	if err != nil {
-		if err != syscall.EAGAIN && err != syscall.EINTR {
-			self.drop_link("read: " + err.Error())
-		}
-		return nil
-	}
-	if n <= 0 {
-		// readable with nothing to read: the other end is gone
-		self.empty_reads++
-		if self.empty_reads > 20 {
-			self.drop_link("the port closed")
-		}
-		return nil
-	}
-	self.empty_reads = 0
-	var payloads [][]byte
-	payloads, self.rx = hub_take_frames(append(self.rx, buf[:n]...))
-	for _, payload := range payloads {
-		msg := map[string]interface{}{}
-		if json.Unmarshal(payload, &msg) != nil {
-			continue
-		}
-		id := int(hub_num(msg["id"]))
-		result, _ := msg["result"].(map[string]interface{})
-		switch id {
-		case self.poll_id:
-			self.poll_id, self.poll_misses = -1, 0
-			if result != nil {
-				first := self.ace_status == nil
-				self.ace_status = result
-				if first {
-					self.recall_current()
-				}
-			}
-		case self.info_id:
-			self.info_id = -1
-			if result != nil {
-				self.ace_info = result
-			}
-		default:
-			if len(self.replies) > 64 {
-				self.replies = map[int]map[string]interface{}{}
-			}
-			self.replies[id] = msg
-		}
-	}
-	return nil
-}
-
-// ace sends a request and waits for its answer, as the stock program does:
-// one second per try, three tries.  The text is empty when it worked.
-func (self *S1Hub) ace(method string, params map[string]interface{}) (map[string]interface{}, string) {
-	for try := 0; try < hub_request_sends; try++ {
-		if !self.connected() {
-			return nil, hub_err_disconnected
-		}
-		if try > 0 {
-			logger.Infof("filament hub: no answer to %s, sending it again (%d of %d)", method, try+1, hub_request_sends)
-		}
-		id := self.send(method, params)
-		if id < 0 {
-			return nil, hub_err_disconnected
-		}
-		end := self.reactor.Monotonic() + hub_request_timeout
-		for self.reactor.Monotonic() < end && self.connected() {
-			if msg, ok := self.replies[id]; ok {
-				delete(self.replies, id)
-				text, _ := msg["msg"].(string)
-				if hub_num(msg["code"]) != 0 || text == "FORBIDDEN" {
-					return nil, fmt.Sprintf("the ACE refused %s: %s", method, text)
-				}
-				result, _ := msg["result"].(map[string]interface{})
-				if result == nil {
-					result = map[string]interface{}{}
-				}
-				if method == "get_status" {
-					self.ace_status = result
-				}
-				return result, ""
-			}
-			self.reactor.Pause(self.reactor.Monotonic() + 0.01)
-		}
-	}
-	return nil, hub_err_response
-}
-
 // recall_current takes up again, after a start of this program, which slot
-// is in the head: the one on record, as long as the head has filament.
-func (self *S1Hub) recall_current() {
-	if self.cur_index >= 0 || self.filament_present != 1 {
+// is in the head: the one on record, as long as the head has filament.  It
+// is asked when an ACE has said for the first time what is in it.
+func (self *S1Hub) recall_current(number int) {
+	if self.cur_slot >= 0 || self.filament_present != 1 {
 		return
 	}
 	v, ok := self.settings["filament_index"]
@@ -852,9 +630,9 @@ func (self *S1Hub) recall_current() {
 		return
 	}
 	slot := int(hub_num(v))
-	if slot >= 0 && slot/4 == 0 && slot%4 < self.slot_count() && !self.slot_empty(slot%4) {
-		self.cur_ace, self.cur_index = slot/4, slot%4
-		logger.Infof("filament hub: slot %d is in the head, as on record", slot%4+1)
+	if slot >= 0 && slot/hub_box_slots == number && !self.slot_empty(slot) {
+		self.cur_slot = slot
+		logger.Infof("filament hub: slot %d is in the head, as on record", slot+1)
 	}
 }
 
@@ -869,77 +647,8 @@ func (self *S1Hub) pause(seconds float64) {
 	}
 }
 
-// wait_ready waits until the ACE says it has nothing to do.
-func (self *S1Hub) wait_ready(timeout float64) string {
-	if timeout <= 0 {
-		timeout = self.action_timeout
-	}
-	end := self.reactor.Monotonic() + timeout
-	for {
-		st, text := self.ace("get_status", nil)
-		if text == hub_err_disconnected {
-			return text
-		}
-		if text == "" && st["status"] == "ready" {
-			return ""
-		}
-		if self.reactor.Monotonic() >= end {
-			return hub_err_ready
-		}
-		if self.stopped() {
-			return hub_err_stopped
-		}
-		self.reactor.Pause(self.reactor.Monotonic() + 0.5)
-	}
-}
-
-// wait_action waits until the ACE has taken up an action, or is already
-// done with it.
-func (self *S1Hub) wait_action(action string) string {
-	end := self.reactor.Monotonic() + self.action_timeout
-	for {
-		st, text := self.ace("get_status", nil)
-		if text == hub_err_disconnected {
-			return text
-		}
-		if text == "" && (st["status"] == "ready" || (st["status"] == "busy" && st["action"] == action)) {
-			return ""
-		}
-		if self.reactor.Monotonic() >= end {
-			return hub_err_action
-		}
-		if self.stopped() {
-			return hub_err_stopped
-		}
-		self.reactor.Pause(self.reactor.Monotonic() + 0.5)
-	}
-}
-
-func (self *S1Hub) slot(index int) map[string]interface{} {
-	slots, _ := self.ace_status["slots"].([]interface{})
-	for i, raw := range slots {
-		m, _ := raw.(map[string]interface{})
-		if m == nil {
-			continue
-		}
-		at := i
-		if v, ok := m["index"]; ok {
-			at = int(hub_num(v))
-		}
-		if at == index {
-			return m
-		}
-	}
-	return nil
-}
-
-func (self *S1Hub) slot_count() int {
-	slots, _ := self.ace_status["slots"].([]interface{})
-	return len(slots)
-}
-
-func (self *S1Hub) slot_empty(index int) bool {
-	m := self.slot(index)
+func (self *S1Hub) slot_empty(slot int) bool {
+	m := self.slot(slot)
 	if m == nil {
 		return true
 	}
@@ -949,13 +658,13 @@ func (self *S1Hub) slot_empty(index int) bool {
 
 // slot_look gives the type and colour of a slot: what the user set for it,
 // else what the ACE read from the spool.
-func (self *S1Hub) slot_look(index int) (kind string, colour []int) {
-	if m := self.slot(index); m != nil {
+func (self *S1Hub) slot_look(slot int) (kind string, colour []int) {
+	if m := self.slot(slot); m != nil {
 		kind, _ = m["type"].(string)
 		colour = hub_colour(m["color"])
 	}
 	filaments, _ := self.settings["filaments"].(map[string]interface{})
-	if edit, ok := filaments[strconv.Itoa(index)].(map[string]interface{}); ok {
+	if edit, ok := filaments[strconv.Itoa(slot)].(map[string]interface{}); ok {
 		if t, _ := edit["type"].(string); t != "" {
 			kind = t
 		}
@@ -1012,9 +721,13 @@ func (self *S1Hub) tracker_pulses() int {
 func (self *S1Hub) Get_status(eventtime float64) map[string]interface{} {
 	ext := 1
 	hubs := []interface{}{}
-	if self.connected() && self.ace_status != nil {
+	for n := range self.boxes {
+		box := self.box(n)
+		if box == nil {
+			continue
+		}
 		ext = 0
-		st := self.ace_status
+		st := box.status
 		slots := []interface{}{}
 		raw_slots, _ := st["slots"].([]interface{})
 		for i, raw := range raw_slots {
@@ -1024,8 +737,7 @@ func (self *S1Hub) Get_status(eventtime float64) map[string]interface{} {
 			for k, v := range m {
 				out[k] = v
 			}
-			index := int(hub_num(out["index"]))
-			kind, colour := self.slot_look(index)
+			kind, colour := self.slot_look(n*hub_box_slots + int(hub_num(out["index"])))
 			out["type"] = kind
 			if colour != nil {
 				out["color"] = colour
@@ -1036,9 +748,9 @@ func (self *S1Hub) Get_status(eventtime float64) map[string]interface{} {
 		if dryer == nil {
 			dryer = map[string]interface{}{"status": "stop", "target_temp": 0, "duration": 0, "remain_time": 0}
 		}
-		model, _ := self.ace_info["model"].(string)
+		model, _ := box.info["model"].(string)
 		hubs = append(hubs, map[string]interface{}{
-			"id":             0,
+			"id":             n,
 			"status":         st["status"],
 			"dryer_status":   dryer,
 			"temp":           int(hub_num(st["temp"])),
@@ -1055,11 +767,14 @@ func (self *S1Hub) Get_status(eventtime float64) map[string]interface{} {
 	}
 	current := ""
 	if ext == 0 {
-		current = hub_slot_name(self.cur_ace, self.cur_index)
+		current = hub_slot_name(self.cur_slot)
 	}
 	out := map[string]interface{}{
 		"current_filament": current,
 		"auto_refill":      int(self.setting("auto_refill", 0)),
+		"runout_detect":    int(self.setting("runout_detect", 1)),
+		"stuck_detect":     int(self.setting("stuck_detect", 1)),
+		"features":         self.features(),
 		"ext_spool":        ext,
 		"ext_spool_status": ext_status,
 		"cutter_state":     self.cutter_state,
@@ -1095,33 +810,43 @@ func (self *S1Hub) handle_not_yet(web_request *WebRequest) (interface{}, error) 
 	return nil, hub_web_error("not part of this program yet")
 }
 
-func (self *S1Hub) web_slot(web_request *WebRequest, need_index bool) (int, error) {
+// web_box is the ACE that a request is for, and web_slot the slot.
+func (self *S1Hub) web_box(web_request *WebRequest) (*hub_box, error) {
 	id := web_request.Get_int("id", 0)
-	if id != 0 {
-		if id < 0 || id > 3 {
-			return -1, hub_web_error(hub_err_hub_id)
-		}
-		return -1, hub_web_error(hub_err_no_hub)
+	if id < 0 || id >= hub_boxes {
+		return nil, hub_web_error(hub_err_hub_id)
 	}
-	if !self.connected() || self.ace_status == nil {
-		return -1, hub_web_error(hub_err_no_hub)
+	box := self.box(id)
+	if box == nil {
+		return nil, hub_web_error(hub_err_no_hub)
+	}
+	return box, nil
+}
+
+func (self *S1Hub) web_slot(web_request *WebRequest) (int, error) {
+	box, err := self.web_box(web_request)
+	if err != nil {
+		return -1, err
 	}
 	index := web_request.Get_int("index", -1)
-	if need_index && (index < 0 || index >= self.slot_count()) {
+	if index < 0 || index >= box.slot_count() {
 		return -1, hub_web_error(hub_err_slot)
 	}
-	return index, nil
+	return box.number*hub_box_slots + index, nil
 }
 
 func (self *S1Hub) handle_info(web_request *WebRequest) (interface{}, error) {
 	infos := []interface{}{}
-	if self.connected() && self.ace_info != nil {
-		info := map[string]interface{}{"id": 0, "slots": self.slot_count(), "SN": "", "date": "", "model": "",
+	for n, box := range self.boxes {
+		if box == nil || box.info == nil {
+			continue
+		}
+		info := map[string]interface{}{"slots": box.slot_count(), "SN": "", "date": "", "model": "",
 			"firmware": "", "structure_version": ""}
-		for k, v := range self.ace_info {
+		for k, v := range box.info {
 			info[k] = v
 		}
-		info["id"] = 0
+		info["id"] = n
 		infos = append(infos, info)
 	}
 	web_request.Send(map[string]interface{}{"infos": infos})
@@ -1129,16 +854,16 @@ func (self *S1Hub) handle_info(web_request *WebRequest) (interface{}, error) {
 }
 
 func (self *S1Hub) handle_filament_info(web_request *WebRequest) (interface{}, error) {
-	index, err := self.web_slot(web_request, true)
+	slot, err := self.web_slot(web_request)
 	if err != nil {
 		return nil, err
 	}
-	result, text := self.ace("get_filament_info", map[string]interface{}{"index": index})
+	result, text := self.ace("get_filament_info", slot, nil)
 	if text != "" {
 		return nil, hub_web_error(text)
 	}
-	result["index"] = index
-	kind, colour := self.slot_look(index)
+	result["index"] = slot % hub_box_slots
+	kind, colour := self.slot_look(slot)
 	if kind != "" {
 		result["type"] = kind
 	}
@@ -1150,7 +875,7 @@ func (self *S1Hub) handle_filament_info(web_request *WebRequest) (interface{}, e
 }
 
 func (self *S1Hub) handle_set_filament_info(web_request *WebRequest) (interface{}, error) {
-	index, err := self.web_slot(web_request, true)
+	slot, err := self.web_slot(web_request)
 	if err != nil {
 		return nil, err
 	}
@@ -1166,7 +891,7 @@ func (self *S1Hub) handle_set_filament_info(web_request *WebRequest) (interface{
 	if filaments == nil {
 		filaments = map[string]interface{}{}
 	}
-	filaments[strconv.Itoa(index)] = entry
+	filaments[strconv.Itoa(slot)] = entry
 	self.settings["filaments"] = filaments
 	self.save_settings()
 	return nil, nil
@@ -1175,19 +900,20 @@ func (self *S1Hub) handle_set_filament_info(web_request *WebRequest) (interface{
 // handle_filament_recognition forgets what the user set for a slot, so that
 // what the ACE reads from the spool shows again.
 func (self *S1Hub) handle_filament_recognition(web_request *WebRequest) (interface{}, error) {
-	index, err := self.web_slot(web_request, true)
+	slot, err := self.web_slot(web_request)
 	if err != nil {
 		return nil, err
 	}
 	if filaments, ok := self.settings["filaments"].(map[string]interface{}); ok {
-		delete(filaments, strconv.Itoa(index))
+		delete(filaments, strconv.Itoa(slot))
 		self.save_settings()
 	}
 	return nil, nil
 }
 
 func (self *S1Hub) handle_start_drying(web_request *WebRequest) (interface{}, error) {
-	if _, err := self.web_slot(web_request, false); err != nil {
+	box, err := self.web_box(web_request)
+	if err != nil {
 		return nil, err
 	}
 	temp := web_request.Get_int("temp", 0)
@@ -1199,17 +925,18 @@ func (self *S1Hub) handle_start_drying(web_request *WebRequest) (interface{}, er
 	if duration <= 0 || duration > 24*60 {
 		return nil, hub_web_error(hub_err_dry_time)
 	}
-	if _, text := self.ace("drying", map[string]interface{}{"temp": temp, "fan_speed": fan, "duration": duration}); text != "" {
+	if _, text := box.ask("drying", map[string]interface{}{"temp": temp, "fan_speed": fan, "duration": duration}); text != "" {
 		return nil, hub_web_error(text)
 	}
 	return nil, nil
 }
 
 func (self *S1Hub) handle_stop_drying(web_request *WebRequest) (interface{}, error) {
-	if _, err := self.web_slot(web_request, false); err != nil {
+	box, err := self.web_box(web_request)
+	if err != nil {
 		return nil, err
 	}
-	if _, text := self.ace("drying_stop", nil); text != "" {
+	if _, text := box.ask("drying_stop", nil); text != "" {
 		return nil, hub_web_error(text)
 	}
 	return nil, nil
@@ -1219,6 +946,7 @@ func (self *S1Hub) handle_get_config(web_request *WebRequest) (interface{}, erro
 	web_request.Send(map[string]interface{}{
 		"auto_refill":               int(self.setting("auto_refill", 0)),
 		"runout_detect":             int(self.setting("runout_detect", 1)),
+		"stuck_detect":              int(self.setting("stuck_detect", 1)),
 		"flush_volume_min":          self.setting("flush_volume_min", self.flush_min),
 		"flush_volume_max":          self.setting("flush_volume_max", self.flush_max),
 		"flush_multiplier":          self.setting("flush_multiplier", self.flush_mult),
@@ -1229,16 +957,15 @@ func (self *S1Hub) handle_get_config(web_request *WebRequest) (interface{}, erro
 
 func (self *S1Hub) handle_set_config(web_request *WebRequest) (interface{}, error) {
 	changed := false
-	for _, name := range []string{"auto_refill", "runout_detect", "flush_multiplier", "flush_volume_min", "flush_volume_max"} {
+	for _, name := range []string{"auto_refill", "runout_detect", "stuck_detect", "flush_multiplier", "flush_volume_min", "flush_volume_max"} {
 		raw, ok := web_request.params[name]
 		if !ok || raw == nil {
 			continue
 		}
 		v := hub_num(raw)
 		if name == "auto_refill" {
-			// saved as asked for; this version does not refill by itself
 			self.settings[name] = v != 0
-		} else if name == "runout_detect" {
+		} else if name == "runout_detect" || name == "stuck_detect" {
 			self.settings[name] = int(v)
 		} else if v > 0 {
 			self.settings[name] = v
@@ -1506,18 +1233,18 @@ func (self *S1Hub) cut() (text string) {
 
 // ---- loading ---------------------------------------------------------------
 
-func (self *S1Hub) set_current(ace int, index int) {
-	if ace < 0 || index < 0 {
-		ace, index = -1, -1
+func (self *S1Hub) set_current(slot int) {
+	if slot < 0 {
+		slot = -1
 	}
 	before := hub_num(self.settings["filament_index"])
 	_, had := self.settings["filament_index"]
-	self.cur_ace, self.cur_index = ace, index
-	if index >= 0 {
-		self.settings["filament_index"] = ace*4 + index
+	self.cur_slot = slot
+	if slot >= 0 {
+		self.settings["filament_index"] = slot
 		// kept after an unload too: the first slot to try when filament is
 		// found in the tube and nothing says whose it is
-		self.settings["last_slot"] = ace*4 + index
+		self.settings["last_slot"] = slot
 	} else {
 		self.settings["filament_index"] = -1
 	}
@@ -1526,61 +1253,59 @@ func (self *S1Hub) set_current(ace int, index int) {
 	}
 }
 
-func (self *S1Hub) check_slot(ace int, index int) string {
-	if ace != 0 {
-		if ace < 0 || ace > 3 {
-			return hub_err_hub_id
-		}
+func (self *S1Hub) check_slot(slot int) string {
+	if slot < 0 || slot >= hub_tools {
+		return hub_err_hub_id
+	}
+	box := self.box_of(slot)
+	if box == nil {
 		return hub_err_no_hub
 	}
-	if !self.connected() || self.ace_status == nil {
-		return hub_err_no_hub
-	}
-	if index < 0 || index >= self.slot_count() {
+	if slot%hub_box_slots >= box.slot_count() {
 		return hub_err_slot
 	}
 	return ""
 }
 
-func (self *S1Hub) stop_feed(index int) {
-	self.ace("stop_feed_filament", map[string]interface{}{"index": index})
+func (self *S1Hub) stop_feed(slot int) {
+	self.ace("stop_feed_filament", slot, nil)
 }
 
 // feed_filament brings a slot's filament from the ACE into the extruder.
-func (self *S1Hub) feed_filament(ace int, index int) string {
+func (self *S1Hub) feed_filament(slot int) string {
 	if self.stopped() {
 		return hub_err_stopped
 	}
-	if text := self.check_slot(ace, index); text != "" {
+	if text := self.check_slot(slot); text != "" {
 		return text
 	}
-	if self.slot_empty(index) {
+	if self.slot_empty(slot) {
 		return hub_err_empty
 	}
 	self.move_to_sweep_position()
-	if self.filament_present == 1 && self.cur_ace == ace && self.cur_index == index {
+	if self.filament_present == 1 && self.cur_slot == slot {
 		logger.Info("filament hub: feed filament already done")
 		return ""
 	}
 	speed := self.feed_speed
 	for timeouts := 0; ; {
-		if text := self.wait_ready(0); text != "" {
+		if text := self.wait_ready(slot, 0); text != "" {
 			return text
 		}
-		if _, text := self.ace("feed_filament", map[string]interface{}{"index": index, "length": int(self.feed_max_length), "speed": speed}); text != "" {
+		if _, text := self.ace("feed_filament", slot, map[string]interface{}{"length": int(self.feed_max_length), "speed": speed}); text != "" {
 			if text == hub_err_disconnected {
 				return text
 			}
 			return hub_err_response
 		}
-		if text := self.wait_action("feeding"); text != "" {
-			self.stop_feed(index)
+		if text := self.wait_action(slot, "feeding"); text != "" {
+			self.stop_feed(slot)
 			return text
 		}
 		deadline := self.reactor.Monotonic() + self.feed_max_length/float64(speed)
 		for self.filament_present != 1 && self.reactor.Monotonic() < deadline {
 			if self.stopped() {
-				self.stop_feed(index)
+				self.stop_feed(slot)
 				return hub_err_stopped
 			}
 			if !self.connected() {
@@ -1593,8 +1318,8 @@ func (self *S1Hub) feed_filament(ace int, index int) string {
 		}
 		// It did not arrive.  Stop, help with the extruder in case it is
 		// right in front of it, pull back a little and try again.
-		self.stop_feed(index)
-		if text := self.wait_ready(0); text != "" {
+		self.stop_feed(slot)
+		if text := self.wait_ready(slot, 0); text != "" {
 			return text
 		}
 		if self.move_e(self.load_push, hub_load_speed) {
@@ -1607,23 +1332,23 @@ func (self *S1Hub) feed_filament(ace int, index int) string {
 		if timeouts >= hub_feed_timeouts {
 			return hub_err_feed
 		}
-		self.say("slot %d did not reach the head, trying again (%d of %d)", index+1, timeouts+1, hub_feed_timeouts)
-		self.ace("unwind_filament", map[string]interface{}{"index": index, "length": hub_retry_pullback, "speed": self.unwind_speed, "mode": 0})
-		self.wait_action("unwinding")
+		self.say("slot %d did not reach the head, trying again (%d of %d)", slot+1, timeouts+1, hub_feed_timeouts)
+		self.ace("unwind_filament", slot, map[string]interface{}{"length": hub_retry_pullback, "speed": self.unwind_speed, "mode": 0})
+		self.wait_action(slot, "unwinding")
 	}
 	// The head sees it: slow down and let the extruder take it in.
-	self.ace("update_feeding_speed", map[string]interface{}{"index": index, "speed": int(hub_load_speed)})
+	self.ace("update_feeding_speed", slot, map[string]interface{}{"speed": int(hub_load_speed)})
 	if self.move_e(self.load_push, hub_load_speed) {
 		self.toolhead().Wait_moves()
 	}
-	self.stop_feed(index)
-	self.set_current(ace, index)
-	return self.wait_ready(0)
+	self.stop_feed(slot)
+	self.set_current(slot)
+	return self.wait_ready(slot, 0)
 }
 
-func (self *S1Hub) throw_wait(index int) float64 {
+func (self *S1Hub) throw_wait(slot int) float64 {
 	delay := self.throw_delay
-	kind, _ := self.slot_look(index)
+	kind, _ := self.slot_look(slot)
 	upper := strings.ToUpper(kind)
 	if upper == "PLA SILK" || strings.Contains(upper, "PETG") || strings.Contains(upper, "ABS") {
 		delay = 10.0
@@ -1637,7 +1362,7 @@ func (self *S1Hub) throw_wait(index int) float64 {
 // extrude_filament pushes filament out over the waste chute, in steps, each
 // cooled and knocked off before the next.  With done, it ends as soon as
 // done says so.  A length of 0 is only the cooling, knocking off and wiping.
-func (self *S1Hub) extrude_filament(length float64, speed float64, retract float64, index int, done func() bool) string {
+func (self *S1Hub) extrude_filament(length float64, speed float64, retract float64, slot int, done func() bool) string {
 	if length < 0 {
 		length = 0
 	}
@@ -1646,7 +1371,7 @@ func (self *S1Hub) extrude_filament(length float64, speed float64, retract float
 	}
 	steps := int(math.Ceil(math.Max(length/hub_purge_step, 1)))
 	step_len := math.Ceil(length / float64(steps))
-	delay := self.throw_wait(index)
+	delay := self.throw_wait(slot)
 	fan := self.fan_value() * 255
 	defer self.set_fan(fan)
 	finished := false
@@ -1689,14 +1414,14 @@ func (self *S1Hub) extrude_filament(length float64, speed float64, retract float
 }
 
 // sweep_filament pushes out what is left of the filament before, after a load.
-func (self *S1Hub) sweep_filament(index int) string {
-	_, to := self.slot_look(index)
+func (self *S1Hub) sweep_filament(slot int) string {
+	_, to := self.slot_look(slot)
 	from := hub_colour(self.settings["purge_color"])
 	length := hub_purge_length(from != nil && to != nil, from, to,
 		self.setting("flush_volume_min", self.flush_min), self.setting("flush_volume_max", self.flush_max),
 		self.setting("flush_multiplier", self.flush_mult), self.diameter)
 	self.say("pushing out %.0f mm to clear the nozzle", length)
-	text := self.extrude_filament(length, self.sweep_speed, 0., index, nil)
+	text := self.extrude_filament(length, self.sweep_speed, 0., slot, nil)
 	if text == "" && to != nil {
 		self.settings["purge_color"] = []interface{}{to[0], to[1], to[2]}
 		self.save_settings()
@@ -1706,22 +1431,26 @@ func (self *S1Hub) sweep_filament(index int) string {
 
 // ---- unloading -------------------------------------------------------------
 
-func (self *S1Hub) stop_unwind(index int) {
-	self.ace("stop_unwind_filament", map[string]interface{}{"index": index})
+func (self *S1Hub) stop_unwind(slot int) {
+	self.ace("stop_unwind_filament", slot, nil)
 }
 
 // unwind_to_safe pulls a slot's filament back until its tip rests behind
 // the tracker (or, on a printer without one, a fixed length behind the
 // head's switch).
-func (self *S1Hub) unwind_to_safe(index int) string {
-	if self.slot_empty(index) {
+func (self *S1Hub) unwind_to_safe(slot int) string {
+	box := self.box_of(slot)
+	if box == nil {
+		return hub_err_disconnected // its filament is still in the tube, which all ACEs share
+	}
+	if self.slot_empty(slot) {
 		return ""
 	}
 	if self.filament_present == 0 && !self.tracker_present() && self.tracker_enable {
 		return "" // nothing in the tube
 	}
 	self.run("G92 E0")
-	if text := self.wait_ready(0); text != "" {
+	if text := self.wait_ready(slot, 0); text != "" {
 		return text
 	}
 	speed := self.unwind_speed
@@ -1729,32 +1458,32 @@ func (self *S1Hub) unwind_to_safe(index int) string {
 	if self.filament_present == 1 {
 		// The extruder still holds it: the ACE pulls gently while the
 		// extruder lets go of it bit by bit.
-		if _, text := self.ace("unwind_filament", map[string]interface{}{"index": index, "length": length, "speed": hub_pull_ace_speed, "mode": 0}); text != "" {
+		if _, text := self.ace("unwind_filament", slot, map[string]interface{}{"length": length, "speed": hub_pull_ace_speed, "mode": 0}); text != "" {
 			return text
 		}
-		if text := self.wait_action("unwinding"); text != "" {
+		if text := self.wait_action(slot, "unwinding"); text != "" {
 			return text
 		}
 		for pass := 0; pass < hub_pull_passes && self.filament_present == 1; pass++ {
 			if !self.move_e(-hub_pull_step, hub_pull_speed) {
-				self.stop_unwind(index)
+				self.stop_unwind(slot)
 				return hub_err_cold
 			}
 			self.toolhead().Wait_moves()
 			self.reactor.Pause(self.reactor.Monotonic() + 0.1)
 		}
-		self.ace("update_unwinding_speed", map[string]interface{}{"index": index, "speed": speed})
+		self.ace("update_unwinding_speed", slot, map[string]interface{}{"speed": speed})
 	} else {
-		if _, text := self.ace("unwind_filament", map[string]interface{}{"index": index, "length": length, "speed": speed, "mode": 0}); text != "" {
+		if _, text := self.ace("unwind_filament", slot, map[string]interface{}{"length": length, "speed": speed, "mode": 0}); text != "" {
 			return text
 		}
-		if text := self.wait_action("unwinding"); text != "" {
+		if text := self.wait_action(slot, "unwinding"); text != "" {
 			return text
 		}
 	}
 	if !self.tracker_enable {
 		// no tracker to say when it is out: the whole length it is
-		return self.wait_ready(0)
+		return self.wait_ready(slot, 0)
 	}
 	end := self.reactor.Monotonic() + 1.5*float64(length)/float64(speed)
 	for self.reactor.Monotonic() < end {
@@ -1765,18 +1494,18 @@ func (self *S1Hub) unwind_to_safe(index int) string {
 				safe = float64(self.tracker.Get_safe_unwind_len())
 			}
 			self.reactor.Pause(self.reactor.Monotonic() + safe/float64(speed))
-			self.stop_unwind(index)
-			return self.wait_ready(0)
+			self.stop_unwind(slot)
+			return self.wait_ready(slot, 0)
 		}
-		if st, text := self.ace("get_status", nil); text == "" && st["status"] == "ready" {
+		if st, text := box.ask("get_status", nil); text == "" && st["status"] == "ready" {
 			break // it ran the whole length
 		} else if text == hub_err_disconnected {
 			return text
 		}
 		self.reactor.Pause(self.reactor.Monotonic() + 0.1)
 	}
-	self.stop_unwind(index)
-	if text := self.wait_ready(0); text != "" {
+	self.stop_unwind(slot)
+	if text := self.wait_ready(slot, 0); text != "" {
 		return text
 	}
 	if self.tracker_present() {
@@ -1787,22 +1516,22 @@ func (self *S1Hub) unwind_to_safe(index int) string {
 
 // unwind_with_retry is unwind_to_safe, tried a second time when the
 // filament did not come back.
-func (self *S1Hub) unwind_with_retry(index int) string {
+func (self *S1Hub) unwind_with_retry(slot int) string {
 	text := ""
 	for try := 0; try < hub_unwind_tries; try++ {
-		if text = self.unwind_to_safe(index); text != hub_err_unwind {
+		if text = self.unwind_to_safe(slot); text != hub_err_unwind {
 			return text
 		}
 		if try+1 < hub_unwind_tries {
-			self.say("slot %d did not come back, trying again", index+1)
+			self.say("slot %d did not come back, trying again", slot+1)
 		}
 	}
 	return text
 }
 
 // unwind_filament takes the loaded slot out of the head: cut, then pull back.
-func (self *S1Hub) unwind_filament(index int) string {
-	if !self.connected() {
+func (self *S1Hub) unwind_filament(slot int) string {
+	if self.box_of(slot) == nil {
 		return hub_err_no_hub
 	}
 	if self.filament_present == 1 {
@@ -1820,24 +1549,24 @@ func (self *S1Hub) unwind_filament(index int) string {
 	} else {
 		self.move_to_sweep_position()
 	}
-	text := self.unwind_with_retry(index)
-	self.stop_unwind(index)
+	text := self.unwind_with_retry(slot)
+	self.stop_unwind(slot)
 	if text != "" {
 		return text
 	}
-	self.set_current(-1, -1)
-	return self.wait_ready(0)
+	self.set_current(-1)
+	return self.wait_ready(slot, 0)
 }
 
 // pull_turns_tracker pulls a slot a little and tells whether that moved
 // the filament at the tracker.
-func (self *S1Hub) pull_turns_tracker(index int) bool {
+func (self *S1Hub) pull_turns_tracker(slot int) bool {
 	before, was := self.tracker_pulses(), self.tracker_present()
-	if _, text := self.ace("unwind_filament", map[string]interface{}{"index": index, "length": hub_probe_pull, "speed": int(hub_pull_speed), "mode": 0}); text != "" {
+	if _, text := self.ace("unwind_filament", slot, map[string]interface{}{"length": hub_probe_pull, "speed": int(hub_pull_speed), "mode": 0}); text != "" {
 		return false
 	}
-	self.wait_action("unwinding")
-	self.wait_ready(30)
+	self.wait_action(slot, "unwinding")
+	self.wait_ready(slot, 30)
 	return self.tracker_pulses()-before >= 3 || (was && !self.tracker_present())
 }
 
@@ -1847,27 +1576,27 @@ func (self *S1Hub) pull_turns_tracker(index int) bool {
 // extruder still holds the filament, the extruder lets go of it and the
 // slots are tried once more.
 func (self *S1Hub) which_slot() int {
-	if self.cur_ace == 0 && self.cur_index >= 0 {
-		return self.cur_index
+	if self.cur_slot >= 0 {
+		return self.cur_slot
 	}
 	candidates := []int{}
 	likely := -1
 	if v, ok := self.settings["last_slot"]; ok {
 		likely = int(hub_num(v))
 	}
-	if likely >= 0 && likely < self.slot_count() && !self.slot_empty(likely) {
+	if likely >= 0 && !self.slot_empty(likely) {
 		candidates = append(candidates, likely)
 	}
-	for i := 0; i < self.slot_count(); i++ {
-		if i != likely && !self.slot_empty(i) {
-			candidates = append(candidates, i)
+	for _, slot := range self.slots() {
+		if slot != likely && !self.slot_empty(slot) {
+			candidates = append(candidates, slot)
 		}
 	}
 	for round := 0; round < 2 && !self.stopped(); round++ {
-		for _, index := range candidates {
-			if self.pull_turns_tracker(index) {
-				logger.Infof("filament hub: the filament in the tube belongs to slot %d", index+1)
-				return index
+		for _, slot := range candidates {
+			if self.pull_turns_tracker(slot) {
+				logger.Infof("filament hub: the filament in the tube belongs to slot %d", slot+1)
+				return slot
 			}
 		}
 		if round > 0 || self.filament_present != 1 || !self.move_e(-hub_probe_pull, hub_pull_speed) {
@@ -1886,7 +1615,7 @@ func (self *S1Hub) unwind_all() string {
 	}
 	if self.filament_present == 0 && !self.tracker_present() {
 		logger.Info("filament hub: no filament detected, nothing to pull back")
-		self.set_current(-1, -1)
+		self.set_current(-1)
 		return ""
 	}
 	if self.filament_present == 1 && !self.hot() {
@@ -1900,30 +1629,30 @@ func (self *S1Hub) unwind_all() string {
 	}
 	self.move_to_sweep_position2()
 	if self.tracker_present() {
-		index := self.which_slot()
-		if index < 0 {
+		slot := self.which_slot()
+		if slot < 0 {
 			return hub_err_unknown_trk
 		}
-		if text := self.unwind_with_retry(index); text != "" {
+		if text := self.unwind_with_retry(slot); text != "" {
 			return text
 		}
 	}
 	if self.filament_present == 1 {
 		return hub_err_unknown_head
 	}
-	self.set_current(-1, -1)
+	self.set_current(-1)
 	self.run("G92 E0")
-	return self.wait_ready(0)
+	return self.wait_ready(-1, 0)
 }
 
 // switch_filament makes a slot the one in the head.
-func (self *S1Hub) switch_filament(index int) string {
-	if self.filament_present == 1 && self.cur_ace == 0 && self.cur_index == index {
+func (self *S1Hub) switch_filament(slot int) string {
+	if self.filament_present == 1 && self.cur_slot == slot {
 		return ""
 	}
 	if self.tracker_present() || self.filament_present == 1 {
-		if self.cur_ace == 0 && self.cur_index == index && self.filament_present == 0 {
-			return self.feed_filament(0, index)
+		if self.cur_slot == slot && self.filament_present == 0 {
+			return self.feed_filament(slot)
 		}
 		if text := self.unwind_all(); text != "" {
 			return text
@@ -1935,8 +1664,8 @@ func (self *S1Hub) switch_filament(index int) string {
 	if self.tracker_present() {
 		return hub_err_unknown_trk
 	}
-	self.set_current(-1, -1)
-	return self.feed_filament(0, index)
+	self.set_current(-1)
+	return self.feed_filament(slot)
 }
 
 // ---- feed assist -----------------------------------------------------------
@@ -1945,10 +1674,10 @@ func (self *S1Hub) start_feed_assist() {
 	if self.feed_assist {
 		self.stop_feed_assist()
 	}
-	if !self.connected() || self.cur_ace != 0 || self.cur_index < 0 {
+	if !self.connected() || self.cur_slot < 0 {
 		return
 	}
-	if _, text := self.ace("start_feed_assist", map[string]interface{}{"index": self.cur_index}); text != "" {
+	if _, text := self.ace("start_feed_assist", self.cur_slot, nil); text != "" {
 		self.say("the ACE did not take up helping the extruder: %s", text)
 		return
 	}
@@ -1960,11 +1689,11 @@ func (self *S1Hub) stop_feed_assist() {
 		return
 	}
 	self.feed_assist = false
-	if !self.connected() || self.cur_index < 0 {
+	if !self.connected() || self.cur_slot < 0 {
 		return
 	}
-	self.ace("stop_feed_assist", map[string]interface{}{"index": self.cur_index})
-	self.wait_ready(20)
+	self.ace("stop_feed_assist", self.cur_slot, nil)
+	self.wait_ready(self.cur_slot, 20)
 }
 
 // ---- commands --------------------------------------------------------------
@@ -1979,9 +1708,21 @@ func (self *S1Hub) fail(text string) {
 	panic(text)
 }
 
-func (self *S1Hub) params(argv interface{}) (ace int, index int, gcmd *GCodeCommand) {
+// params reads which slot a command is about: ID is the ACE, INDEX the slot
+// in it.  Without them it is slot "none".
+func (self *S1Hub) params(argv interface{}, none int) (slot int, gcmd *GCodeCommand) {
 	gcmd = argv.(*GCodeCommand)
-	return gcmd.Get_int("ID", 0, nil, nil), gcmd.Get_int("INDEX", 0, nil, nil), gcmd
+	ace, index := gcmd.Get_int("ID", none, nil, nil), gcmd.Get_int("INDEX", none, nil, nil)
+	if ace < 0 && index < 0 {
+		return -1, gcmd
+	}
+	if ace < 0 || ace >= hub_boxes {
+		self.fail(hub_err_hub_id)
+	}
+	if index < 0 || index >= hub_box_slots {
+		self.fail(hub_err_slot)
+	}
+	return ace*hub_box_slots + index, gcmd
 }
 
 func (self *S1Hub) Cmd_not_yet(argv interface{}) error {
@@ -1989,31 +1730,31 @@ func (self *S1Hub) Cmd_not_yet(argv interface{}) error {
 }
 
 func (self *S1Hub) Cmd_FEED_FILAMENT(argv interface{}) error {
-	ace, index, gcmd := self.params(argv)
+	slot, gcmd := self.params(argv, 0)
 	keep := gcmd.Get_int("KEEP_OLD_POSITION", 0, nil, nil)
 	if !self.hot() {
 		self.fail(hub_err_cold)
 	}
-	self.fail(self.check_slot(ace, index))
-	if self.filament_present == 1 && !(self.cur_ace == ace && self.cur_index == index) {
+	self.fail(self.check_slot(slot))
+	if self.filament_present == 1 && !(self.cur_slot == slot) {
 		self.fail(hub_err_unknown_head)
 	}
-	if self.tracker_present() && self.filament_present == 0 && !(self.cur_ace == ace && self.cur_index == index) {
+	if self.tracker_present() && self.filament_present == 0 && !(self.cur_slot == slot) {
 		self.fail(hub_err_unknown_trk)
 	}
 	self.last_error = ""
 	self.stop_feed_assist()
 	self.prepare()
 	already := self.filament_present == 1
-	self.fail(self.feed_filament(ace, index))
+	self.fail(self.feed_filament(slot))
 	if self.stopped() {
 		return nil
 	}
 	if !already {
-		self.ace("start_feed_assist", map[string]interface{}{"index": index})
-		text := self.sweep_filament(index)
-		self.ace("stop_feed_assist", map[string]interface{}{"index": index})
-		self.wait_ready(20)
+		self.ace("start_feed_assist", slot, nil)
+		text := self.sweep_filament(slot)
+		self.ace("stop_feed_assist", slot, nil)
+		self.wait_ready(slot, 20)
 		self.fail(text)
 	}
 	if keep == 0 && !self.stopped() {
@@ -2023,16 +1764,16 @@ func (self *S1Hub) Cmd_FEED_FILAMENT(argv interface{}) error {
 }
 
 func (self *S1Hub) Cmd_UNWIND_FILAMENT(argv interface{}) error {
-	gcmd := argv.(*GCodeCommand)
-	ace, index := gcmd.Get_int("ID", -1, nil, nil), gcmd.Get_int("INDEX", -1, nil, nil)
+	slot, _ := self.params(argv, -1)
+	self.watch_taken()
 	self.last_error = ""
 	self.stop_feed_assist()
 	self.prepare()
-	if ace < 0 && index < 0 {
-		ace, index = self.cur_ace, self.cur_index
+	if slot < 0 {
+		slot = self.cur_slot
 	}
-	known := self.cur_ace >= 0 && self.cur_index >= 0
-	if known && !(ace == self.cur_ace && index == self.cur_index) {
+	known := self.cur_slot >= 0
+	if known && slot != self.cur_slot {
 		self.fail(hub_err_unknown_head)
 	}
 	if !known {
@@ -2045,11 +1786,12 @@ func (self *S1Hub) Cmd_UNWIND_FILAMENT(argv interface{}) error {
 		return nil
 	}
 	self.move_to_throw_position()
-	self.fail(self.unwind_filament(index))
+	self.fail(self.unwind_filament(slot))
 	return nil
 }
 
 func (self *S1Hub) Cmd_UNWIND_ALL_FILAMENT(argv interface{}) error {
+	self.watch_taken()
 	self.last_error = ""
 	self.stop_feed_assist()
 	self.fail(self.unwind_all())
@@ -2057,6 +1799,7 @@ func (self *S1Hub) Cmd_UNWIND_ALL_FILAMENT(argv interface{}) error {
 }
 
 func (self *S1Hub) Cmd_CUT_FILAMENT(argv interface{}) error {
+	self.watch_taken()
 	self.prepare()
 	if text := self.cut(); text != "" {
 		// the stock program does not end the command on this
@@ -2080,7 +1823,7 @@ func (self *S1Hub) Cmd_EXTRUDE_FILAMENT(argv interface{}) error {
 		length = 3000
 	}
 	self.move_to_throw_position()
-	self.fail(self.extrude_filament(length, speed, self.sweep_retract, self.cur_index, nil))
+	self.fail(self.extrude_filament(length, speed, self.sweep_retract, self.cur_slot, nil))
 	self.move_to_throw_position()
 	return nil
 }
@@ -2097,15 +1840,15 @@ func (self *S1Hub) Cmd_CLEAN_PIPE(argv interface{}) error {
 	}
 	self.move_to_throw_position()
 	helping := false
-	if !self.feed_assist && self.connected() && self.cur_ace == 0 && self.cur_index >= 0 && !self.slot_empty(self.cur_index) {
-		_, text := self.ace("start_feed_assist", map[string]interface{}{"index": self.cur_index})
+	if !self.feed_assist && self.connected() && self.cur_slot >= 0 && !self.slot_empty(self.cur_slot) {
+		_, text := self.ace("start_feed_assist", self.cur_slot, nil)
 		helping = text == ""
 	}
-	text := self.extrude_filament(hub_clean_length, hub_load_speed, self.sweep_retract, self.cur_index,
+	text := self.extrude_filament(hub_clean_length, hub_load_speed, self.sweep_retract, self.cur_slot,
 		func() bool { return self.filament_present == 0 })
 	if helping {
-		self.ace("stop_feed_assist", map[string]interface{}{"index": self.cur_index})
-		self.wait_ready(20)
+		self.ace("stop_feed_assist", self.cur_slot, nil)
+		self.wait_ready(self.cur_slot, 20)
 	}
 	self.fail(text)
 	if self.stopped() {
@@ -2119,17 +1862,16 @@ func (self *S1Hub) Cmd_CLEAN_PIPE(argv interface{}) error {
 	if self.filament_present == 1 {
 		self.fail(hub_err_unknown_head)
 	}
-	self.set_current(-1, -1)
+	self.set_current(-1)
 	return nil
 }
 
 func (self *S1Hub) Cmd_SET_CURRENT_FILAMENT(argv interface{}) error {
-	gcmd := argv.(*GCodeCommand)
-	ace, index := gcmd.Get_int("ID", -1, nil, nil), gcmd.Get_int("INDEX", -1, nil, nil)
-	if ace >= 0 && index >= 0 {
-		self.fail(self.check_slot(ace, index))
+	slot, _ := self.params(argv, -1)
+	if slot >= 0 {
+		self.fail(self.check_slot(slot))
 	}
-	self.set_current(ace, index)
+	self.set_current(slot)
 	return nil
 }
 
@@ -2140,36 +1882,39 @@ func (self *S1Hub) Cmd_ACE_STATUS(argv interface{}) error {
 }
 
 func (self *S1Hub) Cmd_ACE_INFO(argv interface{}) error {
-	raw, _ := json.Marshal(self.ace_info)
-	argv.(*GCodeCommand).Respond_info(string(raw), true)
+	for n, box := range self.boxes {
+		if box != nil {
+			raw, _ := json.Marshal(box.info)
+			argv.(*GCodeCommand).Respond_info(fmt.Sprintf("ACE %d: %s", n+1, raw), true)
+		}
+	}
 	return nil
 }
 
 // Cmd_TEST_HUB: only the two actions that move filament at the ACE alone.
 func (self *S1Hub) Cmd_TEST_HUB(argv interface{}) error {
-	gcmd := argv.(*GCodeCommand)
+	slot, gcmd := self.params(argv, 0)
 	action := gcmd.Get_int("ACTION", 1, nil, nil)
-	ace, index := gcmd.Get_int("ID", 0, nil, nil), gcmd.Get_int("INDEX", 0, nil, nil)
 	length := gcmd.Get_int("LENGTH", 10, nil, nil)
 	speed := gcmd.Get_int("SPEED", 50, nil, nil)
 	if action != 14 && action != 15 {
 		panic(fmt.Sprintf("TEST_HUB ACTION=%d is not part of this program yet (only 14 and 15)", action))
 	}
-	self.fail(self.check_slot(ace, index))
+	self.fail(self.check_slot(slot))
 	self.stop_feed_assist()
 	if action == 14 {
-		if _, text := self.ace("feed_filament", map[string]interface{}{"index": index, "length": length, "speed": speed}); text != "" {
+		if _, text := self.ace("feed_filament", slot, map[string]interface{}{"length": length, "speed": speed}); text != "" {
 			self.fail(text)
 		}
-		self.wait_action("feeding")
+		self.wait_action(slot, "feeding")
 	} else {
 		mode := gcmd.Get_int("MODE", 1, nil, nil)
-		if _, text := self.ace("unwind_filament", map[string]interface{}{"index": index, "length": length, "speed": speed, "mode": mode}); text != "" {
+		if _, text := self.ace("unwind_filament", slot, map[string]interface{}{"length": length, "speed": speed, "mode": mode}); text != "" {
 			self.fail(text)
 		}
-		self.fail(self.wait_action("unwinding"))
+		self.fail(self.wait_action(slot, "unwinding"))
 	}
-	self.fail(self.wait_ready(0))
+	self.fail(self.wait_ready(slot, 0))
 	return nil
 }
 
@@ -2200,7 +1945,10 @@ func (self *S1Hub) handle_post_cancel([]interface{}) error {
 func (self *S1Hub) handle_start_print(params []interface{}) error {
 	self.stop_print, self.t_index, self.pending_slot, self.last_error = false, -1, -1, ""
 	self.mapping = nil
-	self.print_with_ace = self.connected() && self.ace_status != nil
+	self.print_with_ace = self.has_ace()
+	self.watch_new_job()
+	self.watch.busy++
+	defer func() { self.watch.busy-- }()
 	if !self.print_with_ace {
 		return nil
 	}
@@ -2216,27 +1964,26 @@ func (self *S1Hub) handle_start_print(params []interface{}) error {
 		}
 	} else if v, ok := self.mapping[0]; ok {
 		slot = v
-	} else if self.filament_present == 1 && self.cur_ace == 0 && self.cur_index >= 0 {
-		slot = self.cur_index
+	} else if self.filament_present == 1 && self.cur_slot >= 0 {
+		slot = self.cur_slot
 	}
 	if slot < 0 {
 		self.print_with_ace = false
 		self.fail(hub_err_parse)
 	}
-	self.fail(self.check_slot(slot/4, slot%4))
-	index := slot % 4
-	if !(self.filament_present == 1 && self.cur_ace == 0 && self.cur_index == index) {
-		self.say("loading slot %d for this print", index+1)
+	self.fail(self.check_slot(slot))
+	if !(self.filament_present == 1 && self.cur_slot == slot) {
+		self.say("loading slot %d for this print", slot+1)
 		if !self.hot() {
 			self.run("M109 S%.0f", hub_start_temp)
 		}
 		self.run("SAVE_GCODE_STATE NAME=S1_HUB")
-		text := self.switch_filament(index)
+		text := self.switch_filament(slot)
 		if text == "" {
-			self.ace("start_feed_assist", map[string]interface{}{"index": index})
-			text = self.sweep_filament(index)
-			self.ace("stop_feed_assist", map[string]interface{}{"index": index})
-			self.wait_ready(20)
+			self.ace("start_feed_assist", slot, nil)
+			text = self.sweep_filament(slot)
+			self.ace("stop_feed_assist", slot, nil)
+			self.wait_ready(slot, 20)
 		}
 		self.run("RESTORE_GCODE_STATE NAME=S1_HUB MOVE=0")
 		self.fail(text)
@@ -2255,23 +2002,7 @@ func (self *S1Hub) handle_pause_print([]interface{}) error {
 // handle_resume_print runs when a paused print goes on.  A change that the
 // pause interrupted is done first.
 func (self *S1Hub) handle_resume_print([]interface{}) error {
-	if !self.print_with_ace {
-		return nil
-	}
-	if self.pending_slot >= 0 {
-		slot := self.pending_slot
-		self.pending_slot = -1
-		self.change_to(slot, true)
-		return nil
-	}
-	self.start_feed_assist()
-	if self.reprint_extrude > 0 && self.filament_present == 1 {
-		self.run("SAVE_GCODE_STATE NAME=S1_HUB")
-		if self.move_e(self.reprint_extrude, hub_load_speed) {
-			self.toolhead().Wait_moves()
-		}
-		self.run("RESTORE_GCODE_STATE NAME=S1_HUB MOVE=0")
-	}
+	self.go_on()
 	return nil
 }
 
@@ -2290,6 +2021,7 @@ func (self *S1Hub) end_job(pull_back bool) {
 		self.ending = false
 		self.print_with_ace = false
 		self.pending_slot = -1
+		self.watch_new_job()
 	}()
 	if !self.print_with_ace {
 		return
@@ -2348,29 +2080,41 @@ func (self *S1Hub) Cmd_T(tool int) error {
 // change_to does the change.  On something the user can put right it pauses
 // the print and remembers the slot, so that going on tries the change again.
 func (self *S1Hub) change_to(slot int, resumed bool) {
+	self.watch.busy++
+	defer func() {
+		self.watch.busy--
+		self.watch_wheel_anew()
+	}()
 	if !self.hot() {
 		self.pending_slot = slot
+		self.leave_part(!resumed)
 		self.pause_on(hub_err_cold)
 		return
 	}
 	if !self.homed("xyz") {
 		self.fail(hub_err_home)
 	}
-	index := slot % 4
-	if text := self.check_slot(slot/4, index); text != "" {
+	if text := self.check_slot(slot); text != "" {
 		self.fail(text)
 	}
-	if self.slot_empty(index) {
-		self.pending_slot = slot
-		self.pause_on(hub_err_empty)
-		return
+	if self.slot_empty(slot) {
+		other := self.refill_for(slot)
+		if other < 0 {
+			self.pending_slot = slot
+			self.leave_part(!resumed)
+			self.pause_on(hub_err_empty)
+			return
+		}
+		self.say("slot %d is empty, taking slot %d with the same filament", slot+1, other+1)
+		self.map_slot(slot, other)
+		slot = other
 	}
-	loaded := self.filament_present == 1 && self.cur_ace == 0 && self.cur_index == index
+	loaded := self.filament_present == 1 && self.cur_slot == slot
 	if loaded && self.t_index > 0 && !resumed {
 		self.start_feed_assist()
 		return
 	}
-	sd, _ := self.printer.Lookup_object("virtual_sdcard", nil).(*VirtualSD)
+	parked := self.parked() && self.is_away()
 	self.run("SAVE_GCODE_STATE NAME=S1_HUB")
 	restored := false
 	restore := func() {
@@ -2380,16 +2124,14 @@ func (self *S1Hub) change_to(slot int, resumed bool) {
 		}
 	}
 	defer restore()
-	// where the file left the nozzle, in the file's own coordinates: the way
-	// back goes through the G-code layer, so the bed map stays applied
-	gcode_pos := self.gcode_position()
+	self.leave_part(!resumed)
 	fan := self.fan_value() * 255
 
 	self.stop_feed_assist()
 	if !loaded {
 		self.move_e(-self.retract_before, 40.0)
 	}
-	if lift := math.Min(hub_change_lift, self.z_max-self.toolhead().Get_position()[2]); lift > 0.01 {
+	if lift := math.Min(hub_change_lift, self.z_max-self.toolhead().Get_position()[2]); lift > 0.01 && !parked {
 		self.run("G91\nG1 Z%.3f F600\nG90", lift)
 	}
 	text := ""
@@ -2400,18 +2142,18 @@ func (self *S1Hub) change_to(slot int, resumed bool) {
 		if self.filament_present == 1 {
 			self.move_to_impact_position()
 		}
-		text = self.switch_filament(index)
+		text = self.switch_filament(slot)
 	}
 	if text == "" {
-		self.ace("start_feed_assist", map[string]interface{}{"index": index})
-		text = self.sweep_filament(index)
+		self.ace("start_feed_assist", slot, nil)
+		text = self.sweep_filament(slot)
 		if text == "" && !self.stopped() {
 			// Hot, full, over the waste chute, and the ACE pushes along: the
 			// place for a test that was asked for (extras_s1_flow.go).
 			self.printer.Send_event("s1_hub:nozzle_filled", nil)
 		}
-		self.ace("stop_feed_assist", map[string]interface{}{"index": index})
-		self.wait_ready(20)
+		self.ace("stop_feed_assist", slot, nil)
+		self.wait_ready(slot, 20)
 	}
 	self.set_fan(fan)
 	if text == hub_err_stopped || self.stopped() {
@@ -2426,21 +2168,8 @@ func (self *S1Hub) change_to(slot int, resumed bool) {
 	self.start_feed_assist()
 
 	// Back to work: straight to where the file goes next, then down.
+	self.last_error = ""
 	self.need("WIPE_EXIT")
 	self.run("G90\nWIPE_EXIT")
-	x, y := 0., 0.
-	has_x, has_y := false, false
-	if sd != nil && !resumed {
-		x, y, has_x, has_y = hub_next_xy(sd.File_path(), int64(sd.Next_file_position))
-	}
-	if len(gcode_pos) >= 3 {
-		if !has_x {
-			x = gcode_pos[0]
-		}
-		if !has_y {
-			y = gcode_pos[1]
-		}
-		self.run("G90\nG1 X%.3f Y%.3f F12000\nG1 Z%.3f F600", x, y, gcode_pos[2])
-	}
-	self.toolhead().Wait_moves()
+	self.back_to_part()
 }

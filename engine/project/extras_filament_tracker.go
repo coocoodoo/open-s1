@@ -212,6 +212,16 @@ func (self *FilamentTracker) Get_detection_length() float64 {
 	return self.trackerStatus.Detection_length
 }
 
+// wheel_length is what went past the wheel, in mm.  A config that does not
+// say how much one pulse is gets the value the printer's own config has.
+func (self *FilamentTracker) wheel_length() float64 {
+	per := self.length_per_pulse
+	if per <= 0 {
+		per = 1.865
+	}
+	return float64(self.trackerStatus.Encoder_pulse) * per
+}
+
 func (self *FilamentTracker) StartPosRecord(label string) {
 	self.lastPosMap[label] = self.trackerStatus.Detection_length
 }

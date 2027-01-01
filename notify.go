@@ -508,7 +508,7 @@ func haRequest(c NotifyConfig, m Notice, picture []byte) (*http.Request, error) 
 	if ip := getLocalIP(); ip != "" {
 		msg["url"] = "http://" + ip
 		if picture != nil { // an automation has no use for a picture itself, only for its address. The time keeps an older one out
-			msg["image"] = fmt.Sprintf("http://%s%s?t=%d", ip, notifyPicturePath, time.Now().UnixMilli())
+			msg["image"] = fmt.Sprintf("http://%s%s?t=%d&pass=%s", ip, notifyPicturePath, time.Now().UnixMilli(), picturePass)
 		}
 	}
 	b, err := json.Marshal(msg)

@@ -128,12 +128,22 @@ var webControls = []string{
 	`toggleLED()`,
 	`toggleTheme()`,
 	`uploadOTAFile(this.files)`,
+	`addPause()`,
+	`addDialogPause()`,
+	`setAccess(false)`,
+	`setAccess(true)`,
+	`logout()`,
+	`saveBackup()`,
+	`restoreBackup(this)`,
+	`saveFailureAI()`,
 	`zAdjust(-0.01)`,
 	`zAdjust(-0.05)`,
 	`zAdjust(0.01)`,
 	`zAdjust(0.05)`,
 	`jobAction('/printer/print/pause','Pausing')`,
 	`jobAction('/printer/print/resume','Resuming')`,
+	`openLater()`, `addToQueue()`, `planLater()`, `openUnclog()`, `startUnclog()`, `stopUnclog()`,
+	`saveExtras()`, `setPIN()`, `dropPIN()`, `lockScreen()`, `openDoor()`, `closeDoor()`, `forgetDoor()`, `saveDoorServer()`,
 }
 
 func webSource(t *testing.T, name string) string {
@@ -147,7 +157,7 @@ func webSource(t *testing.T, name string) string {
 
 func TestWebPageKeepsEveryControlAndHasNoLooseEnds(t *testing.T) {
 	page := webSource(t, "index.html")
-	js := webSource(t, "viewer3d.js") + "\n" + webSource(t, "app.js") + "\n" + webSource(t, "device.js") + "\n" + webSource(t, "library.js") + "\n" + webSource(t, "calibrate.js")
+	js := webSource(t, "viewer3d.js") + "\n" + webSource(t, "app.js") + "\n" + webSource(t, "access.js") + "\n" + webSource(t, "device.js") + "\n" + webSource(t, "library.js") + "\n" + webSource(t, "more.js") + "\n" + webSource(t, "calibrate.js")
 
 	for _, c := range webControls {
 		if !strings.Contains(page, `"`+c+`"`) {
