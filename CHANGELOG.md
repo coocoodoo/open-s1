@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.5.2 (2027-01-01)
+
+**Critical fix.** The printer could keep the wrong material for a slot, and a flow test or a print would then use the wrong
+temperature. If you changed a material on the touchscreen before, look at the slots once more. This version also holds
+the critical fixes of 1.5.1 for the open engine; update the engine's files too if you have not yet.
+
+- **Fixed: the material of a slot did not change on the touchscreen.** Tapping PETG at the top only showed the PETG
+  materials, and Save kept the old one, for example PLA, with the new colour. Now the tap chooses PETG, and the row
+  below is for special kinds such as PETG-CF. The web page did not have this fault.
+
 ## 1.5.1 (2027-01-01)
 
 **Critical fix if you print with the open engine.** It could stop a print that was fine, again and again. Update Open S1

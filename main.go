@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-const OpenS1Version = "1.5.1"
+const OpenS1Version = "1.5.2"
 
 //go:embed web/*
 var webFS embed.FS

@@ -11,6 +11,7 @@ import (
 type slotEdit struct {
 	slot  int // AceSlot.Index
 	kind  string
+	was   string // the material before anything was tapped
 	group int
 	color [3]int
 }
@@ -21,8 +22,22 @@ func (a *TouchApp) editSlot(sl AceSlot) {
 		return
 	}
 	_, g := kindOf(sl.Type)
-	a.edit = &slotEdit{slot: sl.Index, kind: sl.Type, group: max(g, 0), color: sl.Color}
+	a.edit = &slotEdit{slot: sl.Index, kind: sl.Type, was: sl.Type, group: max(g, 0), color: sl.Color}
 	a.open("filament", "slot")
+}
+
+// pickGroup shows the materials of a group and chooses its plain one. Only showing them was a trap:
+// with "PETG" lit at the top, Save kept the PLA from before. "Other" has no plain one.
+func (e *slotEdit) pickGroup(i int) {
+	if e.group == i {
+		return
+	}
+	e.group = i
+	if _, g := kindOf(e.was); g == i {
+		e.kind = e.was
+	} else if e.kind = ""; filamentGroups[i].Name != "Other" {
+		e.kind = filamentGroups[i].Kinds[0].Name
+	}
 }
 
 func (a *TouchApp) pageSlot(f *touchFrame) {
@@ -33,7 +48,7 @@ func (a *TouchApp) pageSlot(f *touchFrame) {
 		e = a.edit
 		if sl, ok := findSlot(f.st, at); ok {
 			_, g := kindOf(sl.Type)
-			e.slot, e.kind, e.group, e.color = sl.Index, sl.Type, max(g, 0), sl.Color
+			e.slot, e.kind, e.was, e.group, e.color = sl.Index, sl.Type, sl.Type, max(g, 0), sl.Color
 		}
 	}
 	a.header(fmt.Sprintf("What is in slot %d", e.slot+1), a.toFilament)
@@ -78,7 +93,7 @@ func (a *TouchApp) pageSlot(f *touchFrame) {
 	for i, g := range filamentGroups {
 		names[i] = g.Name
 	}
-	a.segments(Rect{x0, 70, w, 44}, "s_g", names, e.group, func(i int) { e.group = i })
+	a.segments(Rect{x0, 70, w, 44}, "s_g", names, e.group, e.pickGroup)
 	bw := (w - 3*gap) / 4
 	for i, k := range filamentGroups[e.group].Kinds {
 		look, k := btnPlain, k

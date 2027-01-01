@@ -218,7 +218,12 @@ func TestSettingASlotOnTheTouchscreen(t *testing.T) {
 	if a.sub != "slot" || a.edit == nil || a.edit.slot != 1 || a.edit.kind != "ABS" || a.edit.group != 2 {
 		t.Fatalf("%s %+v", a.sub, a.edit)
 	}
-	tap("s_g0")
+	// A group at the top chooses its plain material, and the one from before comes back with its group.
+	for _, c := range []struct{ id, kind string }{{"s_g1", "PETG"}, {"s_g3", ""}, {"s_g2", "ABS"}, {"s_g0", "PLA"}} {
+		if tap(c.id); a.edit.kind != c.kind {
+			t.Fatalf("%s chose %q, want %q", c.id, a.edit.kind, c.kind)
+		}
+	}
 	tap("s_k2")
 	tap("s_c20")
 	tap("s_save")
