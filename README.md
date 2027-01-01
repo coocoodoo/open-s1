@@ -112,7 +112,7 @@ You need a Kobra S1 that is already connected to your Wi-Fi, and a USB stick. Do
 [latest release](../../releases) and follow [docs/INSTALL.md](docs/INSTALL.md). Keep `Restore_Stock_KS1.swu` at hand:
 it brings the stock interface back, even without Wi-Fi.
 
-The current version is **1.5.0**, of 2026-12-31. [CHANGELOG.md](CHANGELOG.md) lists every version with its
+The current version is **1.5.1**, of 2027-01-01. [CHANGELOG.md](CHANGELOG.md) lists every version with its
 date and what changed.
 
 Developed against stock firmware 2.7.3.7. Other models and firmware versions are untested. The installer does not

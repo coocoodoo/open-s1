@@ -759,6 +759,9 @@ func (self *S1Hub) Get_status(eventtime float64) map[string]interface{} {
 			"filament_model": model,
 			"enable_rfid":    int(hub_num(st["enable_rfid"])),
 			"keystate":       int(hub_num(st["keystate"])),
+			// how often and for how long it has been pushing for the extruder
+			"feed_assist_count": hub_num(st["feed_assist_count"]),
+			"cont_assist_time":  hub_num(st["cont_assist_time"]),
 		})
 	}
 	ext_status := "ready"

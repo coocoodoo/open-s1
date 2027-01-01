@@ -441,6 +441,7 @@ func (kc *KlipperClient) pollOnce() {
 		"motion_report":              nil,
 		"idle_timeout":               nil,
 		"filament_hub":               nil,
+		// Never "filament_tracker": Anycubic's engine has one too, and dies when asked for it.
 	}
 
 	// Only request objects actually reported by gklib if we have objects/list

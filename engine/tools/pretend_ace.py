@@ -254,6 +254,7 @@ class Ace:
         self.number, self.slots, self.path = number, slots, path
         self.world, self.log = world, log
         self.drop = int(os.environ.get("ACE_DROP") or 0)
+        self.push = 0.0
         self.assist_busy = (os.environ.get("ACE_ASSIST") or "busy") != "ready"
         self.action = None  # {"name", "index", "speed", "left"}
         self.dryer = {"status": "stop", "target_temp": 0, "duration": 0, "remain_time": 0}
@@ -306,7 +307,7 @@ class Ace:
                           "colors": [s["color"] + [255]] if s else [], "icon_type": 0, "remain": 80 if s else 0})
         return {"status": "busy" if busy else "ready", "action": self.action["name"] if busy else "",
                 "temp": int(self.temp), "humidity": 31, "enable_rfid": self.rfid, "dryer_status": dict(self.dryer),
-                "feed_assist_count": 0, "cont_assist_time": 0.0, "slots": slots, "keystate": 0}
+                "feed_assist_count": 0, "cont_assist_time": round(self.push, 1), "slots": slots, "keystate": 0}
 
     # ---- requests -------------------------------------------------------
     def read(self, now):
@@ -403,6 +404,12 @@ class Ace:
 
     # ---- time -----------------------------------------------------------
     def tick(self, now, dt):
+        # helping the extruder it pushes in short bursts, and without a break when nothing moves
+        if self.action and self.action["name"] == "assisting":
+            stuck = self.path.stuck_after is not None and self.path.pushed_out >= self.path.stuck_after
+            self.push = self.push + dt if stuck else (self.push + dt) % 1.5
+        else:
+            self.push = 0.0
         if self.new_spool:
             slot, wait = self.new_spool
             if self.path.tail(slot) > self.path.switch:

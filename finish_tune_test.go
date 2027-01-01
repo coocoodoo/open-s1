@@ -266,7 +266,7 @@ func TestTheTunePlaysWhileThePrintWaitsAtItsEnd(t *testing.T) {
 		waitFor(t, "the tune", func() bool { return tunes() == 1 })
 		waitFor(t, "the end of it", func() bool { return strings.HasSuffix(eng.sent(), "M104 S0") && !srv.tuneRuns() })
 		if tighten {
-			sentInOrder(t, eng.sent(), "CUT_FILAMENT", "NAME=opens1_tune\n", strokeGcode(0, parkStrokes))
+			sentInOrder(t, eng.sent(), "CUT_FILAMENT", "NAME=opens1_tune\n", parkedSlot1)
 		} else {
 			sentInOrder(t, eng.sent(), "G1 E-4 ", "NAME=opens1_tune\n", "G1 E4 ")
 		}

@@ -25,6 +25,8 @@ type mockGklib struct {
 	ln       net.Listener
 	mu       sync.Mutex
 	commands []string
+	polls    int
+	died     bool
 }
 
 func startMockGklib(t *testing.T) *mockGklib {
@@ -69,9 +71,20 @@ func (m *mockGklib) handleConn(c net.Conn) {
 			}
 		case "objects/list":
 			result = map[string]any{
-				"objects": []string{"webhooks", "extruder", "heater_bed", "toolhead", "print_stats", "virtual_sdcard", "bed_mesh"},
+				"objects": []string{"webhooks", "extruder", "heater_bed", "toolhead", "print_stats", "virtual_sdcard", "bed_mesh", "filament_tracker"},
 			}
 		case "objects/query":
+			// Anycubic's engine lists the tracker and dies when asked for it, seen on the printer.
+			objs, _ := req.Params["objects"].(map[string]any)
+			_, tracker := objs["filament_tracker"]
+			m.mu.Lock()
+			m.polls++
+			m.died = m.died || tracker
+			died := m.died
+			m.mu.Unlock()
+			if died {
+				return
+			}
 			result = map[string]any{
 				"eventtime": 123.4,
 				"status": map[string]any{
@@ -110,6 +123,30 @@ func (m *mockGklib) lastCmd() string {
 		return ""
 	}
 	return m.commands[len(m.commands)-1]
+}
+
+func TestThePollDoesNotKillAnycubicsEngine(t *testing.T) {
+	mock := startMockGklib(t)
+	defer mock.ln.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	kc := NewKlipperClient("tcp://" + mock.ln.Addr().String())
+	kc.Start(ctx)
+	for end := time.Now().Add(8 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		mock.mu.Lock()
+		polls, died := mock.polls, mock.died
+		mock.mu.Unlock()
+		if died {
+			t.Fatal("the engine was asked for its filament tracker")
+		}
+		ps, _ := kc.GetStatusSnapshot()["print_stats"].(map[string]any)
+		if polls >= 3 && ps["state"] == "standby" {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("no state after %d polls", polls)
+		}
+	}
 }
 
 func TestOpenS1MoonrakerAndOrcaSlicerFlow(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,23 +21,85 @@ import (
 // The engine pulls back 850 mm in one go, so more than 200 mm end up in loose turns, which slip off
 // the spool and get caught on the others. A stroke forward pulls the turns tight.
 //
-// So unloadSlot pulls back in short pieces with a stroke forward after each, and no more than a few
-// centimetres are ever loose. It goes from the toolhead to shortly before the sensor in the tube that
-// all slots share (573 mm). The rest is left to the engine, which then knows that nothing is loaded,
-// and parks the tip 300 mm before that sensor. parkStrokes take up what that leaves loose.
+// Why: one motor drives the filament and, through rubber rollers, the edge of the spool. The edge goes
+// as far as the filament, but the filament lies further in, so less of it is wound up, and the emptier
+// the spool is, the more stays loose. No command turns the spool alone.
+//
+// So unloadSlot pulls back in long pieces, and after each a stroke forward takes up just what is loose
+// by then. A turn hangs over the edge when a good 300 mm are pulled in one go, however full the spool is:
+// a fuller one leaves less loose, but has less room for it. See windBack. It goes from the toolhead to
+// shortly before the sensor in the tube that all slots share (573 mm). The rest is left to the engine,
+// which then knows that nothing is loaded, and parks the tip 300 mm before that sensor.
 //
 // longStrokes are for filament that the engine pulled back by itself. Pulling back again loosens only
-// a part of the length, so they get shorter and shorter. Both kinds together are zero: the tip ends
-// where the engine parked it. They pass the place where the tubes meet, so nothing else may be loaded,
-// and end well before the toolhead (880 mm).
-var (
-	unloadPieces = []int{80, -200, 80, -200, 80, -200, 80, -200, 80}
-	parkStrokes  = []int{100, -150, 50}
-	longStrokes  = []int{450, -450, 200, -200, 80, -130, 50}
-)
+// a part of the length, so they get shorter and shorter. Together they are zero: the tip ends where the
+// engine parked it. They pass the place where the tubes meet, so nothing else may be loaded, and end well
+// before the toolhead (880 mm).
+var longStrokes = []int{450, -450, 200, -200, 80, -130, 50}
 
 const (
-	slackSpeed = 40 // mm/s
+	windSpeed   = 80   // mm/s
+	windWay     = 400  // mm to go back before the engine takes over
+	windMost    = 340  // mm in one go, like the engine's own pull, which stays inside the edge
+	windEngine  = 348  // mm, what the engine pulls back after that
+	windFirst   = 80   // mm, the first stroke forward: the tip has just left the toolhead
+	windAhead   = 150  // mm the tip may stand before its parking place, well away from the other slots' way
+	windMore    = 1.1  // a stroke forward is that much longer than what should be loose
+	windUnknown = 0.32 // share that stays loose when nobody has said how much is on the spool
+)
+
+// looseShare is how much of a pulled length stays loose on a 1 kg spool with that much on it, with a
+// bit to spare. On 2026-12-27 it was 17 to 26 % on a spool that was a good half full.
+func looseShare(grams float64) float64 {
+	const edge, full, core = 100.0, 90.0, 48.0 // mm
+	r := math.Sqrt(core*core + (full*full-core*core)*clampF(grams/fullSpool, 0, 1))
+	return 1 - r/edge + 0.05
+}
+
+// windBack plans the way back from the toolhead for a spool that leaves this share of a pull loose:
+// the strokes up to where the engine takes over, and those after it.
+func windBack(share float64) (pieces, park []int) {
+	takeUp := func(loose float64) int { return int(math.Ceil(loose * windMore)) }
+	start := 30 + 150*share // of leaving the toolhead
+	for n := 2; n <= 12; n++ {
+		for pull := windMost / 2; pull <= windMost; pull++ {
+			first := min(takeUp(start), windFirst)
+			pieces, loose, at := []int{first}, math.Max(0, start-float64(first)), first
+			for i := 0; i < n; i++ {
+				loose += float64(pull) * share
+				back := takeUp(loose)
+				pieces, loose, at = append(pieces, -pull, back), 0, at-pull+back
+			}
+			if at > -windWay {
+				continue
+			}
+			pieces[len(pieces)-2] += -windWay - at // the last pull is a little shorter
+			park = []int{takeUp(windEngine * share)}
+			if over := park[0] - windAhead; over > 0 {
+				again := takeUp(float64(over) * share)
+				for park[0]-over+again > windAhead {
+					over += 10
+					again = takeUp(float64(over) * share)
+				}
+				park = append(park, -over, again)
+			}
+			return pieces, park
+		}
+	}
+	return windBack(windUnknown) // not for any share there is
+}
+
+// windFor is the plan for the spool in a slot.
+func (s *OpenS1Server) windFor(slot int) (pieces, park []int) {
+	share := windUnknown
+	if g, ok := s.spools.left(strconv.Itoa(slot)); ok {
+		share = looseShare(g)
+	}
+	return windBack(share)
+}
+
+const (
+	slackSpeed = 40 // mm/s, for longStrokes
 	slackCalm  = 4  // seconds without anything going on before a spool is touched
 )
 
@@ -145,7 +208,7 @@ func (s *OpenS1Server) tickSlack() {
 				_ = s.panicked("Rolling up the spool", r)
 			}
 		}()
-		s.rollUp(slot, longStrokes)
+		s.rollUp(slot, longStrokes, slackSpeed)
 		s.prep.finish(nil)
 	}()
 }
@@ -158,13 +221,13 @@ func pathFree(st map[string]any) bool {
 
 // rollUp pulls the loose turns of a spool tight. Nothing may be loaded. A loop is no reason to let
 // anything else fail, so problems only go to the log.
-func (s *OpenS1Server) rollUp(slot int, strokes []int) {
+func (s *OpenS1Server) rollUp(slot int, strokes []int, speed int) {
 	if !s.settings.Get().TightenSpool {
 		return
 	}
 	err := s.waitSlotReady(slot)
 	if err == nil {
-		err = s.klipper.RunGcode(strokeGcode(slot, strokes)) // one script, so that nothing gets in between
+		err = s.klipper.RunGcode(strokeGcode(slot, strokes, speed)) // one script, so that nothing gets in between
 	}
 	s.slack.done(slot)
 	if err != nil {
@@ -174,13 +237,13 @@ func (s *OpenS1Server) rollUp(slot int, strokes []int) {
 	log.Printf("[spool] slot %d rolled up", slot+1)
 }
 
-func strokeGcode(slot int, strokes []int) string {
+func strokeGcode(slot int, strokes []int, speed int) string {
 	var b strings.Builder
 	for _, mm := range strokes {
 		if mm > 0 {
-			fmt.Fprintf(&b, "TEST_HUB ACTION=14 COUNT=1 %s LENGTH=%d SPEED=%d\n", slotID(slot), mm, slackSpeed)
+			fmt.Fprintf(&b, "TEST_HUB ACTION=14 COUNT=1 %s LENGTH=%d SPEED=%d\n", slotID(slot), mm, speed)
 		} else {
-			fmt.Fprintf(&b, "TEST_HUB ACTION=15 COUNT=1 %s LENGTH=%d SPEED=%d MODE=0\n", slotID(slot), -mm, slackSpeed)
+			fmt.Fprintf(&b, "TEST_HUB ACTION=15 COUNT=1 %s LENGTH=%d SPEED=%d MODE=0\n", slotID(slot), -mm, speed)
 		}
 	}
 	return strings.TrimSpace(b.String())
@@ -214,14 +277,15 @@ func (s *OpenS1Server) unloadSlotAnd(slot int, out func()) error {
 	}
 	out()
 	engine += " CUT=0" // done already
-	if err := s.klipper.RunGcode(strokeGcode(slot, unloadPieces) + "\n" + engine); err != nil {
+	pieces, park := s.windFor(slot)
+	if err := s.klipper.RunGcode(strokeGcode(slot, pieces, windSpeed) + "\n" + engine); err != nil {
 		log.Printf("[spool] slot %d: the engine pulls back the rest: %v", slot+1, err)
 		if err := s.klipper.RunGcode(engine); err != nil {
 			return err
 		}
 	}
 	if s.currentSlot(s.poll()) != slot {
-		s.rollUp(slot, parkStrokes)
+		s.rollUp(slot, park, windSpeed)
 	}
 	return nil
 }

@@ -13,44 +13,121 @@ func watch_hub() *S1Hub {
 	return hub
 }
 
+// wheel_print feeds the check with a print: a stretch of mm at a speed, with the
+// wheel turning by its share.  It says after how many mm the alarm came, or -1.
+type wheel_print struct {
+	hub           *S1Hub
+	now, e, wheel float64
+}
+
+func (p *wheel_print) run(mm, share, speed float64) float64 {
+	for done := 0.; done < mm; done += 2 {
+		if p.hub.watch_wheel(p.now, p.e, p.wheel) {
+			return done
+		}
+		p.e += 2
+		p.wheel += 2 * share
+		p.now += 2 / speed
+	}
+	return -1
+}
+
 func TestTheWheelTellsAStuckSpool(t *testing.T) {
+	for _, share := range []float64{0.35, 0.5, 1, 1.3} {
+		p := &wheel_print{hub: watch_hub(), e: 100, wheel: 5000}
+		if at := p.run(1000, share, 5); at >= 0 {
+			t.Fatalf("%g: a spool that turns well is stuck after %g mm", share, at)
+		}
+		if at := p.run(900, 0, 5); at < 440 || at > 620 {
+			t.Fatalf("%g: a spool that stands still was noticed after %g mm", share, at)
+		}
+		if at := p.run(1000, 0, 5); at >= 0 {
+			t.Fatalf("%g: resumed, and the same alarm again after %g mm", share, at)
+		}
+		p.run(1000, share, 5)
+		if at := p.run(900, 0, 6); at < 0 {
+			t.Fatalf("%g: the wheel has proven itself again, and a stuck spool is not noticed", share)
+		}
+	}
+}
+
+// A wheel that never turns proves nothing, nor does one that slips.
+func TestAWheelThatProvesNothing(t *testing.T) {
+	for _, share := range []float64{0, 0.05, 0.1, 0.2} {
+		p := &wheel_print{hub: watch_hub()}
+		if at := p.run(1000, share, 5); at >= 0 {
+			t.Fatalf("a wheel that turns by %g raised the alarm after %g mm", share, at)
+		}
+		if at := p.run(1000, 0, 5); at >= 0 {
+			t.Fatalf("a wheel that turned by %g and stands raised the alarm after %g mm", share, at)
+		}
+	}
+	p := &wheel_print{hub: watch_hub()}
+	p.hub.settings["wheel_proven"] = 1 // kept by a version before this one
+	p.hub.watch_new_job()
+	for i := 0; i < 400; i++ {
+		if at := p.run(20, []float64{0.9, 0.8, 0.7, 0, 0, 0, 0.05, 0.9, 0, 0.1}[i%10], 5); at >= 0 {
+			t.Fatal("a wheel that slips now and then raised the alarm")
+		}
+	}
+}
+
+// Seen on a real printer: the wheel follows a fast print and stands in a slow one.
+func TestTheWheelStandsWhenItIsSlow(t *testing.T) {
+	p := &wheel_print{hub: watch_hub()}
+	for i := 0; i < 5; i++ {
+		if at := p.run(600, 0.5, 6); at >= 0 {
+			t.Fatalf("fast: alarm after %g mm", at)
+		}
+		if at := p.run(300, 0, 1.7); at >= 0 {
+			t.Fatalf("slow: alarm after %g mm", at)
+		}
+	}
+	p.run(600, 0.5, 6)
+	if at := p.run(900, 0, 6.5); at < 0 {
+		t.Fatal("a jam at a speed at which the wheel has proven itself is not noticed")
+	}
+}
+
+// What the wheel really showed of 12 m of silk PLA on 2026-12-31, in tenths of
+// every 40 mm.  The print was fine from its first line to its last.
+func TestAWheelOnARealPrinter(t *testing.T) {
+	const shown = "" +
+		"900000000000000000000000000000000000000000000000000000100000003000000000011" +
+		"300100000020000004001253426100162866516715533996248999289996776992169987889" +
+		"998999999999859899999981618996298975969795039895098936899866799961005200004" +
+		"100013000205000100042434307773864340141106644666646888516636776686677268895"
+	p := &wheel_print{hub: watch_hub()}
+	for i, c := range shown {
+		if at := p.run(40, float64(c-'0')/10, 2); at >= 0 {
+			t.Fatalf("false alarm after %d mm", i*40)
+		}
+	}
+}
+
+func TestTheAcePushesInVain(t *testing.T) {
 	hub := watch_hub()
-	e, wheel := 100., 5000.
-	// print moves the extruder on in small steps, with retractions, and the
-	// wheel by its share of it; it says after how many mm the alarm came.
-	print := func(mm float64, share float64) float64 {
-		for done := 0.; done < mm; done += 2 {
-			if hub.watch_wheel(e, wheel) {
-				return done
-			}
-			e += 2
-			wheel += 2 * share
-			if math.Mod(done, 20) == 0 {
-				hub.watch_wheel(e-0.8, wheel+0.8*share)
-				wheel += 1.6 * share
+	push := func(from, to, wheel, turns float64) (alarms int) {
+		for s := from; s <= to; s += 0.5 {
+			if hub.watch_push(s, wheel+(s-from)*turns) {
+				alarms++
 			}
 		}
-		return -1
+		return alarms
 	}
-	if at := print(1000, 1); at >= 0 {
-		t.Fatalf("a spool that turns well is stuck after %g mm", at)
+	for i := 0.; i < 50; i++ { // short bursts, and the wheel stands all the time
+		if push(0, 4, 100, 0) != 0 {
+			t.Fatal("a burst is an alarm")
+		}
 	}
-	if at := print(400, 0.5); at >= 0 {
-		t.Fatalf("a wheel that slips now and then is stuck after %g mm", at)
+	if push(0, 60, 100, 2) != 0 {
+		t.Fatal("a long push is an alarm, and the filament moves")
 	}
-	at := print(400, 0)
-	if at < 60 || at > 130 {
-		t.Fatalf("a spool that stands still was noticed after %g mm", at)
+	if n := push(0, 60, 300, 0); n != 1 {
+		t.Fatalf("a stuck spool made %d alarms", n)
 	}
-	hub.watch_wheel_anew() // the print was paused and goes on
-	if at := print(400, 1); at >= 0 {
-		t.Fatalf("free again, and stuck after %g mm", at)
-	}
-
-	// a wheel that never turns proves nothing
-	hub = watch_hub()
-	if at := print(1000, 0); at >= 0 {
-		t.Fatalf("a wheel that does not turn at all raised the alarm after %g mm", at)
+	if n := push(0, 60, 300, 0); n != 1 {
+		t.Fatalf("still stuck after going on, and %d alarms", n)
 	}
 }
 

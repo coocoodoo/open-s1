@@ -39,6 +39,7 @@ type pausePlan struct {
 	data    pauseData
 	started bool // the print of this list has been seen running
 	near    bool // somebody looks often, because the layer is close
+	waits   int  // looks at a layer that was reached while the print had not stopped yet
 	why     string
 }
 
@@ -275,8 +276,17 @@ func (s *OpenS1Server) reachedLayer(layer int, paused bool) {
 	if len(p.data.Layers) == 0 || p.data.Layers[0] > layer {
 		return
 	}
+	now := p.data.Layers[len(cleanBelow(p.data.Layers, layer))-1] == layer
+	if now && !paused && p.waits < stopsWithin {
+		// The engine says the next layer as soon as it reads it, and stands still some seconds later.
+		// Seen on the printer on 2026-12-31: the layer was crossed off, and when the print stood for
+		// the camera nobody looked, no screen said why, and it did not go on by itself.
+		p.waits++
+		return
+	}
+	p.waits = 0
 	switch {
-	case !paused || p.data.Layers[len(cleanBelow(p.data.Layers, layer))-1] != layer:
+	case !paused || !now:
 	case layer == 2 && p.data.Check:
 		p.why, p.data.Looking = checkingText, true
 		s.klipper.pauseAsked.Store(time.Now().UnixNano())
@@ -289,6 +299,8 @@ func (s *OpenS1Server) reachedLayer(layer int, paused bool) {
 	p.data.Layers = cleanLayers(p.data.Layers, layer)
 	p.saveLocked()
 }
+
+const stopsWithin = 60 // seconds
 
 func cleanBelow(layers []int, upTo int) []int {
 	n := 0

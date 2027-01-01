@@ -11,8 +11,10 @@ import (
 )
 
 var (
-	rolledUpSlot1 = strokeGcode(0, longStrokes)
-	inPieces      = strokeGcode(0, unloadPieces) + "\nUNWIND_FILAMENT ID=0 INDEX=0 CUT=0"
+	rolledUpSlot1          = strokeGcode(0, longStrokes, slackSpeed)
+	usualPieces, usualPark = windBack(windUnknown)
+	inPieces               = strokeGcode(0, usualPieces, windSpeed) + "\nUNWIND_FILAMENT ID=0 INDEX=0 CUT=0"
+	parkedSlot1            = strokeGcode(0, usualPark, windSpeed)
 )
 
 func setSlot(srv *OpenS1Server, eng *fakeEngine, slot int, status string) {
@@ -43,7 +45,7 @@ func TestUnloadingInPieces(t *testing.T) {
 	if n := waitTask(t, srv); !n.OK || n.Text != "PLA is back in slot 1." {
 		t.Errorf("%+v", n)
 	}
-	sentInOrder(t, eng.sent(), "M104 S220", "CUT_FILAMENT", "G1 E-25 F300\nTEST_HUB ACTION=15 COUNT=1 ID=0 INDEX=0 LENGTH=150 SPEED=20", inPieces, strokeGcode(0, parkStrokes), "M104 S0")
+	sentInOrder(t, eng.sent(), "M104 S220", "CUT_FILAMENT", "G1 E-25 F300\nTEST_HUB ACTION=15 COUNT=1 ID=0 INDEX=0 LENGTH=150 SPEED=20", inPieces, parkedSlot1, "M104 S0")
 
 	// Loading another slot first takes out the old one, whose spool then stands there for the whole print.
 	setHub(srv, eng, "0-0", 1)
@@ -51,7 +53,7 @@ func TestUnloadingInPieces(t *testing.T) {
 	if n := waitTask(t, srv); !n.OK {
 		t.Errorf("%+v", n)
 	}
-	sentInOrder(t, eng.sent(), inPieces, strokeGcode(0, parkStrokes), "FEED_FILAMENT ID=0 INDEX=1")
+	sentInOrder(t, eng.sent(), inPieces, parkedSlot1, "FEED_FILAMENT ID=0 INDEX=1")
 }
 
 // Whatever goes wrong with the pieces, the engine still gets the filament out.
@@ -160,7 +162,7 @@ func TestUnloadingAfterAPrint(t *testing.T) {
 	}
 	tick(0.98, at+70)
 	waitFor(t, "the filament", func() bool { return strings.HasSuffix(eng.sent(), "M104 S0") })
-	sentInOrder(t, eng.sent(), "CUT_FILAMENT", inPieces, strokeGcode(0, parkStrokes), "M104 S0")
+	sentInOrder(t, eng.sent(), "CUT_FILAMENT", inPieces, parkedSlot1, "M104 S0")
 	tick(0.98, at+80)
 	if n := strings.Count(eng.sent(), "CUT_FILAMENT"); n != 1 {
 		t.Errorf("cut %d times", n)
@@ -245,7 +247,7 @@ func TestLoopAfterAPrint(t *testing.T) {
 	}
 	setHub(srv, eng, "", 0)
 	look(10)
-	if !strings.Contains(eng.sent(), strokeGcode(1, longStrokes)) {
+	if !strings.Contains(eng.sent(), strokeGcode(1, longStrokes, slackSpeed)) {
 		t.Errorf("slot 2 was not rolled up:\n%s", eng.sent())
 	}
 }
@@ -268,24 +270,67 @@ func TestStrokesKeepTheSpoolTight(t *testing.T) {
 		}
 		return at, loose, most
 	}
-	for _, share := range []float64{0.17, 0.26, 0.35} {
-		at, loose, most := run("pieces", unloadPieces, -125, 30+150*share, share)
-		if at > shared+100 || at < shared {
-			t.Errorf("the engine takes over at %d mm", at)
+	type spool struct{ told, grams float64 }
+	spools := []spool{{-1, 1000}, {-1, 700}, {-1, 400}}
+	for g := 20.0; g <= 1000; g += 20 {
+		spools = append(spools, spool{g, g}, spool{g * 1.15, g}, spool{g * 0.85, g})
+	}
+	for _, sp := range spools {
+		share, told := looseShare(sp.grams)-0.05, windUnknown
+		if sp.told >= 0 {
+			told = looseShare(sp.told)
+		}
+		pieces, park := windBack(told)
+		at, loose, most := run("pieces", pieces, -125, 30+150*share, share)
+		if at != -125-windWay {
+			t.Errorf("%+v: the engine takes over at %d mm", sp, at)
 		}
 		loose += float64(at-shared+300) * share
-		if most = math.Max(most, loose); most > 135 {
-			t.Errorf("%.0f %%: up to %.0f mm loose", share*100, most)
+		// A turn hangs over the edge when it is longer than this, and nothing helps for the engine's own pull.
+		most = math.Max(most, loose)
+		if room := math.Pi * 100 * share; most > room*1.25+12 {
+			t.Errorf("%+v: up to %.0f mm loose, there is room for %.0f", sp, most, room)
 		}
-		if at, loose, _ = run("park", parkStrokes, shared-300, loose, share); at != shared-300 || loose > 25 {
-			t.Errorf("%.0f %%: parked at %d mm with %.0f mm loose", share*100, at, loose)
+		if at, loose, _ = run("park", park, shared-300, loose, share); at < shared-300 || at > shared-300+150 || loose > 12 {
+			t.Errorf("%+v: parked at %d mm with %.0f mm loose", sp, at, loose)
 		}
-		if at, loose, _ = run("long", longStrokes, shared-300, 850*share, share); at != shared-300 || loose > 10 {
-			t.Errorf("%.0f %%: after the engine: at %d mm with %.0f mm loose", share*100, at, loose)
+		if at, _, _ = run("long", longStrokes, at, 850*share, share); at > shared-300+150 {
+			t.Errorf("after the engine: at %d mm", at)
 		}
 	}
-	if g := strokeGcode(5, parkStrokes); g != "TEST_HUB ACTION=14 COUNT=1 ID=1 INDEX=1 LENGTH=100 SPEED=40\nTEST_HUB ACTION=15 COUNT=1 ID=1 INDEX=1 LENGTH=150 SPEED=40 MODE=0\nTEST_HUB ACTION=14 COUNT=1 ID=1 INDEX=1 LENGTH=50 SPEED=40" {
+	forward := func(share float64) (n, mm int) {
+		pieces, park := windBack(share)
+		for _, s := range append(append([]int{}, pieces...), park...) {
+			if s > 0 {
+				n, mm = n+1, mm+s
+			}
+		}
+		return n, mm
+	}
+	// Seven strokes and 550 mm before 1.5.1, for every spool: "it keeps feeding and going back out".
+	if n, mm := forward(looseShare(900)); n > 4 || mm > 260 {
+		t.Errorf("a spool that is nearly full: %d strokes forward, %d mm", n, mm)
+	}
+	if n, mm := forward(looseShare(600)); n > 5 || mm > 420 {
+		t.Errorf("a spool that is half full: %d strokes forward, %d mm", n, mm)
+	}
+	if g := strokeGcode(5, []int{100, -150}, 40); g != "TEST_HUB ACTION=14 COUNT=1 ID=1 INDEX=1 LENGTH=100 SPEED=40\nTEST_HUB ACTION=15 COUNT=1 ID=1 INDEX=1 LENGTH=150 SPEED=40 MODE=0" {
 		t.Error(g)
+	}
+}
+
+// The plan follows what the user has entered for the slot.
+func TestWindingKnowsTheSpool(t *testing.T) {
+	srv, _, _ := fourSlots(t)
+	if p, k := srv.windFor(2); fmt.Sprint(p, k) != fmt.Sprint(usualPieces, usualPark) {
+		t.Errorf("nobody has said how much there is: %v %v", p, k)
+	}
+	if err := srv.spools.set("2", 950); err != nil {
+		t.Fatal(err)
+	}
+	want, _ := windBack(looseShare(950))
+	if p, _ := srv.windFor(2); fmt.Sprint(p) != fmt.Sprint(want) || fmt.Sprint(p) == fmt.Sprint(usualPieces) {
+		t.Errorf("a full spool: %v", p)
 	}
 }
 

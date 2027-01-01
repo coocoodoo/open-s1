@@ -1317,7 +1317,7 @@ func (a *TouchApp) pageFilamentOptions(f *touchFrame) {
 	a.stepper(pageR-218, 247, 204, "o_pg", fmt.Sprintf("%.1fx", st.AceFlushMultiplier), purge(-0.1), purge(0.1))
 	a.row(314, 74, "Unload all slots", "Pulls every filament back onto its spool")
 	a.btn(Rect{pageR - 152, 327, 138, 48}, "o_all", "", "Unload all", btnPlain, func() { a.moveSpool("unload_all", 0, "Unloading all slots") })
-	a.row(396, 74, "Keep the spools tight", "Unloads in short pieces, so that no loop catches on other spools")
+	a.row(396, 74, "Keep the spools tight", "Winds back fast. Best when you enter how much is on each spool")
 	a.toggle(pageR-76, 417, "o_ti", st.TightenSpool, func() {
 		a.srv.settings.Update(func(s *OpenS1Settings) { s.TightenSpool = !s.TightenSpool })
 	})

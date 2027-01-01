@@ -5,6 +5,8 @@ Open S1 contains or links the following work of others. Their licenses are repro
 - Roboto Regular and Medium (`assets/fonts`), Copyright 2015 Google Inc., Apache License 2.0
 - github.com/srwiley/oksvg v0.1.0
 - github.com/srwiley/rasterx v0.0.0-20261128054241-78f2104be592
+- golang.org/x/crypto v0.62.0
+- golang.org/x/crypto/x509roots/fallback v0.0.0-20261222204925-9fdfd382df7f (the certificates in it are from Mozilla's list)
 - golang.org/x/image v0.49.0
 - golang.org/x/sys v0.51.0
 - golang.org/x/text v0.45.0
@@ -44,7 +46,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-## golang.org/x/image, golang.org/x/sys, golang.org/x/text, Go standard library and runtime
+## golang.org/x/crypto, golang.org/x/crypto/x509roots/fallback, golang.org/x/image, golang.org/x/sys, golang.org/x/text, Go standard library and runtime
 
 ```
 Copyright 2009 The Go Authors.

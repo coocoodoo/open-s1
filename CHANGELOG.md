@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.5.1 (2027-01-01)
+
+**Critical fix if you print with the open engine.** It could stop a print that was fine, again and again. Update Open S1
+and also the engine's files on the web page. Until then, switch off "Notice a stuck spool". With Anycubic's engine this
+fault does not happen.
+
+Both faults were found in a real print of almost three hours with the open engine. The fixes have been tested on a computer,
+partly with the readings of that print, but not in a print on a real printer yet. The same goes for the new winding.
+
+- **Fixed in the open engine: false alarm "the filament is stuck or the spool is tangled".** The check went by a small
+  wheel in the filament's way, and with silk that wheel stood still for metres. Now the ACE Pro has to push for ten seconds
+  without a break as well, while the wheel does not move. With a spool on the holder there is only the wheel: it has to
+  follow well first and then stand for half a metre.
+- **Fixed: with the open engine a print stopped before layer 2** for the camera's check and did not go on by itself, and
+  no screen said why. Pauses before a chosen layer were without a reason in the same way.
+- **Unloading winds back faster and goes forward less.** The ACE Pro turns the spool too little when it pulls back, and
+  the emptier the spool is, the more stays loose. Before, every spool got the same seven strokes forward. Now the pulls
+  are longer and twice as fast, and a stroke forward takes up only what is loose. On a spool that is nearly full that
+  is less than half as much forward, in about half the time. Stay near the spool the first time.
+- **It follows how full the spool is.** Enter how much is left on each spool under the ACE Pro. Without that, a spool that
+  is about half full is assumed.
+- **Fixed:** on a spool with less than about 200 g the strokes were too short, and loops stayed loose.
+- The licences of two libraries that came with 1.5.0 are named in THIRD_PARTY_NOTICES.md.
+
 ## 1.5.0 (2026-12-31)
 
 Everything in this version has been tested on a computer, against a pretend printer and with real pictures from the

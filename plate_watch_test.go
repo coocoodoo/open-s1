@@ -277,6 +277,12 @@ func TestThePrintStopsForALookAtItsFirstLayer(t *testing.T) {
 				eng.mu.Unlock()
 				waitFor(t, "the stop", func() bool { return strings.Contains(eng.sent(), "PAUSE") })
 			}
+			if open { // it says the layer before it stands still
+				for i := 0; i < 4; i++ {
+					layerNow(srv, eng, "printing", 2, 150)
+					srv.tickPauses()
+				}
+			}
 			layerNow(srv, eng, "paused", 2, 200)
 			srv.tickPauses()
 			waitFor(t, "the look", func() bool { v := srv.layerVerdict("tower.gcode"); return v != nil })

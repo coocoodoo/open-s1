@@ -130,9 +130,10 @@ change them or have a filament measured again.
 
 - **First layer:** if there are gaps between the lines, go lower. If it is rough or see-through, go higher. **Keep for
   all prints** saves the value.
-- **Unloading** goes in short pieces, back and a little forward, for about two minutes. That keeps the spool tight, so
-  that no loop catches on the others. A print does it at its very end. It can be turned off under **Filament options**
-  or **ACE Pro**.
+- **Unloading** pulls the filament back in two to four long, fast pulls. After each it goes forward a little, because the
+  ACE Pro turns the spool too little, and the loose part would catch on the other spools. How far it has to go forward
+  depends on how full the spool is: enter how much is left on each spool, and it does no more than it has to. A print
+  unloads at its very end. It can be turned off under **Filament options** or **ACE Pro**.
 - **3D previews** are prepared for the newest 40 files, and for any other when you open it, but never while a print is
   running.
 - **After a power cut** both screens offer to continue. Check first that the part is still stuck to the plate. If the

@@ -15,8 +15,10 @@ import (
 //	runout   the switch in the head lets go: the spool is at its end.  The
 //	         print pauses.  With automatic refill the next slot with the same
 //	         material and colour is loaded and the print goes on by itself.
-//	stuck    the extruder turns and the tracker's wheel does not: a tangled
-//	         spool, a jam in the tube, a clogged nozzle.  The print pauses.
+//	stuck    the filament does not follow: a tangled spool or a jam in the
+//	         tube.  The ACE pushes and pushes, and the tracker's wheel stands.
+//	         With a spool on the holder there is only the wheel.  The print
+//	         pauses.
 //
 // And what belongs to a pause: the nozzle is lifted and waits over the waste
 // chute instead of on the part, cools down when nobody comes, and goes back
@@ -30,8 +32,13 @@ const (
 	hub_watch_time   = 0.25 // s between looks
 	hub_gone_time    = 0.5  // s the head's switch must be open before that counts
 	hub_blind_length = 15.0 // mm pushed with an empty head before that counts, too
-	hub_wheel_least  = 0.3  // the wheel must show at least this much of what the extruder took
-	hub_wheel_proof  = 3    // good stretches before a standing wheel means anything
+	hub_wheel_least  = 0.25 // a stretch in which the wheel shows this much of what the extruder took is good
+	hub_wheel_even   = 0.4  // if it is no further than this from the ones before it
+	hub_wheel_stands = 0.05 // and one with no more than this is a wheel that stands
+	hub_wheel_proof  = 8    // good stretches without a break before a standing wheel means anything
+	hub_wheel_bad    = 12   // standing stretches, at least, that make an alarm
+	hub_push_time    = 10.0 // s the ACE pushes without a break when the filament does not come
+	hub_push_wheel   = 4.0  // mm the wheel may show meanwhile
 	hub_park_lift    = 3.0  // mm, lift before the way to the chute
 	hub_prime_length = 8.0  // mm pushed out over the chute before a paused print goes on
 	hub_tail_length  = 60.0 // mm pushed after a new spool on the holder, to join the end before it
@@ -66,7 +73,13 @@ type hub_watch struct {
 
 	// the wheel
 	from_e, from_wheel float64
-	good, bad          int
+	good, bad, odd     int
+	from_time          float64
+	share, slowest     float64 // of the good stretches: what the wheel showed, and the slowest of them in mm/s
+
+	// the ACE
+	pushes, push_wheel float64 // how long it has been pushing, and the wheel when it began
+	push_told          bool
 
 	back    *hub_place
 	target  float64 // the nozzle's temperature before a long pause cooled it
@@ -89,9 +102,6 @@ func (self *S1Hub) watch_new_job() {
 	w.back, w.target, w.runout, w.refills = nil, 0, false, 0
 	self.watch_wheel_anew()
 	w.good = 0
-	if self.print_with_ace && hub_num(self.settings["wheel_proven"]) != 0 {
-		w.good = hub_wheel_proof
-	}
 }
 
 func (self *S1Hub) watch_wheel_anew() {
@@ -185,7 +195,11 @@ func (self *S1Hub) watch_tick(eventtime float64) float64 {
 			// Nothing on the wheel: the end of the spool is past it and on its
 			// way to the head, or the filament does not come this way.
 			self.watch_wheel_anew()
-		} else if self.watch_wheel(e, self.tracker.wheel_length()) {
+		} else if wheel := self.tracker.wheel_length(); self.print_with_ace {
+			if pushes, known := self.ace_pushes(); known && self.watch_push(pushes, wheel) {
+				why = hub_err_stuck
+			}
+		} else if self.watch_wheel(eventtime, e, wheel) {
 			why = hub_err_stuck
 		}
 	}
@@ -220,38 +234,92 @@ func (self *S1Hub) can_see_stuck() bool {
 	return self.tracker != nil && self.tracker_enable && self.stuck_length > 0
 }
 
+// ace_pushes is for how many seconds the ACE has been pushing the filament of
+// this print without a break.  While the filament moves it pushes in short
+// bursts.  A slot that has run empty is a case for the switch in the head.
+func (self *S1Hub) ace_pushes() (seconds float64, known bool) {
+	box := self.box_of(self.cur_slot)
+	if box == nil || box.status == nil || self.slot_empty(self.cur_slot) {
+		return 0, false
+	}
+	v, known := box.status["cont_assist_time"]
+	if !known {
+		return 0, false
+	}
+	seconds = hub_num(v)
+	if seconds > 600 { // newer ones count in milliseconds
+		seconds /= 1000
+	}
+	return seconds, true
+}
+
+// watch_push says whether the ACE pushes in vain.  The wheel cannot prove that
+// the filament stands, see watch_wheel, but when it turns the filament moves.
+func (self *S1Hub) watch_push(pushes, wheel float64) bool {
+	w := &self.watch
+	if pushes < 1 || pushes < w.pushes {
+		w.push_wheel, w.push_told = wheel, false
+	}
+	w.pushes = pushes
+	if w.push_told || pushes < hub_push_time || wheel-w.push_wheel > hub_push_wheel {
+		return false
+	}
+	w.push_told = true
+	return true
+}
+
 // watch_wheel compares the wheel with the extruder over one stretch after the
 // other, and says whether the filament does not follow.  Pulling back and
 // pushing again turns the wheel, too, so it can show more than the extruder
-// took, never less.  A wheel that has not yet proven that it turns with the
-// filament says nothing.
-func (self *S1Hub) watch_wheel(e float64, wheel float64) bool {
+// took, never less.
+//
+// The wheel is a poor witness.  On a real printer with silk PLA (2026-12-31) it
+// showed a third of what the ACE pushed in quickly, nothing at all of the first
+// two metres of a print, then three quarters for a while, and then stood again
+// for 300 mm.  So it has to follow evenly for a while in the same print, it has
+// to stand for half a metre, and that only counts at a speed at which it has
+// followed before.
+func (self *S1Hub) watch_wheel(eventtime, e, wheel float64) bool {
 	w := &self.watch
 	if math.IsNaN(w.from_e) || e < w.from_e-self.stuck_length {
-		w.from_e, w.from_wheel = e, wheel
+		w.from_e, w.from_wheel, w.from_time = e, wheel, eventtime
 		return false
 	}
 	took := e - w.from_e
 	if took < self.stuck_length {
 		return false
 	}
-	follows := wheel-w.from_wheel >= hub_wheel_least*took
-	w.from_e, w.from_wheel = e, wheel
+	turned := (wheel - w.from_wheel) / took
+	speed := took / math.Max(eventtime-w.from_time, 0.001)
+	w.from_e, w.from_wheel, w.from_time = e, wheel, eventtime
+	proven := w.good >= hub_wheel_proof
 	switch {
-	case follows:
-		w.bad = 0
-		if w.good++; w.good == hub_wheel_proof && self.print_with_ace && hub_num(self.settings["wheel_proven"]) == 0 {
-			self.settings["wheel_proven"] = 1
-			self.save_settings()
+	case turned >= hub_wheel_least && (w.good == 0 || math.Abs(turned-w.share) <= hub_wheel_even*w.share):
+		if w.good == 0 {
+			w.share, w.slowest = turned, speed
 		}
+		w.share += (turned - w.share) / 4
+		w.slowest = math.Min(w.slowest, speed)
+		w.good, w.bad, w.odd = w.good+1, 0, 0
 		return false
-	case w.good < hub_wheel_proof:
-		w.good = 0
-		self.once("wheel", "the tracker's wheel does not turn with the filament, so a tangle cannot be noticed")
+	case proven && turned <= hub_wheel_stands && speed < w.slowest:
+		w.bad = 0 // it says nothing about a speed at which nobody has seen it turn
+		return false
+	case proven && turned > hub_wheel_stands && w.odd == 0:
+		w.odd++ // one in between is how a jam begins
+		return false
+	case !proven || turned > hub_wheel_stands:
+		if !proven {
+			self.once("wheel", "the tracker's wheel does not turn evenly with the filament, so a tangle cannot be noticed")
+		}
+		w.good, w.bad, w.odd = 0, 0, 0
 		return false
 	}
-	w.bad++
-	return w.bad >= self.stuck_count
+	if w.bad++; w.bad < self.stuck_count || w.bad < hub_wheel_bad {
+		return false
+	}
+	w.good, w.bad, w.odd = 0, 0, 0 // whoever resumes after this has looked: the wheel has to prove itself anew
+	return true
 }
 
 // interrupt pauses the print for the filament.  It runs beside the print file.
